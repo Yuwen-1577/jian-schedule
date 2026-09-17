@@ -109,6 +109,15 @@ adb install -r build/app/outputs/apk/release/JianSchedule_v2.6.2.apk
 
 ## 更新日志
 
+### v2.6.3-rc.1 (2026-09-18) [预发布版]
+
+- **Excel 导入推导增强**：完善纵向合并单元格（RowSpan）的连堂课程时长推导，引入 `_SheetGrid` 跨度映射与 `durationHint` 命名参数透传，避免纵向合并课程时长被截断或生成重复冗余课程。
+- **课程详情交互优化**：课程详情浏览面板加入操作中状态保护（`_submitting`）与无障碍加载指示器（`Semantics` + `LinearProgressIndicator`），防止重复点击并提供清晰状态反馈。
+- **数据合规与集中校验**：新增集中式课表数据语义校验模块（`ScheduleDataValidator`），在备份导入及 OCR 数据入库前对版本号、周次（1-25）、节次、时间段及课表集引用执行全量边界校验，彻底防范脏数据。
+- **Android 小部件链路加固**：小部件过滤链路全面对齐 `allCourses` + `activeWeeks` 动态周次过滤机制，避免跨天数据显示陈旧或单双周角标显示错误。
+- **WakeUp 格式迁移工具**：新增独立转换工具 `tools/bin_to_backup.py`，支持将 WakeUp 风格导出的 `.bin` 课表高保真转换为 App 标准 JSON 2.0 备份。
+- **质量保障**：全工程 62 项单元测试全部通过，`flutter analyze` 保持 0 错误 0 警告。
+
 ### v2.6.2 (2026-07-31)
 
 - **两级诊断报告**：解析失败或结果可能不完整时，可导出安全结构 JSON；经过二次确认后也可导出保留静态 DOM 特征的深度脱敏 HTML。
