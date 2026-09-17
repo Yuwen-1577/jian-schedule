@@ -7,10 +7,14 @@ import '../theme/app_theme.dart';
 
 import 'course_edit_page.dart';
 
-class CourseDetailBottomSheet extends StatelessWidget {
+class CourseDetailBottomSheet extends StatefulWidget {
   final Course course;
 
   const CourseDetailBottomSheet({super.key, required this.course});
+
+  @override
+  State<CourseDetailBottomSheet> createState() =>
+      _CourseDetailBottomSheetState();
 
   static Future<void> show(BuildContext context, {required Course course}) {
     return showModalBottomSheet(
@@ -20,21 +24,37 @@ class CourseDetailBottomSheet extends StatelessWidget {
       builder: (_) => CourseDetailBottomSheet(course: course),
     );
   }
+}
 
-  void _copy(BuildContext context) {
-    final provider = context.read<ScheduleProvider>();
+class _CourseDetailBottomSheetState extends State<CourseDetailBottomSheet> {
+  bool _submitting = false;
+
+  Course get course => widget.course;
+
+  Future<void> _copy() async {
+    if (_submitting) return;
+    setState(() => _submitting = true);
+    final messenger = ScaffoldMessenger.maybeOf(context);
     final newCourse = course.copyWith(
       id: const Uuid().v4(),
-      name: '${course.name} (副本)',
+      name: '${course.name}（副本）',
     );
-    provider.addCourse(newCourse);
-    Navigator.pop(context);
-    ScaffoldMessenger.of(
-      context,
-    ).showSnackBar(const SnackBar(content: Text('已复制课程')));
+
+    try {
+      await context.read<ScheduleProvider>().addCourse(newCourse);
+      if (!mounted) return;
+      Navigator.of(context).pop();
+      messenger?.showSnackBar(const SnackBar(content: Text('已复制课程')));
+    } catch (error, stackTrace) {
+      debugPrint('Failed to copy course: $error\n$stackTrace');
+      if (!mounted) return;
+      setState(() => _submitting = false);
+      messenger?.showSnackBar(const SnackBar(content: Text('复制课程失败，请重试')));
+    }
   }
 
-  void _delete(BuildContext context) async {
+  Future<void> _delete() async {
+    if (_submitting) return;
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
@@ -54,14 +74,26 @@ class CourseDetailBottomSheet extends StatelessWidget {
       ),
     );
 
-    if (confirmed == true && context.mounted) {
-      context.read<ScheduleProvider>().deleteCourse(course.id);
-      Navigator.pop(context);
+    if (confirmed != true || !mounted) return;
+
+    setState(() => _submitting = true);
+    final messenger = ScaffoldMessenger.maybeOf(context);
+    try {
+      await context.read<ScheduleProvider>().deleteCourse(course.id);
+      if (!mounted) return;
+      Navigator.of(context).pop();
+      messenger?.showSnackBar(const SnackBar(content: Text('已删除课程')));
+    } catch (error, stackTrace) {
+      debugPrint('Failed to delete course: $error\n$stackTrace');
+      if (!mounted) return;
+      setState(() => _submitting = false);
+      messenger?.showSnackBar(const SnackBar(content: Text('删除课程失败，请重试')));
     }
   }
 
-  void _edit(BuildContext context) {
-    Navigator.pop(context);
+  void _edit() {
+    if (_submitting) return;
+    Navigator.of(context).pop();
     CourseEditBottomSheet.show(context, course: course);
   }
 
@@ -109,23 +141,31 @@ class CourseDetailBottomSheet extends StatelessWidget {
                 children: [
                   IconButton(
                     icon: Icon(Icons.delete_outline, color: cs.error),
-                    onPressed: () => _delete(context),
+                    onPressed: _submitting ? null : _delete,
                     tooltip: '删除',
                   ),
                   IconButton(
                     icon: Icon(Icons.copy_outlined, color: cs.primary),
-                    onPressed: () => _copy(context),
+                    onPressed: _submitting ? null : _copy,
                     tooltip: '复制',
                   ),
                   IconButton(
                     icon: Icon(Icons.edit_outlined, color: cs.primary),
-                    onPressed: () => _edit(context),
+                    onPressed: _submitting ? null : _edit,
                     tooltip: '编辑',
                   ),
                 ],
               ),
             ],
           ),
+          if (_submitting) ...[
+            const SizedBox(height: Gap.sm),
+            Semantics(
+              liveRegion: true,
+              label: '正在处理课程操作',
+              child: const LinearProgressIndicator(),
+            ),
+          ],
           const SizedBox(height: Gap.xl),
 
           // Details

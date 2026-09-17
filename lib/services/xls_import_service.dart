@@ -11,6 +11,11 @@ class XlsImportService {
   /// 解析 xlsx 文件，返回课程列表
   static Future<List<Course>> parseFile(String filePath) async {
     final bytes = await File(filePath).readAsBytes();
+    return parseBytes(bytes);
+  }
+
+  /// 解析 xlsx 字节，便于文件选择器及测试直接使用内存数据。
+  static List<Course> parseBytes(List<int> bytes) {
     final excel = Excel.decodeBytes(bytes);
 
     if (excel.tables.isEmpty) {
@@ -29,13 +34,14 @@ class XlsImportService {
     }
 
     // 1. 构建二维字符串网格（使用合并单元格 API，失败时降级）
-    List<List<String>> grid;
+    late _SheetGrid sheetGrid;
     try {
-      grid = _buildGridWithMerge(excel, sheetName, sheet, rows);
+      sheetGrid = _buildGridWithMerge(excel, sheetName, sheet, rows);
     } catch (e) {
       debugPrint('合并单元格 API 失败，使用降级方案: $e');
-      grid = _buildGridWithMergeFallback(sheet, rows);
+      sheetGrid = _buildGridWithMergeFallback(rows);
     }
+    final grid = sheetGrid.values;
 
     // 2. 智能表头检测
     final headerInfo = _detectHeader(grid);
@@ -81,12 +87,24 @@ class XlsImportService {
         final cellText = grid[r][col].trim();
         if (cellText.isEmpty) continue;
 
+        final rowSpan = sheetGrid.verticalSpanAt(r, col);
+        final mergedDuration = rowSpan > 1
+            ? _inferMergedDuration(
+                grid,
+                row: r,
+                rowSpan: rowSpan,
+                dataStartRow: dataStartRow,
+                dataEndRow: dataEndRow,
+                timeSlotColumns: timeSlotColumns,
+              )
+            : null;
         final dayCourses = _parseCell(
           cellText,
           day,
           startPeriod,
           colorMap,
           colorIndex,
+          durationHint: mergedDuration,
         );
         courses.addAll(dayCourses);
         colorIndex += dayCourses.length;
@@ -121,7 +139,7 @@ class XlsImportService {
   }
 
   /// 构建二维字符串网格（使用 excel 包的合并单元格 API）
-  static List<List<String>> _buildGridWithMerge(
+  static _SheetGrid _buildGridWithMerge(
     Excel excel,
     String sheetName,
     Sheet sheet,
@@ -139,30 +157,42 @@ class XlsImportService {
       debugPrint('Failed to read merged cells: $e');
     }
 
-    // 2. 构建 "被合并覆盖的单元格 → 左上角值" 映射
+    // 2. 只向同一行传播横向合并值。纵向传播会把一门跨多行的
+    // 课程误解析成多门重复课程，因此仅记录锚点的纵向跨度。
     final mergeMap = <String, String>{};
+    final verticalSpans = <String, int>{};
     for (final range in mergedRanges) {
-      // 读取左上角单元格的值
       String topLeftValue = '';
       if (range.startRow < rows.length &&
           range.startCol < rows[range.startRow].length) {
         topLeftValue = _cellToString(rows[range.startRow][range.startCol]);
       }
-      // 填充范围内所有单元格
-      for (int r = range.startRow; r <= range.endRow; r++) {
-        for (int c = range.startCol; c <= range.endCol; c++) {
-          if (r == range.startRow && c == range.startCol) continue;
-          mergeMap['$r:$c'] = topLeftValue;
-        }
+      for (int c = range.startCol + 1; c <= range.endCol; c++) {
+        mergeMap['${range.startRow}:$c'] = topLeftValue;
+      }
+      final rowSpan = range.endRow - range.startRow + 1;
+      if (rowSpan > 1) {
+        verticalSpans['${range.startRow}:${range.startCol}'] = rowSpan;
       }
     }
 
     // 3. 构建网格
+    var rowCount = rows.length;
+    var columnCount = rows.fold<int>(
+      0,
+      (maximum, row) => row.length > maximum ? row.length : maximum,
+    );
+    for (final range in mergedRanges) {
+      if (range.endRow + 1 > rowCount) rowCount = range.endRow + 1;
+      if (range.endCol + 1 > columnCount) columnCount = range.endCol + 1;
+    }
     final grid = <List<String>>[];
-    for (int r = 0; r < rows.length; r++) {
+    for (int r = 0; r < rowCount; r++) {
       final cells = <String>[];
-      for (int c = 0; c < rows[r].length; c++) {
-        final raw = _cellToString(rows[r][c]);
+      for (int c = 0; c < columnCount; c++) {
+        final raw = r < rows.length && c < rows[r].length
+            ? _cellToString(rows[r][c])
+            : '';
         if (raw.isEmpty && mergeMap.containsKey('$r:$c')) {
           cells.add(mergeMap['$r:$c']!);
         } else {
@@ -172,46 +202,27 @@ class XlsImportService {
       grid.add(cells);
     }
 
-    return grid;
+    return _SheetGrid(grid, verticalSpans);
   }
 
-  /// 合并范围数据类
-  static List<List<String>> _buildGridWithMergeFallback(
-    Sheet sheet,
+  /// 无法读取合并信息时保留原始网格，不猜测并复制相邻内容。
+  /// 错误复制比留空更危险，因为它会静默生成不存在的课程。
+  static _SheetGrid _buildGridWithMergeFallback(
     List<List<dynamic>> rows,
   ) {
-    // 降级方案：启发式检测（当 API 不可用时）
+    final columnCount = rows.fold<int>(
+      0,
+      (maximum, row) => row.length > maximum ? row.length : maximum,
+    );
     final grid = <List<String>>[];
     for (int r = 0; r < rows.length; r++) {
       final cells = <String>[];
-      for (int c = 0; c < rows[r].length; c++) {
-        final raw = _cellToString(rows[r][c]);
-        if (raw.isEmpty) {
-          // 向左搜索同行
-          for (int lc = c - 1; lc >= 0; lc--) {
-            final leftVal = _cellToString(rows[r][lc]);
-            if (leftVal.isNotEmpty) {
-              bool allBetweenEmpty = true;
-              for (int mc = lc + 1; mc < c; mc++) {
-                if (_cellToString(rows[r][mc]).isNotEmpty) {
-                  allBetweenEmpty = false;
-                  break;
-                }
-              }
-              if (allBetweenEmpty) {
-                cells.add(leftVal);
-                break;
-              }
-            }
-          }
-          if (cells.length == c) cells.add('');
-        } else {
-          cells.add(raw);
-        }
+      for (int c = 0; c < columnCount; c++) {
+        cells.add(c < rows[r].length ? _cellToString(rows[r][c]) : '');
       }
       grid.add(cells);
     }
-    return grid;
+    return _SheetGrid(grid, const {});
   }
 
   /// 智能表头检测
@@ -357,6 +368,42 @@ class XlsImportService {
     return slotIndex * 2 + 1;
   }
 
+  static int _inferMergedDuration(
+    List<List<String>> grid, {
+    required int row,
+    required int rowSpan,
+    required int dataStartRow,
+    required int dataEndRow,
+    required List<int> timeSlotColumns,
+  }) {
+    final start = _calculateStartPeriod(
+      grid,
+      row,
+      dataStartRow,
+      timeSlotColumns,
+    );
+    final nextRow = row + rowSpan;
+    if (nextRow < dataEndRow) {
+      final nextStart = _calculateStartPeriod(
+        grid,
+        nextRow,
+        dataStartRow,
+        timeSlotColumns,
+      );
+      if (nextStart > start) return nextStart - start;
+    }
+
+    for (final column in timeSlotColumns) {
+      if (column < grid[row].length) {
+        final range = _detectPeriodRange(grid[row][column]);
+        if (range != null) {
+          return (range[1] - range[0] + 1) * rowSpan;
+        }
+      }
+    }
+    return rowSpan * 2;
+  }
+
   /// 确定数据范围
   static Map<String, int> _detectDataRange(
     List<List<String>> grid,
@@ -482,8 +529,9 @@ class XlsImportService {
     int day,
     int startPeriod,
     Map<String, int> colorMap,
-    int colorIndex,
-  ) {
+    int colorIndex, {
+    int? durationHint,
+  }) {
     final courses = <Course>[];
     List<String> blocks = [];
 
@@ -505,6 +553,7 @@ class XlsImportService {
         startPeriod,
         colorMap,
         colorIndex,
+        durationHint: durationHint,
       );
       if (course != null) {
         courses.add(course);
@@ -521,8 +570,9 @@ class XlsImportService {
     int day,
     int startPeriod,
     Map<String, int> colorMap,
-    int colorIndex,
-  ) {
+    int colorIndex, {
+    int? durationHint,
+  }) {
     final lines = text
         .split('\n')
         .map((l) => l.trim())
@@ -534,7 +584,7 @@ class XlsImportService {
     String teacher = '';
     String room = '';
     List<int> activeWeeks = List.generate(maxWeekCount, (i) => i + 1);
-    int duration = 2; // 默认值，会被实际检测覆盖
+    int duration = durationHint ?? 2; // 显式节次范围仍会覆盖合并跨度推导
 
     // 扫描所有行找节次范围
     for (final line in lines) {
@@ -801,6 +851,17 @@ class XlsImportService {
       debugPrint('Failed to read cell value: $e');
       return cell.toString();
     }
+  }
+}
+
+class _SheetGrid {
+  const _SheetGrid(this.values, this.verticalSpans);
+
+  final List<List<String>> values;
+  final Map<String, int> verticalSpans;
+
+  int verticalSpanAt(int row, int column) {
+    return verticalSpans['$row:$column'] ?? 1;
   }
 }
 

@@ -35,5 +35,19 @@ void main() {
         isNull,
       );
     });
+
+    test('normalizes a mid-week semester date to that week Monday', () {
+      final selectedWednesday = DateTime(2026, 2, 25, 18, 30);
+
+      expect(normalizeSemesterStart(selectedWednesday), DateTime(2026, 2, 23));
+      expect(
+        calculateTeachingWeekOrNull(selectedWednesday, DateTime(2026, 2, 23)),
+        1,
+      );
+      expect(
+        calculateTeachingWeekOrNull(selectedWednesday, DateTime(2026, 3, 2)),
+        2,
+      );
+    });
   });
 }

@@ -4,6 +4,7 @@ import 'package:path/path.dart';
 import '../models/course.dart';
 import 'edu_import/edu_import_transaction.dart';
 import '../models/schedule_set.dart';
+import 'schedule_data_validator.dart';
 import '../models/time_slot.dart';
 import '../utils/constants.dart';
 
@@ -319,30 +320,16 @@ class DatabaseService {
 
   Future<Map<String, dynamic>> importFromJson(String jsonStr) async {
     try {
-      final data = json.decode(jsonStr) as Map<String, dynamic>;
-      final version = data['version'] as String? ?? '1.0';
-
-      final coursesRaw = data['courses'];
-      if (coursesRaw is! List) {
-        throw Exception('JSON 格式错误: courses 字段必须是数组');
-      }
-      final coursesList = coursesRaw
-          .map((e) => Course.fromMap(e as Map<String, dynamic>))
-          .toList();
-
-      final timeSlotsRaw = data['timeSlots'];
-      final timeSlotsList = timeSlotsRaw is List
-          ? timeSlotsRaw
-                .map((e) => TimeSlot.fromMap(e as Map<String, dynamic>))
-                .toList()
-          : <TimeSlot>[];
-
-      List<ScheduleSet> scheduleSets = [];
-      final setsRaw = data['scheduleSets'];
-      if (setsRaw is List && setsRaw.isNotEmpty) {
-        scheduleSets = setsRaw
-            .map((e) => ScheduleSet.fromMap(e as Map<String, dynamic>))
-            .toList();
+      // Parse and fully validate the backup before entering the destructive
+      // replacement transaction. Invalid input therefore leaves all existing
+      // user data untouched.
+      final imported = ScheduleDataValidator.parseBackupJson(jsonStr);
+      if (imported.timeSlots.isEmpty) {
+        final existingSlots = await getTimeSlots();
+        ScheduleDataValidator.ensureCoursesFitTimeSlots(
+          imported.courses,
+          existingSlots,
+        );
       }
 
       final db = await database;
@@ -351,7 +338,7 @@ class DatabaseService {
         await txn.delete('courses');
         await txn.delete('schedule_sets');
 
-        if (scheduleSets.isEmpty) {
+        if (imported.isLegacy) {
           // v1.0 格式：创建默认集
           final defaultSet = ScheduleSet(
             id: defaultSetId,
@@ -363,12 +350,9 @@ class DatabaseService {
             defaultSet.toMap(),
             conflictAlgorithm: ConflictAlgorithm.replace,
           );
-          for (final course in coursesList) {
-            course.scheduleSetId = defaultSetId;
-          }
         } else {
           // v2.0 格式：导入课表集
-          for (final set in scheduleSets) {
+          for (final set in imported.scheduleSets) {
             await txn.insert(
               'schedule_sets',
               set.toMap(),
@@ -378,7 +362,7 @@ class DatabaseService {
         }
 
         // 批量插入课程
-        for (final course in coursesList) {
+        for (final course in imported.courses) {
           await txn.insert(
             'courses',
             course.toMap(),
@@ -387,20 +371,22 @@ class DatabaseService {
         }
 
         // 导入时间表
-        if (timeSlotsList.isNotEmpty) {
+        if (imported.timeSlots.isNotEmpty) {
           await txn.delete('time_slots');
-          for (final slot in timeSlotsList) {
+          for (final slot in imported.timeSlots) {
             await txn.insert('time_slots', slot.toMap());
           }
         }
       });
 
       return {
-        'version': version,
-        'coursesCount': coursesList.length,
-        'timeSlotsCount': timeSlotsList.length,
-        'setsCount': scheduleSets.length,
+        'version': imported.version,
+        'coursesCount': imported.courses.length,
+        'timeSlotsCount': imported.timeSlots.length,
+        'setsCount': imported.scheduleSets.length,
       };
+    } on ScheduleDataValidationException catch (e) {
+      throw Exception('备份校验失败：${e.message}');
     } on FormatException catch (e) {
       throw Exception('JSON 格式错误: $e');
     } on DatabaseException catch (e) {

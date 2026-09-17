@@ -12,10 +12,10 @@ import android.widget.RemoteViews
 import es.antonborri.home_widget.HomeWidgetPlugin
 import org.json.JSONArray
 import org.json.JSONObject
-import java.text.SimpleDateFormat
+import java.time.LocalDate
+import java.time.format.DateTimeParseException
+import java.time.temporal.ChronoUnit
 import java.util.Calendar
-import java.util.Locale
-import java.util.concurrent.TimeUnit
 
 object WidgetHelper {
 
@@ -76,21 +76,18 @@ object WidgetHelper {
         }
     }
 
-    fun getCurrentTeachingWeek(context: Context): Int {
+    fun getCurrentTeachingWeek(context: Context): Int? {
         val prefs = context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
         val weekStartStr = prefs.getString(KEY_WEEK_START_DATE, null)
-            ?: return 1
+            ?: return null
         return try {
-            val sdf = SimpleDateFormat("yyyy-MM-dd", Locale.getDefault())
-            val startDate = sdf.parse(weekStartStr) ?: return 1
-            val now = java.util.Date()
-            val diffMs = now.time - startDate.time
-            val diffDays = TimeUnit.MILLISECONDS.toDays(diffMs)
-            if (diffDays < 0) 1 else (diffDays / 7 + 1).toInt().coerceAtMost(25)
-        } catch (e: Exception) {
-            // 学期开始日期解析失败，返回第 1 周
+            val startDate = LocalDate.parse(weekStartStr)
+            val diffDays = ChronoUnit.DAYS.between(startDate, LocalDate.now())
+            val week = diffDays / 7 + 1
+            week.toInt().takeIf { it in 1..25 }
+        } catch (e: DateTimeParseException) {
             android.util.Log.w("WidgetHelper", "Failed to parse semester start date", e)
-            1
+            null
         }
     }
 
@@ -114,7 +111,7 @@ object WidgetHelper {
     }
 
     fun getTodayCourses(context: Context): List<Course> {
-        val currentWeek = getCurrentTeachingWeek(context)
+        val currentWeek = getCurrentTeachingWeek(context) ?: return emptyList()
         val todayDay = getTodayDayOfWeek()
         return parseStoredCourses(context).filter { course ->
             course.day == todayDay && isActiveInWeek(course, currentWeek)
@@ -123,7 +120,7 @@ object WidgetHelper {
 
     /// 获取当前教学周所有课程（不过滤星期几），用于周视图
     fun getAllCoursesForCurrentWeek(context: Context): List<Course> {
-        val currentWeek = getCurrentTeachingWeek(context)
+        val currentWeek = getCurrentTeachingWeek(context) ?: return emptyList()
         return parseStoredCourses(context).filter { course ->
             isActiveInWeek(course, currentWeek)
         }

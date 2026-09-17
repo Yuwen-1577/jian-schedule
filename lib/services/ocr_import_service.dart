@@ -1,12 +1,21 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
+
 import 'package:http/http.dart' as http;
+import 'package:path/path.dart' as path;
 import 'package:uuid/uuid.dart';
+
 import '../models/course.dart';
 import '../utils/constants.dart';
+import 'schedule_data_validator.dart';
 
 class OcrImportService {
+  static const int maxImageBytes = 10 * 1024 * 1024;
+  static const int maxResponseBytes = 2 * 1024 * 1024;
+  static const Duration requestTimeout = Duration(seconds: 45);
+
   static const String _systemPrompt = '''
 你是一个专业的课表结构识别引擎。用户会上传一张课程表截图，你需要精确解析表格中的课程信息，并输出严格的 JSON 格式。
 
@@ -46,13 +55,28 @@ class OcrImportService {
     String apiUrl,
     String apiKey,
     String modelName,
+    {http.Client? client, Duration timeout = requestTimeout}
   ) async {
     if (apiUrl.isEmpty || apiKey.isEmpty || modelName.isEmpty) {
       throw Exception('请先在设置中配置完整的 OCR 大模型 API 信息');
     }
+    if (apiUrl.length > 2048 || apiKey.length > 8192 || modelName.length > 200) {
+      throw Exception('OCR API 配置内容过长，请检查设置');
+    }
 
-    final bytes = await File(imagePath).readAsBytes();
+    final uri = _validateApiUri(apiUrl);
+    final imageFile = File(imagePath);
+    final imageLength = await imageFile.length();
+    if (imageLength == 0) {
+      throw Exception('所选图片为空文件');
+    }
+    if (imageLength > maxImageBytes) {
+      throw Exception('图片过大，最大支持 10 MB');
+    }
+
+    final bytes = await imageFile.readAsBytes();
     final base64Image = base64Encode(bytes);
+    final mimeType = _mimeTypeForPath(imagePath);
 
     final requestBody = {
       "model": modelName,
@@ -64,7 +88,7 @@ class OcrImportService {
             {"type": "text", "text": "请提取这张课表截图中的所有课程信息。"},
             {
               "type": "image_url",
-              "image_url": {"url": "data:image/jpeg;base64,$base64Image"},
+              "image_url": {"url": "data:$mimeType;base64,$base64Image"},
             },
           ],
         },
@@ -72,28 +96,58 @@ class OcrImportService {
       "temperature": 0.1,
     };
 
-    final response = await http.post(
-      Uri.parse(apiUrl),
-      headers: {
-        'Content-Type': 'application/json; charset=utf-8',
-        'Authorization': 'Bearer $apiKey',
-      },
-      body: jsonEncode(requestBody),
-    );
+    final ownsClient = client == null;
+    final httpClient = client ?? http.Client();
+    late http.Response response;
+    try {
+      response = await httpClient
+          .post(
+            uri,
+            headers: {
+              'Content-Type': 'application/json; charset=utf-8',
+              'Authorization': 'Bearer $apiKey',
+            },
+            body: jsonEncode(requestBody),
+          )
+          .timeout(timeout);
+    } on TimeoutException {
+      throw Exception('模型请求超时，请检查网络后重试');
+    } on http.ClientException {
+      throw Exception('无法连接 OCR 模型服务，请检查 API 地址和网络');
+    } finally {
+      if (ownsClient) httpClient.close();
+    }
 
     if (response.statusCode != 200) {
-      throw Exception('模型请求失败: ${response.statusCode}\n${response.body}');
+      throw Exception('模型请求失败（HTTP ${response.statusCode}）');
+    }
+    if (response.bodyBytes.length > maxResponseBytes) {
+      throw Exception('模型返回内容过大，已停止解析');
     }
 
-    final responseData = jsonDecode(utf8.decode(response.bodyBytes));
+    dynamic responseData;
+    try {
+      responseData = jsonDecode(utf8.decode(response.bodyBytes));
+    } on FormatException {
+      throw Exception('模型返回的响应不是有效 JSON');
+    }
+    if (responseData is! Map) {
+      throw Exception('模型返回数据格式异常：响应必须是对象');
+    }
     final choices = responseData['choices'] as List?;
     if (choices == null || choices.isEmpty) {
-      throw Exception('模型返回数据格式异常');
+      throw Exception('模型返回数据格式异常：缺少 choices');
+    }
+    final firstChoice = choices.first;
+    if (firstChoice is! Map || firstChoice['message'] is! Map) {
+      throw Exception('模型返回数据格式异常：缺少 message');
+    }
+    final rawContent = (firstChoice['message'] as Map)['content'];
+    if (rawContent is! String || rawContent.trim().isEmpty) {
+      throw Exception('模型返回数据格式异常：content 必须是非空字符串');
     }
 
-    String content = choices[0]['message']['content'] ?? '';
-
-    content = content.trim();
+    var content = rawContent.trim();
     if (content.startsWith('```')) {
       final match = RegExp(r'```(?:json)?\s*([\s\S]*?)```').firstMatch(content);
       if (match != null) {
@@ -101,38 +155,57 @@ class OcrImportService {
       }
     }
 
+    dynamic jsonMap;
     try {
-      final Map<String, dynamic> jsonMap = jsonDecode(content);
-      final List<dynamic> courseList = jsonMap['courses'] ?? [];
-
-      return courseList.map((c) {
-        final List<dynamic> weeksDynamic = c['activeWeeks'] ?? [];
-        final List<int> weeks =
-            weeksDynamic
-                .whereType<num>()
-                .map((week) => week.toInt())
-                .where((week) => week >= 1 && week <= maxWeekCount)
-                .toSet()
-                .toList()
-              ..sort();
-        final randomColor = presetColors[Random().nextInt(presetColors.length)];
-
-        return Course(
-          id: const Uuid().v4(),
-          name: c['name'] ?? '未知课程',
-          room: c['room'] ?? '',
-          teacher: c['teacher'] ?? '',
-          day: c['day'] ?? 1,
-          startPeriod: c['startPeriod'] ?? 1,
-          duration: c['duration'] ?? 1,
-          activeWeeks: weeks.isEmpty
-              ? List.generate(maxWeekCount, (i) => i + 1)
-              : weeks,
-          colorValue: randomColor,
-        );
-      }).toList();
-    } catch (e) {
-      throw Exception('JSON 解析失败: $e\n模型原始输出: $content');
+      jsonMap = jsonDecode(content);
+    } on FormatException {
+      throw Exception('模型输出的课程内容不是有效 JSON');
     }
+    if (jsonMap is! Map) {
+      throw Exception('模型输出格式异常：课程内容必须是对象');
+    }
+
+    try {
+      final random = Random.secure();
+      return ScheduleDataValidator.parseOcrCourses(
+        jsonMap['courses'],
+        idFactory: () => const Uuid().v4(),
+        colorFactory: () => presetColors[random.nextInt(presetColors.length)],
+      );
+    } on ScheduleDataValidationException catch (e) {
+      throw Exception('模型输出校验失败：${e.message}');
+    }
+  }
+
+  static Uri _validateApiUri(String apiUrl) {
+    final Uri uri;
+    try {
+      uri = Uri.parse(apiUrl);
+    } on FormatException {
+      throw Exception('OCR API 地址格式无效');
+    }
+    final host = uri.host.toLowerCase();
+    final isLoopback = host == 'localhost' ||
+        host == '::1' ||
+        host.startsWith('127.');
+    final usesSecureTransport = uri.scheme.toLowerCase() == 'https';
+    final usesLocalHttp = uri.scheme.toLowerCase() == 'http' && isLoopback;
+    if (host.isEmpty || (!usesSecureTransport && !usesLocalHttp)) {
+      throw Exception('OCR API 必须使用 HTTPS；本机 localhost 调试可使用 HTTP');
+    }
+    if (uri.userInfo.isNotEmpty) {
+      throw Exception('OCR API 地址中不能包含用户名或密码');
+    }
+    return uri;
+  }
+
+  static String _mimeTypeForPath(String imagePath) {
+    return switch (path.extension(imagePath).toLowerCase()) {
+      '.png' => 'image/png',
+      '.webp' => 'image/webp',
+      '.gif' => 'image/gif',
+      '.bmp' => 'image/bmp',
+      _ => 'image/jpeg',
+    };
   }
 }

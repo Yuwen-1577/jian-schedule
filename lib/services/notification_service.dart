@@ -7,12 +7,129 @@ import '../models/course.dart';
 import '../models/time_slot.dart';
 import '../utils/constants.dart';
 
+@immutable
+class CourseReminderPlan {
+  const CourseReminderPlan({
+    required this.id,
+    required this.course,
+    required this.week,
+    required this.reminderTime,
+  });
+
+  final int id;
+  final Course course;
+  final int week;
+  final DateTime reminderTime;
+}
+
+/// Builds a chronological, bounded list of reminders for the rest of a term.
+/// Keeping this calculation pure makes semester boundaries and platform limits
+/// testable without invoking a platform notification channel.
+@visibleForTesting
+List<CourseReminderPlan> buildCourseReminderPlans({
+  required List<Course> courses,
+  required List<TimeSlot> timeSlots,
+  required DateTime semesterStart,
+  required DateTime now,
+  required int maxPendingNotifications,
+}) {
+  if (maxPendingNotifications <= 0) return const [];
+
+  final slotsByPeriod = {for (final slot in timeSlots) slot.period: slot};
+  final semesterDate = DateTime(
+    semesterStart.year,
+    semesterStart.month,
+    semesterStart.day,
+  );
+  final candidates = <CourseReminderPlan>[];
+
+  for (final course in courses) {
+    if (course.reminderMinutesBefore <= 0 ||
+        course.day < DateTime.monday ||
+        course.day > DateTime.sunday) {
+      continue;
+    }
+
+    final slot = slotsByPeriod[course.startPeriod];
+    if (slot == null) continue;
+    final timeParts = slot.startTime.split(':');
+    if (timeParts.length != 2) continue;
+    final hour = int.tryParse(timeParts[0]);
+    final minute = int.tryParse(timeParts[1]);
+    if (hour == null ||
+        minute == null ||
+        hour < 0 ||
+        hour > 23 ||
+        minute < 0 ||
+        minute > 59) {
+      continue;
+    }
+
+    for (final week in course.activeWeeks.toSet()) {
+      if (week < 1 || week > maxWeekCount) continue;
+      final courseDate = semesterDate.add(
+        Duration(days: (week - 1) * 7 + course.day - 1),
+      );
+      final classTime = DateTime(
+        courseDate.year,
+        courseDate.month,
+        courseDate.day,
+        hour,
+        minute,
+      );
+      final reminderTime = classTime.subtract(
+        Duration(minutes: course.reminderMinutesBefore),
+      );
+      if (reminderTime.isBefore(now)) continue;
+      candidates.add(
+        CourseReminderPlan(
+          id: 0,
+          course: course,
+          week: week,
+          reminderTime: reminderTime,
+        ),
+      );
+    }
+  }
+
+  candidates.sort((a, b) {
+    final byTime = a.reminderTime.compareTo(b.reminderTime);
+    if (byTime != 0) return byTime;
+    final byCourse = a.course.id.compareTo(b.course.id);
+    return byCourse != 0 ? byCourse : a.week.compareTo(b.week);
+  });
+
+  final usedIds = <int>{};
+  final plans = <CourseReminderPlan>[];
+  for (final candidate in candidates.take(maxPendingNotifications)) {
+    var id = stableId('${candidate.course.id}@${candidate.week}');
+    while (!usedIds.add(id)) {
+      id = (id + 1) & 0x7fffffff;
+    }
+    plans.add(
+      CourseReminderPlan(
+        id: id,
+        course: candidate.course,
+        week: candidate.week,
+        reminderTime: candidate.reminderTime,
+      ),
+    );
+  }
+  return plans;
+}
+
 /// 课程提醒通知服务
 /// 封装 flutter_local_notifications，提供课程提醒的调度和管理
 class NotificationService {
   static final NotificationService _instance = NotificationService._();
   factory NotificationService() => _instance;
   NotificationService._();
+
+  // Samsung devices reject apps with 500 or more alarms. Leave headroom for
+  // other app/plugin alarms while still covering a typical full semester.
+  static const int androidPendingLimit = 450;
+  // Apple platforms retain at most 64 pending local notifications per app.
+  static const int darwinPendingLimit = 64;
 
   final FlutterLocalNotificationsPlugin _plugin =
       FlutterLocalNotificationsPlugin();
@@ -79,79 +196,36 @@ class NotificationService {
     debugPrint('Notification tapped: ${response.payload}');
   }
 
-  /// 为当前周的所有课程调度提醒通知
-  /// [courses] 当前课表集的课程列表
-  /// [timeSlots] 时间槽列表（用于计算具体提醒时间）
-  /// [currentWeek] 当前教学周
-  Future<void> scheduleWeeklyReminders({
+  /// Schedules the nearest future reminders across the remaining semester.
+  Future<void> scheduleFutureReminders({
     required List<Course> courses,
     required List<TimeSlot> timeSlots,
-    required int currentWeek,
     required DateTime semesterStart,
+    required int maxPendingNotifications,
   }) async {
     if (!_initialized) return;
 
-    // 先取消所有已有通知
     await cancelAll();
-
     final now = DateTime.now();
-    int scheduledCount = 0;
+    final plans = buildCourseReminderPlans(
+      courses: courses,
+      timeSlots: timeSlots,
+      semesterStart: semesterStart,
+      now: now,
+      maxPendingNotifications: maxPendingNotifications,
+    );
 
-    for (final course in courses) {
-      if (course.reminderMinutesBefore <= 0) continue;
-      if (!course.isActiveInWeek(currentWeek)) continue;
-
-      // 计算该课程在本周的具体日期
-      final weekStart = semesterStart.add(
-        Duration(days: (currentWeek - 1) * 7),
-      );
-      final courseDate = weekStart.add(
-        Duration(days: course.day - 1),
-      ); // day 从 1 开始
-
-      // 获取上课开始时间
-      TimeSlot? slot;
-      for (final candidate in timeSlots) {
-        if (candidate.period == course.startPeriod) {
-          slot = candidate;
-          break;
-        }
-      }
-      if (slot == null) continue;
-      final timeParts = slot.startTime.split(':');
-      if (timeParts.length < 2) continue;
-      final hour = int.tryParse(timeParts[0]);
-      final minute = int.tryParse(timeParts[1]);
-      if (hour == null || minute == null) continue;
-
-      // 构建完整的上课时间
-      final classTime = DateTime(
-        courseDate.year,
-        courseDate.month,
-        courseDate.day,
-        hour,
-        minute,
-      );
-
-      // 提前提醒时间
-      final reminderTime = classTime.subtract(
-        Duration(minutes: course.reminderMinutesBefore),
-      );
-
-      // 跳过已过去的提醒
-      if (reminderTime.isBefore(now)) continue;
-
-      // 调度通知
-      final id = stableId(course.id);
+    for (final plan in plans) {
+      final course = plan.course;
       final body = course.room.isNotEmpty
           ? '${course.room}${course.teacher.isNotEmpty ? " · ${course.teacher}" : ""}'
           : (course.teacher.isNotEmpty ? course.teacher : '');
 
       await _plugin.zonedSchedule(
-        id,
+        plan.id,
         '${course.name} - ${course.reminderMinutesBefore}分钟后上课',
         body,
-        tz.TZDateTime.from(reminderTime, tz.local),
+        tz.TZDateTime.from(plan.reminderTime, tz.local),
         const NotificationDetails(
           android: AndroidNotificationDetails(
             'course_reminder',
@@ -172,11 +246,11 @@ class NotificationService {
             UILocalNotificationDateInterpretation.absoluteTime,
         payload: course.id,
       );
-      scheduledCount++;
     }
 
     debugPrint(
-      'Scheduled $scheduledCount course reminders for week $currentWeek',
+      'Scheduled ${plans.length} future course reminders '
+      '(limit: $maxPendingNotifications)',
     );
   }
 
@@ -189,8 +263,12 @@ class NotificationService {
   /// 取消指定课程的通知
   Future<void> cancelForCourse(String courseId) async {
     if (!_initialized) return;
-    final id = stableId(courseId);
-    await _plugin.cancel(id);
+    final pending = await _plugin.pendingNotificationRequests();
+    for (final request in pending) {
+      if (request.payload == courseId) {
+        await _plugin.cancel(request.id);
+      }
+    }
   }
 
   /// 检查通知权限状态

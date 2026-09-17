@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import '../../providers/schedule_provider.dart';
+import '../../utils/constants.dart';
 import 'settings_widgets.dart';
 
 class SemesterSection extends StatelessWidget {
@@ -16,9 +17,19 @@ class SemesterSection extends StatelessWidget {
       firstDate: DateTime(2020),
       lastDate: DateTime(2035),
     );
-    if (date != null) {
-      await provider.setSemesterStart(date);
-    }
+    if (date == null || !context.mounted) return;
+
+    final normalized = normalizeSemesterStart(date);
+    await provider.setSemesterStart(normalized);
+    if (!context.mounted || normalized == date) return;
+
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          '已自动调整为本周周一：${normalized.year}年${normalized.month}月${normalized.day}日',
+        ),
+      ),
+    );
   }
 
   @override
@@ -33,7 +44,7 @@ class SemesterSection extends StatelessWidget {
         Card(
           child: ListTile(
             leading: const Icon(Icons.date_range),
-            title: const Text('学期开始日期'),
+            title: const Text('第一教学周周一'),
             subtitle: Text(
               '${provider.semesterStart.year}年${provider.semesterStart.month}月${provider.semesterStart.day}日',
             ),

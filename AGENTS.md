@@ -28,10 +28,12 @@ lib/
 ├── pages/
 │   ├── schedule_page.dart           # 主页：PageView 横向滑动 + 侧边栏 + 课表集切换
 │   ├── course_edit_page.dart        # 课程编辑表单
+│   ├── course_detail_sheet.dart     # 课程详情只读浏览面板
 │   ├── time_setting_page.dart       # 时间表配置
 │   ├── settings_page.dart           # 设置页（主题、导出/导入、Excel导入）
 │   ├── schedule_set_manage_page.dart # 课表集管理（创建/重命名/删除）
-│   └── about_page.dart              # 关于页面（版本、平台、技术栈）
+│   ├── about_page.dart              # 关于页面（版本、平台、技术栈）
+│   └── edu_import/                  # 教务系统与OCR导入相关页面与逻辑
 ├── widgets/
 │   ├── week_grid.dart         # 周课表网格（课程色块定位、重叠处理）
 │   ├── course_card.dart       # 课程色块卡片

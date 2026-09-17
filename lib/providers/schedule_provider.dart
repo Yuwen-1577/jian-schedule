@@ -105,10 +105,11 @@ class ScheduleProvider extends ChangeNotifier {
 
   // 设置学期开始日期
   Future<void> setSemesterStart(DateTime date) async {
-    _semesterStart = date;
+    final normalized = normalizeSemesterStart(date);
+    _semesterStart = normalized;
     final set = activeSet;
     if (set != null) {
-      set.semesterStart = date;
+      set.semesterStart = normalized;
       await _db.updateScheduleSet(set);
     }
     recalculateWeek();
@@ -118,11 +119,6 @@ class ScheduleProvider extends ChangeNotifier {
   // 加载数据
   Future<void> loadData() async {
     _prefs = await SharedPreferences.getInstance();
-
-    final needsReschedule = _prefs!.getBool('boot_reschedule_needed') ?? false;
-    if (needsReschedule) {
-      await _prefs!.remove('boot_reschedule_needed');
-    }
 
     _scheduleSets = await _db.getScheduleSets();
 
@@ -141,7 +137,12 @@ class ScheduleProvider extends ChangeNotifier {
     // 设置学期开始日期
     final set = activeSet;
     if (set != null) {
-      _semesterStart = set.semesterStart;
+      final normalized = normalizeSemesterStart(set.semesterStart);
+      _semesterStart = normalized;
+      if (normalized != set.semesterStart) {
+        set.semesterStart = normalized;
+        await _db.updateScheduleSet(set);
+      }
     }
     await _loadCoursesForActiveSet();
     _timeSlots = await _db.getTimeSlots();
@@ -165,7 +166,12 @@ class ScheduleProvider extends ChangeNotifier {
     await _prefs?.setString('activeSetId', _activeSetId);
     final set = activeSet;
     if (set != null) {
-      _semesterStart = set.semesterStart;
+      final normalized = normalizeSemesterStart(set.semesterStart);
+      _semesterStart = normalized;
+      if (normalized != set.semesterStart) {
+        set.semesterStart = normalized;
+        await _db.updateScheduleSet(set);
+      }
     }
     await _loadCoursesForActiveSet();
     recalculateWeek();
@@ -391,16 +397,14 @@ class ScheduleProvider extends ChangeNotifier {
       return;
     }
     try {
-      final teachingWeek = calculateCurrentTeachingWeek(_semesterStart);
-      if (teachingWeek == null) {
-        await NotificationService().cancelAll();
-        return;
-      }
-      await NotificationService().scheduleWeeklyReminders(
+      final pendingLimit = Platform.isAndroid
+          ? NotificationService.androidPendingLimit
+          : NotificationService.darwinPendingLimit;
+      await NotificationService().scheduleFutureReminders(
         courses: _courses,
         timeSlots: _timeSlots,
-        currentWeek: teachingWeek,
         semesterStart: _semesterStart,
+        maxPendingNotifications: pendingLimit,
       );
     } catch (e) {
       debugPrint('通知调度失败: $e');

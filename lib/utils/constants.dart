@@ -40,26 +40,24 @@ bool isDarkColor(int colorValue) {
   return luminance < 0.5;
 }
 
+/// 将任意日期归一化为其所在教学周的周一（00:00）。
+///
+/// 课表的星期字段固定使用周一到周日，因此学期边界也必须使用同一规则，
+/// 否则选择周中日期会让整学期的周次整体错位。
+DateTime normalizeSemesterStart(DateTime date) {
+  final dateOnly = DateTime(date.year, date.month, date.day);
+  return dateOnly.subtract(Duration(days: dateOnly.weekday - DateTime.monday));
+}
+
 // 学期开始日期 (动态计算：取最近的周一作为默认值)
 DateTime get defaultSemesterStart {
-  final now = DateTime.now();
-  // 往前推到最近的周一
-  final daysFromMonday = now.weekday - 1;
-  return DateTime(
-    now.year,
-    now.month,
-    now.day,
-  ).subtract(Duration(days: daysFromMonday));
+  return normalizeSemesterStart(DateTime.now());
 }
 
 // 计算指定日期对应的教学周。
 // 统一截断为日期，避免学期起始时间的时分秒导致边界偏差。
 int? calculateTeachingWeekOrNull(DateTime semesterStart, DateTime date) {
-  final startDate = DateTime(
-    semesterStart.year,
-    semesterStart.month,
-    semesterStart.day,
-  );
+  final startDate = normalizeSemesterStart(semesterStart);
   final targetDate = DateTime(date.year, date.month, date.day);
   final diffDays = targetDate.difference(startDate).inDays;
   if (diffDays < 0) return null;
@@ -73,11 +71,7 @@ int calculateTeachingWeek(DateTime semesterStart, DateTime date) {
   final teachingWeek = calculateTeachingWeekOrNull(semesterStart, date);
   if (teachingWeek != null) return teachingWeek;
 
-  final startDate = DateTime(
-    semesterStart.year,
-    semesterStart.month,
-    semesterStart.day,
-  );
+  final startDate = normalizeSemesterStart(semesterStart);
   final targetDate = DateTime(date.year, date.month, date.day);
   return targetDate.isBefore(startDate) ? 1 : maxWeekCount;
 }

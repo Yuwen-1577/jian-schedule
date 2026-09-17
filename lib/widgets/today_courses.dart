@@ -22,8 +22,9 @@ class TodayCourses extends StatelessWidget {
     final courses = provider.getTodayCourses();
     final timeSlots = provider.timeSlots;
 
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
+    return ListView(
+      padding: const EdgeInsets.only(bottom: Gap.lg),
+      keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
       children: [
         Padding(
           padding: const EdgeInsets.symmetric(
@@ -71,7 +72,8 @@ class TodayCourses extends StatelessWidget {
                   CourseDetailBottomSheet.show(context, course: course),
             ),
           ),
-        if (timeSlots.isNotEmpty) const _CurrentTimeIndicator(),
+        if (actualTeachingWeek != null && timeSlots.isNotEmpty)
+          const _CurrentTimeIndicator(),
       ],
     );
   }

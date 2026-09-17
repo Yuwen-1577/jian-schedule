@@ -17,27 +17,23 @@ class _HomePageState extends State<HomePage> {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      body: Stack(
-        children: [
-          IndexedStack(
-            index: _currentIndex,
-            children: const [SchedulePage(), DayViewPage()],
+      body: IndexedStack(
+        index: _currentIndex,
+        children: const [SchedulePage(), DayViewPage()],
+      ),
+      bottomNavigationBar: SafeArea(
+        top: false,
+        minimum: const EdgeInsets.fromLTRB(Gap.lg, 0, Gap.lg, Gap.xl),
+        child: Center(
+          heightFactor: 1,
+          child: _ExpandablePillNavigation(
+            currentIndex: _currentIndex,
+            onChanged: (index) {
+              if (index == _currentIndex) return;
+              setState(() => _currentIndex = index);
+            },
           ),
-          Positioned(
-            left: 0,
-            right: 0,
-            bottom: Gap.xl,
-            child: Center(
-              child: _ExpandablePillNavigation(
-                currentIndex: _currentIndex,
-                onChanged: (index) {
-                  if (index == _currentIndex) return;
-                  setState(() => _currentIndex = index);
-                },
-              ),
-            ),
-          ),
-        ],
+        ),
       ),
     );
   }
