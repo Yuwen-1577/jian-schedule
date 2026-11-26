@@ -2,6 +2,7 @@ import 'dart:convert';
 
 class Course {
   final String id;
+  final String? subjectId;
   String name;
   String room;
   String teacher;
@@ -16,6 +17,7 @@ class Course {
 
   Course({
     required this.id,
+    this.subjectId,
     required this.name,
     this.room = '',
     this.teacher = '',
@@ -108,6 +110,7 @@ class Course {
   factory Course.fromMap(Map<String, dynamic> map) {
     return Course(
       id: map['id'] as String? ?? '',
+      subjectId: map['subjectId'] as String? ?? map['subject_id'] as String?,
       name: map['name'] as String? ?? '',
       room: map['room'] as String? ?? '',
       teacher: map['teacher'] as String? ?? '',
@@ -129,6 +132,7 @@ class Course {
 
   Course copyWith({
     String? id,
+    String? subjectId,
     String? name,
     String? room,
     String? teacher,
@@ -143,6 +147,7 @@ class Course {
   }) {
     return Course(
       id: id ?? this.id,
+      subjectId: subjectId ?? this.subjectId,
       name: name ?? this.name,
       room: room ?? this.room,
       teacher: teacher ?? this.teacher,

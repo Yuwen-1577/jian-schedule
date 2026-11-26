@@ -1,312 +1,1379 @@
 import 'dart:convert';
-import 'package:sqflite/sqflite.dart';
-import 'package:path/path.dart';
-import '../models/course.dart';
-import 'edu_import/edu_import_transaction.dart';
-import '../models/schedule_set.dart';
-import 'schedule_data_validator.dart';
-import '../models/time_slot.dart';
-import '../utils/constants.dart';
 
+import 'package:flutter/foundation.dart';
+import 'package:path/path.dart';
+import 'package:sqflite/sqflite.dart';
+import 'package:uuid/uuid.dart';
+
+import '../models/course.dart';
+import '../models/schedule_set.dart';
+import '../models/time_slot.dart';
+import '../models/workspace/workspace_models.dart';
+import '../utils/constants.dart';
+import 'database_schema.dart';
+import 'schedule_data_validator.dart';
+import 'wakeup_bin_parser.dart';
+
+/// 本地优先（Local-First）数据库服务（SQLite Schema v5）。
+///
+/// 底层采用单数据源的 v5 同步表结构（`semesters` / `subjects` / `schedule_slots` /
+/// `semester_time_slots` / `task_events` / `course_notes` / `quiz_questions` /
+/// `quiz_attempts` + `sync_meta`），同时保留面向现有 UI 与小部件的 `Course` 投影接口，
+/// 并内置账号数据认领与增量云同步原语。
 class DatabaseService {
-  static Database? _database;
+  static Database? _sharedDatabase;
   static final DatabaseService _instance = DatabaseService._internal();
 
   factory DatabaseService() => _instance;
-  DatabaseService._internal();
+  DatabaseService._internal() : _injectedDb = null;
 
+  /// 测试专用构造：直接注入内存 SQLite 数据库，不触碰本机磁盘。
+  @visibleForTesting
+  DatabaseService.withDatabase(Database db) : _injectedDb = db;
+
+  final Database? _injectedDb;
   Future<Database>? _initDbFuture;
 
   Future<Database> get database async {
-    if (_database != null) return _database!;
+    if (_injectedDb != null) return _injectedDb;
+    if (_sharedDatabase != null) return _sharedDatabase!;
     _initDbFuture ??= _initDatabase();
-    _database = await _initDbFuture!;
-    return _database!;
+    _sharedDatabase = await _initDbFuture!;
+    return _sharedDatabase!;
   }
 
   Future<Database> _initDatabase() async {
     final dbPath = await getDatabasesPath();
     final path = join(dbPath, 'schedule.db');
-    return await openDatabase(
+    return openDatabase(
       path,
-      version: 4,
-      onConfigure: _onConfigure,
-      onCreate: _onCreate,
-      onUpgrade: _onUpgrade,
+      version: WorkspaceDatabaseSchema.version,
+      onConfigure: onConfigure,
+      onCreate: onCreate,
+      onUpgrade: onUpgrade,
     );
   }
 
-  Future<void> _onConfigure(Database db) async {
+  @visibleForTesting
+  static Future<void> onConfigure(Database db) async {
     await db.execute('PRAGMA foreign_keys = ON');
   }
 
-  Future<void> _onCreate(Database db, int version) async {
-    await db.execute('''
-      CREATE TABLE schedule_sets (
-        id TEXT PRIMARY KEY,
-        name TEXT NOT NULL,
-        semesterStart TEXT NOT NULL,
-        sortOrder INTEGER DEFAULT 0
-      )
-    ''');
-    await db.execute('''
-      CREATE TABLE courses (
-        id TEXT PRIMARY KEY,
-        name TEXT NOT NULL,
-        room TEXT DEFAULT '',
-        teacher TEXT DEFAULT '',
-        day INTEGER NOT NULL,
-        startPeriod INTEGER NOT NULL,
-        duration INTEGER DEFAULT 2,
-        startWeek INTEGER DEFAULT 1,
-        endWeek INTEGER DEFAULT 20,
-        weekType INTEGER DEFAULT 0,
-        activeWeeks TEXT DEFAULT '[]',
-        colorValue INTEGER DEFAULT 0xFF4CAF50,
-        note TEXT DEFAULT '',
-        scheduleSetId TEXT DEFAULT '',
-        reminderMinutesBefore INTEGER DEFAULT 15,
-        FOREIGN KEY (scheduleSetId) REFERENCES schedule_sets(id) ON DELETE CASCADE
-      )
-    ''');
-    await db.execute('''
-      CREATE TABLE time_slots (
-        period INTEGER PRIMARY KEY,
-        startTime TEXT NOT NULL,
-        endTime TEXT NOT NULL
-      )
-    ''');
-    // 插入默认课表集
-    await db.insert('schedule_sets', {
-      'id': defaultSetId,
-      'name': '我的课表',
-      'semesterStart': defaultSemesterStart.toIso8601String(),
-      'sortOrder': 0,
-    });
-    // 插入默认时间表
-    for (final slot in defaultTimeSlots) {
-      await db.insert('time_slots', slot.toMap());
-    }
+  @visibleForTesting
+  static Future<void> onCreate(Database db, int version) async {
+    await WorkspaceDatabaseSchema.createV5Tables(db);
+    await WorkspaceDatabaseSchema.seedDefaultWorkspace(db);
   }
 
-  Future<void> _onUpgrade(Database db, int oldVersion, int newVersion) async {
+  @visibleForTesting
+  static Future<void> onUpgrade(
+    Database db,
+    int oldVersion,
+    int newVersion,
+  ) async {
     if (oldVersion < 2) {
-      // 创建 schedule_sets 表
       await db.execute('''
-        CREATE TABLE schedule_sets (
+        CREATE TABLE IF NOT EXISTS schedule_sets (
           id TEXT PRIMARY KEY,
           name TEXT NOT NULL,
           semesterStart TEXT NOT NULL,
           sortOrder INTEGER DEFAULT 0
         )
       ''');
-      // 插入默认课表集
       await db.insert('schedule_sets', {
         'id': defaultSetId,
         'name': '我的课表',
         'semesterStart': defaultSemesterStart.toIso8601String(),
         'sortOrder': 0,
-      });
-      // courses 表新增 scheduleSetId 列
-      await db.execute(
-        "ALTER TABLE courses ADD COLUMN scheduleSetId TEXT DEFAULT ''",
+      }, conflictAlgorithm: ConflictAlgorithm.ignore);
+      await _addColumnIfMissing(
+        db,
+        'courses',
+        'scheduleSetId',
+        "TEXT DEFAULT ''",
       );
-      // 现有课程归入默认集
       await db.update('courses', {'scheduleSetId': defaultSetId});
     }
     if (oldVersion < 3) {
-      // v3: 课程提醒字段
-      await db.execute(
-        "ALTER TABLE courses ADD COLUMN reminderMinutesBefore INTEGER DEFAULT 15",
+      await _addColumnIfMissing(
+        db,
+        'courses',
+        'reminderMinutesBefore',
+        'INTEGER DEFAULT 15',
       );
     }
     if (oldVersion < 4) {
-      // v4: 自定义上课周数
-      await db.execute(
-        "ALTER TABLE courses ADD COLUMN activeWeeks TEXT DEFAULT '[]'",
+      await _addColumnIfMissing(
+        db,
+        'courses',
+        'activeWeeks',
+        "TEXT DEFAULT '[]'",
       );
+    }
+    if (oldVersion < 5) {
+      await WorkspaceDatabaseSchema.migrateFromLegacyV4(db);
     }
   }
 
-  // ============ 课表集 CRUD ============
-
-  Future<List<ScheduleSet>> getScheduleSets() async {
-    final db = await database;
-    final maps = await db.query('schedule_sets', orderBy: 'sortOrder ASC');
-    return maps.map((map) => ScheduleSet.fromMap(map)).toList();
+  static Future<void> _addColumnIfMissing(
+    Database db,
+    String table,
+    String column,
+    String definition,
+  ) async {
+    final cols = await db.rawQuery('PRAGMA table_info($table)');
+    if (cols.any((c) => c['name'] == column)) return;
+    await db.execute('ALTER TABLE $table ADD COLUMN $column $definition');
   }
 
-  Future<ScheduleSet?> getScheduleSet(String id) async {
+  // ============ 云端账号与增量同步原语 ============
+
+  Future<String?> getSyncMeta(String key) async {
     final db = await database;
-    final maps = await db.query(
-      'schedule_sets',
+    final rows = await db.query(
+      'sync_meta',
+      where: 'key = ?',
+      whereArgs: [key],
+      limit: 1,
+    );
+    if (rows.isEmpty) return null;
+    return rows.first['value'] as String?;
+  }
+
+  Future<void> setSyncMeta(String key, String value) async {
+    final db = await database;
+    await db.insert('sync_meta', {
+      'key': key,
+      'value': value,
+    }, conflictAlgorithm: ConflictAlgorithm.replace);
+  }
+
+  Future<String?> getCurrentOwnerId() => getSyncMeta('current_owner_id');
+
+  /// 用户首次登录账号后，将本机所有未归属（`owner_id IS NULL`）游客数据认领到该账号并标脏，准备上云。
+  Future<int> claimLocalDataForOwner(String ownerId, {DateTime? clock}) async {
+    final db = await database;
+    final nowIso = (clock ?? DateTime.now()).toUtc().toIso8601String();
+    var updatedTotal = 0;
+
+    await db.transaction((txn) async {
+      for (final table in WorkspaceDatabaseSchema.syncableTables) {
+        final count = await txn.update(
+          table,
+          {
+            'owner_id': ownerId,
+            'updated_at': nowIso,
+            'sync_status': SyncStatus.dirty.code,
+          },
+          where: 'owner_id IS NULL',
+        );
+        updatedTotal += count;
+      }
+      await txn.insert('sync_meta', {
+        'key': 'current_owner_id',
+        'value': ownerId,
+      }, conflictAlgorithm: ConflictAlgorithm.replace);
+    });
+
+    return updatedTotal;
+  }
+
+  /// 按外键父→子拓扑顺序收集所有待推送至服务器的本地脏记录（含软删除墓碑）。
+  Future<SyncChangeSet> collectDirtyChanges({String? ownerId}) async {
+    final db = await database;
+    final tables = <String, List<Map<String, dynamic>>>{};
+
+    for (final table in WorkspaceDatabaseSchema.syncableTables) {
+      final rows = ownerId == null
+          ? await db.query(
+              table,
+              where: 'sync_status = ?',
+              whereArgs: [SyncStatus.dirty.code],
+            )
+          : await db.query(
+              table,
+              where: 'sync_status = ? AND (owner_id = ? OR owner_id IS NULL)',
+              whereArgs: [SyncStatus.dirty.code, ownerId],
+            );
+      if (rows.isNotEmpty) {
+        tables[table] = rows.map((row) {
+          final map = Map<String, dynamic>.from(row);
+          map.remove('sync_status');
+          return map;
+        }).toList();
+      }
+    }
+
+    return SyncChangeSet(tables: tables, generatedAt: DateTime.now().toUtc());
+  }
+
+  /// 服务器确认落库后批量清除脏标记。
+  Future<void> markRowsSynced(Map<String, List<String>> idsByTable) async {
+    final db = await database;
+    await db.transaction((txn) async {
+      for (final entry in idsByTable.entries) {
+        if (!WorkspaceDatabaseSchema.syncableTables.contains(entry.key)) {
+          continue;
+        }
+        if (entry.value.isEmpty) continue;
+        final placeholders = List.filled(entry.value.length, '?').join(',');
+        await txn.rawUpdate(
+          'UPDATE ${entry.key} SET sync_status = ? WHERE id IN ($placeholders)',
+          [SyncStatus.synced.code, ...entry.value],
+        );
+      }
+    });
+  }
+
+  /// 应用服务端下发的增量变更，按父→子外键拓扑顺序执行 Last-Write-Wins（UTC `updated_at`）合并。
+  Future<int> applyRemoteChanges(
+    Map<String, List<Map<String, dynamic>>> remoteTables,
+  ) async {
+    final db = await database;
+    var appliedCount = 0;
+
+    await db.transaction((txn) async {
+      for (final table in WorkspaceDatabaseSchema.syncableTables) {
+        final rows = remoteTables[table];
+        if (rows == null || rows.isEmpty) continue;
+
+        for (final rawRow in rows) {
+          final id = rawRow['id'] as String?;
+          if (id == null || id.isEmpty) continue;
+          final remoteUpdated = DateTime.tryParse(
+            rawRow['updated_at'] as String? ?? '',
+          )?.toUtc();
+
+          final existing = await txn.query(
+            table,
+            columns: ['updated_at', 'sync_status'],
+            where: 'id = ?',
+            whereArgs: [id],
+            limit: 1,
+          );
+
+          var shouldApply = true;
+          if (existing.isNotEmpty) {
+            final localUpdated = DateTime.tryParse(
+              existing.first['updated_at'] as String? ?? '',
+            )?.toUtc();
+            final localDirty =
+                (existing.first['sync_status'] as int? ?? 0) ==
+                SyncStatus.dirty.code;
+            if (localDirty &&
+                localUpdated != null &&
+                (remoteUpdated == null ||
+                    localUpdated.isAfter(remoteUpdated))) {
+              // 本地存在更新的未同步修改，不覆盖
+              shouldApply = false;
+            }
+          }
+
+          if (shouldApply) {
+            final normalized = WorkspaceDatabaseSchema.normalizeRemoteRow(
+              table,
+              rawRow,
+            );
+            await txn.insert(
+              table,
+              normalized,
+              conflictAlgorithm: ConflictAlgorithm.replace,
+            );
+            appliedCount++;
+          }
+        }
+      }
+    });
+
+    return appliedCount;
+  }
+
+  // ============ v3 工作台领域 CRUD ============
+
+  Future<List<Semester>> getSemesters() async {
+    final db = await database;
+    final rows = await db.query(
+      'semesters',
+      where: 'deleted_at IS NULL',
+      orderBy: 'sort_order ASC, created_at ASC',
+    );
+    return rows.map(Semester.fromMap).toList();
+  }
+
+  Future<Semester?> getSemester(String id) async {
+    final db = await database;
+    final rows = await db.query(
+      'semesters',
+      where: 'id = ? AND deleted_at IS NULL',
+      whereArgs: [id],
+      limit: 1,
+    );
+    return rows.isEmpty ? null : Semester.fromMap(rows.first);
+  }
+
+  Future<void> upsertSemester(Semester semester) async {
+    final db = await database;
+    final ownerId = semester.sync.ownerId ?? await getCurrentOwnerId();
+    final updated = semester.copyWith(
+      sync: semester.sync.markDirty(ownerId: ownerId),
+    );
+    await db.insert(
+      'semesters',
+      updated.toMap(),
+      conflictAlgorithm: ConflictAlgorithm.replace,
+    );
+  }
+
+  Future<void> softDeleteSemester(String semesterId) async {
+    final db = await database;
+    final nowIso = DateTime.now().toUtc().toIso8601String();
+    await db.transaction((txn) async {
+      await _softDeleteSemesterInTxn(txn, semesterId, nowIso);
+    });
+  }
+
+  Future<void> _softDeleteSemesterInTxn(
+    Transaction txn,
+    String semesterId,
+    String nowIso,
+  ) async {
+    final subjects = await txn.query(
+      'subjects',
+      columns: ['id'],
+      where: 'semester_id = ? AND deleted_at IS NULL',
+      whereArgs: [semesterId],
+    );
+    for (final row in subjects) {
+      await _softDeleteSubjectInTxn(txn, row['id'] as String, nowIso);
+    }
+    await txn.update(
+      'task_events',
+      {
+        'deleted_at': nowIso,
+        'updated_at': nowIso,
+        'sync_status': SyncStatus.dirty.code,
+      },
+      where: 'semester_id = ? AND deleted_at IS NULL',
+      whereArgs: [semesterId],
+    );
+    await txn.update(
+      'semester_time_slots',
+      {
+        'deleted_at': nowIso,
+        'updated_at': nowIso,
+        'sync_status': SyncStatus.dirty.code,
+      },
+      where: 'semester_id = ? AND deleted_at IS NULL',
+      whereArgs: [semesterId],
+    );
+    await txn.update(
+      'semesters',
+      {
+        'deleted_at': nowIso,
+        'updated_at': nowIso,
+        'sync_status': SyncStatus.dirty.code,
+      },
+      where: 'id = ?',
+      whereArgs: [semesterId],
+    );
+  }
+
+  Future<List<Subject>> getSubjectsBySemester(String semesterId) async {
+    final db = await database;
+    final rows = await db.query(
+      'subjects',
+      where: 'semester_id = ? AND deleted_at IS NULL',
+      whereArgs: [semesterId],
+      orderBy: 'name ASC',
+    );
+    return rows.map(Subject.fromMap).toList();
+  }
+
+  Future<Subject?> getSubject(String id) async {
+    final db = await database;
+    final rows = await db.query(
+      'subjects',
+      where: 'id = ? AND deleted_at IS NULL',
+      whereArgs: [id],
+      limit: 1,
+    );
+    return rows.isEmpty ? null : Subject.fromMap(rows.first);
+  }
+
+  Future<void> upsertSubject(Subject subject) async {
+    final db = await database;
+    final ownerId = subject.sync.ownerId ?? await getCurrentOwnerId();
+    final updated = subject.copyWith(
+      sync: subject.sync.markDirty(ownerId: ownerId),
+    );
+    await db.insert(
+      'subjects',
+      updated.toMap(),
+      conflictAlgorithm: ConflictAlgorithm.replace,
+    );
+  }
+
+  Future<void> softDeleteSubject(String subjectId) async {
+    final db = await database;
+    final nowIso = DateTime.now().toUtc().toIso8601String();
+    await db.transaction((txn) async {
+      await _softDeleteSubjectInTxn(txn, subjectId, nowIso);
+    });
+  }
+
+  Future<void> _softDeleteSubjectInTxn(
+    Transaction txn,
+    String subjectId,
+    String nowIso,
+  ) async {
+    final dirtyDelete = {
+      'deleted_at': nowIso,
+      'updated_at': nowIso,
+      'sync_status': SyncStatus.dirty.code,
+    };
+    await txn.update(
+      'schedule_slots',
+      dirtyDelete,
+      where: 'subject_id = ? AND deleted_at IS NULL',
+      whereArgs: [subjectId],
+    );
+    await txn.update(
+      'course_notes',
+      dirtyDelete,
+      where: 'subject_id = ? AND deleted_at IS NULL',
+      whereArgs: [subjectId],
+    );
+    final questions = await txn.query(
+      'quiz_questions',
+      columns: ['id'],
+      where: 'subject_id = ? AND deleted_at IS NULL',
+      whereArgs: [subjectId],
+    );
+    for (final q in questions) {
+      await txn.update(
+        'quiz_attempts',
+        dirtyDelete,
+        where: 'question_id = ? AND deleted_at IS NULL',
+        whereArgs: [q['id']],
+      );
+    }
+    await txn.update(
+      'quiz_questions',
+      dirtyDelete,
+      where: 'subject_id = ? AND deleted_at IS NULL',
+      whereArgs: [subjectId],
+    );
+    await txn.update(
+      'task_events',
+      {
+        'subject_id': null,
+        'updated_at': nowIso,
+        'sync_status': SyncStatus.dirty.code,
+      },
+      where: 'subject_id = ? AND deleted_at IS NULL',
+      whereArgs: [subjectId],
+    );
+    await txn.update(
+      'subjects',
+      dirtyDelete,
+      where: 'id = ?',
+      whereArgs: [subjectId],
+    );
+  }
+
+  Future<List<ScheduleSlot>> getScheduleSlotsBySubject(String subjectId) async {
+    final db = await database;
+    final rows = await db.query(
+      'schedule_slots',
+      where: 'subject_id = ? AND deleted_at IS NULL',
+      whereArgs: [subjectId],
+      orderBy: 'day ASC, start_period ASC',
+    );
+    return rows.map(ScheduleSlot.fromMap).toList();
+  }
+
+  Future<void> upsertScheduleSlot(ScheduleSlot slot) async {
+    final db = await database;
+    final ownerId = slot.sync.ownerId ?? await getCurrentOwnerId();
+    final updated = slot.copyWith(sync: slot.sync.markDirty(ownerId: ownerId));
+    await db.insert(
+      'schedule_slots',
+      updated.toMap(),
+      conflictAlgorithm: ConflictAlgorithm.replace,
+    );
+  }
+
+  Future<void> softDeleteScheduleSlot(String slotId) async {
+    final db = await database;
+    final nowIso = DateTime.now().toUtc().toIso8601String();
+    await db.update(
+      'schedule_slots',
+      {
+        'deleted_at': nowIso,
+        'updated_at': nowIso,
+        'sync_status': SyncStatus.dirty.code,
+      },
+      where: 'id = ?',
+      whereArgs: [slotId],
+    );
+  }
+
+  // ---- DDL 与考试 ----
+
+  Future<List<TaskEvent>> getTaskEvents({
+    required String semesterId,
+    String? subjectId,
+    bool includeDone = true,
+  }) async {
+    final db = await database;
+    final whereParts = <String>['semester_id = ?', 'deleted_at IS NULL'];
+    final args = <Object?>[semesterId];
+    if (subjectId != null) {
+      whereParts.add('subject_id = ?');
+      args.add(subjectId);
+    }
+    if (!includeDone) {
+      whereParts.add('is_done = 0');
+    }
+    final rows = await db.query(
+      'task_events',
+      where: whereParts.join(' AND '),
+      whereArgs: args,
+      orderBy: 'is_done ASC, due_at ASC',
+    );
+    return rows.map(TaskEvent.fromMap).toList();
+  }
+
+  Future<void> upsertTaskEvent(TaskEvent event) async {
+    final db = await database;
+    final ownerId = event.sync.ownerId ?? await getCurrentOwnerId();
+    final updated = event.copyWith(
+      sync: event.sync.markDirty(ownerId: ownerId),
+    );
+    await db.insert(
+      'task_events',
+      updated.toMap(),
+      conflictAlgorithm: ConflictAlgorithm.replace,
+    );
+  }
+
+  Future<void> softDeleteTaskEvent(String id) async {
+    final db = await database;
+    final nowIso = DateTime.now().toUtc().toIso8601String();
+    await db.update(
+      'task_events',
+      {
+        'deleted_at': nowIso,
+        'updated_at': nowIso,
+        'sync_status': SyncStatus.dirty.code,
+      },
       where: 'id = ?',
       whereArgs: [id],
     );
-    if (maps.isEmpty) return null;
-    return ScheduleSet.fromMap(maps.first);
   }
 
-  Future<void> insertScheduleSet(ScheduleSet set) async {
+  // ---- 课程 Markdown 笔记 ----
+
+  Future<List<CourseNote>> getNotesBySubject(String subjectId) async {
     final db = await database;
+    final rows = await db.query(
+      'course_notes',
+      where: 'subject_id = ? AND deleted_at IS NULL',
+      whereArgs: [subjectId],
+      orderBy: 'is_pinned DESC, updated_at DESC',
+    );
+    return rows.map(CourseNote.fromMap).toList();
+  }
+
+  Future<void> upsertCourseNote(CourseNote note) async {
+    final db = await database;
+    final ownerId = note.sync.ownerId ?? await getCurrentOwnerId();
+    final updated = note.copyWith(sync: note.sync.markDirty(ownerId: ownerId));
     await db.insert(
-      'schedule_sets',
-      set.toMap(),
+      'course_notes',
+      updated.toMap(),
       conflictAlgorithm: ConflictAlgorithm.replace,
     );
   }
 
-  Future<void> updateScheduleSet(ScheduleSet set) async {
+  Future<void> softDeleteCourseNote(String id) async {
     final db = await database;
+    final nowIso = DateTime.now().toUtc().toIso8601String();
     await db.update(
-      'schedule_sets',
-      set.toMap(),
+      'course_notes',
+      {
+        'deleted_at': nowIso,
+        'updated_at': nowIso,
+        'sync_status': SyncStatus.dirty.code,
+      },
       where: 'id = ?',
-      whereArgs: [set.id],
+      whereArgs: [id],
     );
   }
 
-  Future<void> deleteScheduleSet(String id) async {
-    try {
-      final db = await database;
-      await db.delete('courses', where: 'scheduleSetId = ?', whereArgs: [id]);
-      await db.delete('schedule_sets', where: 'id = ?', whereArgs: [id]);
-    } on DatabaseException catch (e) {
-      throw Exception('删除课表集失败: $e');
-    }
-  }
+  // ---- 课程题库与错题本 ----
 
-  // ============ 课程 CRUD ============
-
-  Future<List<Course>> getCoursesBySet(String setId) async {
+  Future<List<QuizQuestion>> getQuizQuestionsBySubject(
+    String subjectId, {
+    String? chapter,
+    bool wrongOnly = false,
+  }) async {
     final db = await database;
-    final maps = await db.query(
-      'courses',
-      where: 'scheduleSetId = ?',
-      whereArgs: [setId],
-    );
-    return maps.map((map) => Course.fromMap(map)).toList();
-  }
-
-  Future<List<Course>> getCourses() async {
-    final db = await database;
-    final maps = await db.query('courses');
-    return maps.map((map) => Course.fromMap(map)).toList();
-  }
-
-  Future<Course?> getCourse(String id) async {
-    final db = await database;
-    final maps = await db.query('courses', where: 'id = ?', whereArgs: [id]);
-    if (maps.isEmpty) return null;
-    return Course.fromMap(maps.first);
-  }
-
-  Future<void> insertCourse(Course course) async {
-    final db = await database;
-    await db.insert(
-      'courses',
-      course.toMap(),
-      conflictAlgorithm: ConflictAlgorithm.replace,
-    );
-  }
-
-  Future<void> updateCourse(Course course) async {
-    try {
-      final db = await database;
-      await db.update(
-        'courses',
-        course.toMap(),
-        where: 'id = ?',
-        whereArgs: [course.id],
+    if (wrongOnly) {
+      final rows = await db.rawQuery(
+        '''
+        SELECT q.* FROM quiz_questions q
+        INNER JOIN quiz_attempts a ON a.question_id = q.id AND a.deleted_at IS NULL
+        WHERE q.subject_id = ? AND q.deleted_at IS NULL AND a.is_wrong = 1
+        ${chapter != null ? 'AND q.chapter = ?' : ''}
+        ORDER BY a.last_reviewed_at DESC
+        ''',
+        chapter != null ? [subjectId, chapter] : [subjectId],
       );
-    } on DatabaseException catch (e) {
-      throw Exception('更新课程失败: $e');
+      return rows.map(QuizQuestion.fromMap).toList();
     }
-  }
-
-  Future<void> deleteCourse(String id) async {
-    try {
-      final db = await database;
-      await db.delete('courses', where: 'id = ?', whereArgs: [id]);
-    } on DatabaseException catch (e) {
-      throw Exception('删除课程失败: $e');
-    }
-  }
-
-  Future<void> deleteAllCourses() async {
-    final db = await database;
-    await db.delete('courses');
-  }
-
-  Future<void> deleteCoursesBySet(String setId) async {
-    final db = await database;
-    await db.delete('courses', where: 'scheduleSetId = ?', whereArgs: [setId]);
-  }
-
-  Future<void> insertCourses(List<Course> courses) async {
-    final db = await database;
-    final batch = db.batch();
-    for (final course in courses) {
-      batch.insert(
-        'courses',
-        course.toMap(),
-        conflictAlgorithm: ConflictAlgorithm.replace,
-      );
-    }
-    await batch.commit(noResult: true);
-  }
-
-  Future<void> replaceCoursesForSet(
-    String scheduleSetId,
-    List<Course> courses,
-  ) async {
-    final db = await database;
-    await EduImportTransaction.replaceCoursesForSet(
-      db,
-      scheduleSetId: scheduleSetId,
-      courses: courses,
+    final where = chapter != null
+        ? 'subject_id = ? AND chapter = ? AND deleted_at IS NULL'
+        : 'subject_id = ? AND deleted_at IS NULL';
+    final args = chapter != null ? [subjectId, chapter] : [subjectId];
+    final rows = await db.query(
+      'quiz_questions',
+      where: where,
+      whereArgs: args,
+      orderBy: 'chapter ASC, created_at ASC',
     );
+    return rows.map(QuizQuestion.fromMap).toList();
   }
 
-  // ============ 时间表 CRUD ============
-
-  Future<List<TimeSlot>> getTimeSlots() async {
-    try {
-      final db = await database;
-      final maps = await db.query('time_slots', orderBy: 'period ASC');
-      if (maps.isEmpty) return List.from(defaultTimeSlots);
-      return maps.map((map) => TimeSlot.fromMap(map)).toList();
-    } on DatabaseException catch (e) {
-      throw Exception('获取时间表失败: $e');
-    }
-  }
-
-  Future<void> updateTimeSlot(TimeSlot slot) async {
+  Future<void> insertQuizQuestions(List<QuizQuestion> questions) async {
+    if (questions.isEmpty) return;
     final db = await database;
-    await db.insert(
-      'time_slots',
-      slot.toMap(),
-      conflictAlgorithm: ConflictAlgorithm.replace,
-    );
-  }
-
-  Future<void> saveTimeSlots(List<TimeSlot> slots) async {
-    final db = await database;
+    final ownerId = await getCurrentOwnerId();
     await db.transaction((txn) async {
-      await txn.delete('time_slots');
       final batch = txn.batch();
-      for (final slot in slots) {
-        batch.insert('time_slots', slot.toMap());
+      for (final q in questions) {
+        final updated = q.copyWith(
+          sync: q.sync.markDirty(ownerId: q.sync.ownerId ?? ownerId),
+        );
+        batch.insert(
+          'quiz_questions',
+          updated.toMap(),
+          conflictAlgorithm: ConflictAlgorithm.replace,
+        );
       }
       await batch.commit(noResult: true);
     });
   }
 
-  // ============ 导出/导入 ============
+  Future<void> recordQuizAttempt({
+    required String questionId,
+    required bool correct,
+    DateTime? clock,
+  }) async {
+    final db = await database;
+    final ownerId = await getCurrentOwnerId();
+    final existing = await db.query(
+      'quiz_attempts',
+      where: 'question_id = ? AND deleted_at IS NULL',
+      whereArgs: [questionId],
+      limit: 1,
+    );
+    final QuizAttempt next;
+    if (existing.isEmpty) {
+      final now = (clock ?? DateTime.now()).toUtc();
+      next = QuizAttempt(
+        questionId: questionId,
+        isWrong: !correct,
+        wrongCount: correct ? 0 : 1,
+        correctCount: correct ? 1 : 0,
+        lastReviewedAt: now,
+        sync: SyncMetadata.now(ownerId: ownerId, clock: now),
+      );
+    } else {
+      final current = QuizAttempt.fromMap(existing.first);
+      next = current.recordResult(correct: correct, clock: clock);
+    }
+    await db.insert(
+      'quiz_attempts',
+      next.toMap(),
+      conflictAlgorithm: ConflictAlgorithm.replace,
+    );
+  }
 
-  Future<String> exportToJson() async {
+  // ============ 原生 WakeUp .bin 导入（独立新建学期，不破坏旧数据） ============
+
+  Future<Semester> importWakeupResult(WakeupBinImportResult result) async {
+    final db = await database;
+    final ownerId = await getCurrentOwnerId();
+    final existingSemesters = await getSemesters();
+    final nextSortOrder = existingSemesters.isEmpty
+        ? 0
+        : existingSemesters
+                  .map((s) => s.sortOrder)
+                  .reduce((a, b) => a > b ? a : b) +
+              1;
+
+    final semester = result.semester.copyWith(
+      sortOrder: nextSortOrder,
+      sync: result.semester.sync.markDirty(ownerId: ownerId),
+    );
+
+    await db.transaction((txn) async {
+      await txn.insert(
+        'semesters',
+        semester.toMap(),
+        conflictAlgorithm: ConflictAlgorithm.replace,
+      );
+      for (final slot in result.timeSlots) {
+        await txn.insert(
+          'semester_time_slots',
+          SemesterTimeSlot(
+            id: slot.id,
+            semesterId: semester.id,
+            period: slot.period,
+            startTime: slot.startTime,
+            endTime: slot.endTime,
+            sync: slot.sync.markDirty(ownerId: ownerId),
+          ).toMap(),
+          conflictAlgorithm: ConflictAlgorithm.replace,
+        );
+      }
+      for (final subject in result.subjects) {
+        await txn.insert(
+          'subjects',
+          subject
+              .copyWith(
+                semesterId: semester.id,
+                sync: subject.sync.markDirty(ownerId: ownerId),
+              )
+              .toMap(),
+          conflictAlgorithm: ConflictAlgorithm.replace,
+        );
+      }
+      for (final scheduleSlot in result.slots) {
+        await txn.insert(
+          'schedule_slots',
+          scheduleSlot
+              .copyWith(sync: scheduleSlot.sync.markDirty(ownerId: ownerId))
+              .toMap(),
+          conflictAlgorithm: ConflictAlgorithm.replace,
+        );
+      }
+    });
+
+    return semester;
+  }
+
+  // ============ 向下兼容投影接口（供现有课表网格 / 小部件 / 通知平滑过渡） ============
+
+  Future<List<ScheduleSet>> getScheduleSets() async {
+    final semesters = await getSemesters();
+    return semesters
+        .map(
+          (s) => ScheduleSet(
+            id: s.id,
+            name: s.name,
+            semesterStart: s.semesterStart,
+            sortOrder: s.sortOrder,
+          ),
+        )
+        .toList();
+  }
+
+  Future<ScheduleSet?> getScheduleSet(String id) async {
+    final s = await getSemester(id);
+    if (s == null) return null;
+    return ScheduleSet(
+      id: s.id,
+      name: s.name,
+      semesterStart: s.semesterStart,
+      sortOrder: s.sortOrder,
+    );
+  }
+
+  Future<void> insertScheduleSet(ScheduleSet set) async {
+    final db = await database;
+    final ownerId = await getCurrentOwnerId();
+    final sync = SyncMetadata.now(ownerId: ownerId);
+    final semester = Semester(
+      id: set.id,
+      name: set.name,
+      semesterStart: set.semesterStart,
+      sortOrder: set.sortOrder,
+      sync: sync,
+    );
+    await db.transaction((txn) async {
+      await txn.insert(
+        'semesters',
+        semester.toMap(),
+        conflictAlgorithm: ConflictAlgorithm.replace,
+      );
+      final existingSlots = await txn.query(
+        'semester_time_slots',
+        where: 'semester_id = ? AND deleted_at IS NULL',
+        whereArgs: [semester.id],
+        limit: 1,
+      );
+      if (existingSlots.isEmpty) {
+        for (final slot in defaultTimeSlots) {
+          await txn.insert(
+            'semester_time_slots',
+            SemesterTimeSlot(
+              id: const Uuid().v4(),
+              semesterId: semester.id,
+              period: slot.period,
+              startTime: slot.startTime,
+              endTime: slot.endTime,
+              sync: sync,
+            ).toMap(),
+            conflictAlgorithm: ConflictAlgorithm.replace,
+          );
+        }
+      }
+    });
+  }
+
+  Future<void> updateScheduleSet(ScheduleSet set) async {
+    final existing = await getSemester(set.id);
+    final updated = (existing ??
+            Semester(
+              id: set.id,
+              name: set.name,
+              semesterStart: set.semesterStart,
+              sortOrder: set.sortOrder,
+            ))
+        .copyWith(
+          name: set.name,
+          semesterStart: set.semesterStart,
+          sortOrder: set.sortOrder,
+        );
+    await upsertSemester(updated);
+  }
+
+  Future<void> deleteScheduleSet(String id) => softDeleteSemester(id);
+
+  Future<List<Course>> getCoursesBySet(String setId) async {
+    final db = await database;
+    final rows = await db.rawQuery(
+      '''
+      SELECT
+        sl.id AS id,
+        su.id AS subject_id,
+        su.name AS name,
+        sl.room AS room,
+        su.teacher AS teacher,
+        sl.day AS day,
+        sl.start_period AS startPeriod,
+        sl.duration AS duration,
+        sl.active_weeks AS activeWeeks,
+        su.color_value AS colorValue,
+        su.note AS note,
+        su.semester_id AS scheduleSetId,
+        sl.reminder_minutes_before AS reminderMinutesBefore
+      FROM schedule_slots sl
+      INNER JOIN subjects su ON su.id = sl.subject_id
+      WHERE su.semester_id = ?
+        AND su.deleted_at IS NULL
+        AND sl.deleted_at IS NULL
+      ORDER BY sl.day ASC, sl.start_period ASC
+      ''',
+      [setId],
+    );
+    return rows.map(Course.fromMap).toList();
+  }
+
+  Future<List<Course>> getCourses() async {
+    final db = await database;
+    final rows = await db.rawQuery('''
+      SELECT
+        sl.id AS id,
+        su.id AS subject_id,
+        su.name AS name,
+        sl.room AS room,
+        su.teacher AS teacher,
+        sl.day AS day,
+        sl.start_period AS startPeriod,
+        sl.duration AS duration,
+        sl.active_weeks AS activeWeeks,
+        su.color_value AS colorValue,
+        su.note AS note,
+        su.semester_id AS scheduleSetId,
+        sl.reminder_minutes_before AS reminderMinutesBefore
+      FROM schedule_slots sl
+      INNER JOIN subjects su ON su.id = sl.subject_id
+      WHERE su.deleted_at IS NULL
+        AND sl.deleted_at IS NULL
+      ORDER BY sl.day ASC, sl.start_period ASC
+    ''');
+    return rows.map(Course.fromMap).toList();
+  }
+
+  Future<Course?> getCourse(String id) async {
+    final db = await database;
+    final rows = await db.rawQuery(
+      '''
+      SELECT
+        sl.id AS id,
+        su.id AS subject_id,
+        su.name AS name,
+        sl.room AS room,
+        su.teacher AS teacher,
+        sl.day AS day,
+        sl.start_period AS startPeriod,
+        sl.duration AS duration,
+        sl.active_weeks AS activeWeeks,
+        su.color_value AS colorValue,
+        su.note AS note,
+        su.semester_id AS scheduleSetId,
+        sl.reminder_minutes_before AS reminderMinutesBefore
+      FROM schedule_slots sl
+      INNER JOIN subjects su ON su.id = sl.subject_id
+      WHERE sl.id = ? AND su.deleted_at IS NULL AND sl.deleted_at IS NULL
+      LIMIT 1
+      ''',
+      [id],
+    );
+    return rows.isEmpty ? null : Course.fromMap(rows.first);
+  }
+
+  Future<void> insertCourse(Course course) async {
+    await insertCourses([course]);
+  }
+
+  Future<void> insertCourses(List<Course> courses) async {
+    if (courses.isEmpty) return;
+    final db = await database;
+    final ownerId = await getCurrentOwnerId();
+    final now = DateTime.now().toUtc();
+    final sync = SyncMetadata.now(ownerId: ownerId, clock: now);
+
+    await db.transaction((txn) async {
+      for (final course in courses) {
+        final semId = course.scheduleSetId.isEmpty
+            ? defaultSetId
+            : course.scheduleSetId;
+        final subjectId = await _findOrCreateSubjectInTxn(
+          txn,
+          semesterId: semId,
+          course: course,
+          sync: sync,
+        );
+        final slot = ScheduleSlot(
+          id: course.id.isEmpty ? const Uuid().v4() : course.id,
+          subjectId: subjectId,
+          day: course.day,
+          startPeriod: course.startPeriod,
+          duration: course.duration,
+          room: course.room,
+          activeWeeks: course.activeWeeks,
+          reminderMinutesBefore: course.reminderMinutesBefore,
+          sync: sync,
+        );
+        await txn.insert(
+          'schedule_slots',
+          slot.toMap(),
+          conflictAlgorithm: ConflictAlgorithm.replace,
+        );
+      }
+    });
+  }
+
+  Future<void> updateCourse(Course course) async {
+    final db = await database;
+    final ownerId = await getCurrentOwnerId();
+    final now = DateTime.now().toUtc();
+    final sync = SyncMetadata.now(ownerId: ownerId, clock: now);
+
+    await db.transaction((txn) async {
+      final existingSlotRows = await txn.query(
+        'schedule_slots',
+        where: 'id = ?',
+        whereArgs: [course.id],
+        limit: 1,
+      );
+      if (existingSlotRows.isEmpty) {
+        final semId = course.scheduleSetId.isEmpty
+            ? defaultSetId
+            : course.scheduleSetId;
+        final subjectId = await _findOrCreateSubjectInTxn(
+          txn,
+          semesterId: semId,
+          course: course,
+          sync: sync,
+        );
+        await txn.insert(
+          'schedule_slots',
+          ScheduleSlot(
+            id: course.id,
+            subjectId: subjectId,
+            day: course.day,
+            startPeriod: course.startPeriod,
+            duration: course.duration,
+            room: course.room,
+            activeWeeks: course.activeWeeks,
+            reminderMinutesBefore: course.reminderMinutesBefore,
+            sync: sync,
+          ).toMap(),
+          conflictAlgorithm: ConflictAlgorithm.replace,
+        );
+        return;
+      }
+
+      final existingSlot = ScheduleSlot.fromMap(existingSlotRows.first);
+      final existingSubjectRows = await txn.query(
+        'subjects',
+        where: 'id = ?',
+        whereArgs: [existingSlot.subjectId],
+        limit: 1,
+      );
+
+      var targetSubjectId = existingSlot.subjectId;
+      if (existingSubjectRows.isNotEmpty) {
+        final currentSubject = Subject.fromMap(existingSubjectRows.first);
+        final newName = course.name.trim();
+        if (currentSubject.name == newName) {
+          // 同名更新：同步刷新课程元信息
+          await txn.update(
+            'subjects',
+            currentSubject
+                .copyWith(
+                  teacher: course.teacher.trim(),
+                  colorValue: course.colorValue,
+                  note: course.note.trim(),
+                  sync: currentSubject.sync.markDirty(
+                    ownerId: ownerId,
+                    clock: now,
+                  ),
+                )
+                .toMap(),
+            where: 'id = ?',
+            whereArgs: [currentSubject.id],
+          );
+        } else {
+          // 改名时：如果该课程下只有这一条排课，直接改名；否则绑定/创建新 Subject，不破坏其他排课
+          final siblingCount = Sqflite.firstIntValue(
+            await txn.rawQuery(
+              'SELECT COUNT(*) FROM schedule_slots '
+              'WHERE subject_id = ? AND deleted_at IS NULL',
+              [currentSubject.id],
+            ),
+          );
+          if ((siblingCount ?? 0) <= 1) {
+            await txn.update(
+              'subjects',
+              currentSubject
+                  .copyWith(
+                    name: newName,
+                    teacher: course.teacher.trim(),
+                    colorValue: course.colorValue,
+                    note: course.note.trim(),
+                    sync: currentSubject.sync.markDirty(
+                      ownerId: ownerId,
+                      clock: now,
+                    ),
+                  )
+                  .toMap(),
+              where: 'id = ?',
+              whereArgs: [currentSubject.id],
+            );
+          } else {
+            targetSubjectId = await _findOrCreateSubjectInTxn(
+              txn,
+              semesterId: currentSubject.semesterId,
+              course: course,
+              sync: sync,
+            );
+          }
+        }
+      }
+
+      await txn.update(
+        'schedule_slots',
+        existingSlot
+            .copyWith(
+              subjectId: targetSubjectId,
+              day: course.day,
+              startPeriod: course.startPeriod,
+              duration: course.duration,
+              room: course.room,
+              activeWeeks: course.activeWeeks,
+              reminderMinutesBefore: course.reminderMinutesBefore,
+              sync: existingSlot.sync.markDirty(ownerId: ownerId, clock: now),
+            )
+            .toMap(),
+        where: 'id = ?',
+        whereArgs: [course.id],
+      );
+    });
+  }
+
+  Future<void> deleteCourse(String id) async {
+    final db = await database;
+    final nowIso = DateTime.now().toUtc().toIso8601String();
+    await db.transaction((txn) async {
+      final rows = await txn.query(
+        'schedule_slots',
+        columns: ['subject_id'],
+        where: 'id = ?',
+        whereArgs: [id],
+        limit: 1,
+      );
+      await txn.update(
+        'schedule_slots',
+        {
+          'deleted_at': nowIso,
+          'updated_at': nowIso,
+          'sync_status': SyncStatus.dirty.code,
+        },
+        where: 'id = ?',
+        whereArgs: [id],
+      );
+      if (rows.isEmpty) return;
+      final subjectId = rows.first['subject_id'] as String;
+      await _cleanupEmptySubjectInTxn(txn, subjectId, nowIso);
+    });
+  }
+
+  Future<void> deleteCoursesBySet(String setId) async {
+    final db = await database;
+    final nowIso = DateTime.now().toUtc().toIso8601String();
+    await db.transaction((txn) async {
+      final subjects = await txn.query(
+        'subjects',
+        columns: ['id'],
+        where: 'semester_id = ? AND deleted_at IS NULL',
+        whereArgs: [setId],
+      );
+      for (final row in subjects) {
+        final subjectId = row['id'] as String;
+        await txn.update(
+          'schedule_slots',
+          {
+            'deleted_at': nowIso,
+            'updated_at': nowIso,
+            'sync_status': SyncStatus.dirty.code,
+          },
+          where: 'subject_id = ? AND deleted_at IS NULL',
+          whereArgs: [subjectId],
+        );
+        await _cleanupEmptySubjectInTxn(txn, subjectId, nowIso);
+      }
+    });
+  }
+
+  /// 仅当课程下已无排课、且没有任何笔记/题库/DDL 时才软删除 Subject，防止误删学习资料。
+  Future<void> _cleanupEmptySubjectInTxn(
+    Transaction txn,
+    String subjectId,
+    String nowIso,
+  ) async {
+    final slotCount = Sqflite.firstIntValue(
+      await txn.rawQuery(
+        'SELECT COUNT(*) FROM schedule_slots WHERE subject_id = ? AND deleted_at IS NULL',
+        [subjectId],
+      ),
+    );
+    if ((slotCount ?? 0) > 0) return;
+
+    final noteCount = Sqflite.firstIntValue(
+      await txn.rawQuery(
+        'SELECT COUNT(*) FROM course_notes WHERE subject_id = ? AND deleted_at IS NULL',
+        [subjectId],
+      ),
+    );
+    final quizCount = Sqflite.firstIntValue(
+      await txn.rawQuery(
+        'SELECT COUNT(*) FROM quiz_questions WHERE subject_id = ? AND deleted_at IS NULL',
+        [subjectId],
+      ),
+    );
+    final taskCount = Sqflite.firstIntValue(
+      await txn.rawQuery(
+        'SELECT COUNT(*) FROM task_events WHERE subject_id = ? AND deleted_at IS NULL',
+        [subjectId],
+      ),
+    );
+    if ((noteCount ?? 0) == 0 &&
+        (quizCount ?? 0) == 0 &&
+        (taskCount ?? 0) == 0) {
+      await txn.update(
+        'subjects',
+        {
+          'deleted_at': nowIso,
+          'updated_at': nowIso,
+          'sync_status': SyncStatus.dirty.code,
+        },
+        where: 'id = ?',
+        whereArgs: [subjectId],
+      );
+    }
+  }
+
+  Future<String> _findOrCreateSubjectInTxn(
+    Transaction txn, {
+    required String semesterId,
+    required Course course,
+    required SyncMetadata sync,
+  }) async {
+    final name = course.name.trim().isEmpty ? '未命名课程' : course.name.trim();
+    if (course.subjectId != null && course.subjectId!.isNotEmpty) {
+      final byId = await txn.query(
+        'subjects',
+        columns: ['id'],
+        where: 'id = ? AND deleted_at IS NULL',
+        whereArgs: [course.subjectId],
+        limit: 1,
+      );
+      if (byId.isNotEmpty) return course.subjectId!;
+    }
+
+    final existing = await txn.query(
+      'subjects',
+      columns: ['id'],
+      where: 'semester_id = ? AND name = ? AND deleted_at IS NULL',
+      whereArgs: [semesterId, name],
+      limit: 1,
+    );
+    if (existing.isNotEmpty) return existing.first['id'] as String;
+
+    final subject = Subject(
+      id: const Uuid().v4(),
+      semesterId: semesterId,
+      name: name,
+      teacher: course.teacher.trim(),
+      colorValue: course.colorValue,
+      note: course.note.trim(),
+      sync: sync,
+    );
+    await txn.insert(
+      'subjects',
+      subject.toMap(),
+      conflictAlgorithm: ConflictAlgorithm.replace,
+    );
+    return subject.id;
+  }
+
+  // ============ 时间表 CRUD ============
+
+  Future<List<TimeSlot>> getTimeSlots({String? semesterId}) async {
+    final db = await database;
+    final targetSemId = semesterId ?? await _resolveDefaultSemesterId(db);
+    if (targetSemId == null) return List.from(defaultTimeSlots);
+
+    final rows = await db.query(
+      'semester_time_slots',
+      where: 'semester_id = ? AND deleted_at IS NULL',
+      whereArgs: [targetSemId],
+      orderBy: 'period ASC',
+    );
+    if (rows.isEmpty) return List.from(defaultTimeSlots);
+    return rows
+        .map(
+          (r) => TimeSlot(
+            period: r['period'] as int,
+            startTime: r['start_time'] as String,
+            endTime: r['end_time'] as String,
+          ),
+        )
+        .toList();
+  }
+
+  Future<void> updateTimeSlot(TimeSlot slot, {String? semesterId}) async {
+    final db = await database;
+    final targetSemId = semesterId ?? await _resolveDefaultSemesterId(db);
+    if (targetSemId == null) return;
+    final ownerId = await getCurrentOwnerId();
+    final now = DateTime.now().toUtc();
+
+    final existing = await db.query(
+      'semester_time_slots',
+      where: 'semester_id = ? AND period = ? AND deleted_at IS NULL',
+      whereArgs: [targetSemId, slot.period],
+      limit: 1,
+    );
+    if (existing.isNotEmpty) {
+      await db.update(
+        'semester_time_slots',
+        {
+          'start_time': slot.startTime,
+          'end_time': slot.endTime,
+          'owner_id': existing.first['owner_id'] ?? ownerId,
+          'updated_at': now.toIso8601String(),
+          'sync_status': SyncStatus.dirty.code,
+        },
+        where: 'id = ?',
+        whereArgs: [existing.first['id']],
+      );
+    } else {
+      await db.insert(
+        'semester_time_slots',
+        SemesterTimeSlot(
+          id: const Uuid().v4(),
+          semesterId: targetSemId,
+          period: slot.period,
+          startTime: slot.startTime,
+          endTime: slot.endTime,
+          sync: SyncMetadata.now(ownerId: ownerId, clock: now),
+        ).toMap(),
+        conflictAlgorithm: ConflictAlgorithm.replace,
+      );
+    }
+  }
+
+  Future<void> saveTimeSlots(List<TimeSlot> slots, {String? semesterId}) async {
+    final db = await database;
+    final targetSemId = semesterId ?? await _resolveDefaultSemesterId(db);
+    if (targetSemId == null) return;
+    final ownerId = await getCurrentOwnerId();
+    final now = DateTime.now().toUtc();
+    final nowIso = now.toIso8601String();
+    final sync = SyncMetadata.now(ownerId: ownerId, clock: now);
+
+    await db.transaction((txn) async {
+      await txn.update(
+        'semester_time_slots',
+        {
+          'deleted_at': nowIso,
+          'updated_at': nowIso,
+          'sync_status': SyncStatus.dirty.code,
+        },
+        where: 'semester_id = ? AND deleted_at IS NULL',
+        whereArgs: [targetSemId],
+      );
+      for (final slot in slots) {
+        await txn.insert(
+          'semester_time_slots',
+          SemesterTimeSlot(
+            id: const Uuid().v4(),
+            semesterId: targetSemId,
+            period: slot.period,
+            startTime: slot.startTime,
+            endTime: slot.endTime,
+            sync: sync,
+          ).toMap(),
+          conflictAlgorithm: ConflictAlgorithm.replace,
+        );
+      }
+    });
+  }
+
+  Future<String?> _resolveDefaultSemesterId(Database db) async {
+    final rows = await db.query(
+      'semesters',
+      columns: ['id'],
+      where: 'deleted_at IS NULL',
+      orderBy: 'sort_order ASC, created_at ASC',
+      limit: 1,
+    );
+    if (rows.isEmpty) return null;
+    return rows.first['id'] as String;
+  }
+
+  // ============ JSON 导出 / 导入（兼容 v1.0 / v2.0） ============
+
+  Future<String> exportToJson({String? activeSemesterId}) async {
     final courses = await getCourses();
-    final timeSlots = await getTimeSlots();
+    final timeSlots = await getTimeSlots(semesterId: activeSemesterId);
     final scheduleSets = await getScheduleSets();
     final data = {
       'version': '2.0',
@@ -320,9 +1387,6 @@ class DatabaseService {
 
   Future<Map<String, dynamic>> importFromJson(String jsonStr) async {
     try {
-      // Parse and fully validate the backup before entering the destructive
-      // replacement transaction. Invalid input therefore leaves all existing
-      // user data untouched.
       final imported = ScheduleDataValidator.parseBackupJson(jsonStr);
       if (imported.timeSlots.isEmpty) {
         final existingSlots = await getTimeSlots();
@@ -333,49 +1397,94 @@ class DatabaseService {
       }
 
       final db = await database;
-      await db.transaction((txn) async {
-        // 清空旧数据
-        await txn.delete('courses');
-        await txn.delete('schedule_sets');
+      final ownerId = await getCurrentOwnerId();
+      final now = DateTime.now().toUtc();
+      final nowIso = now.toIso8601String();
+      final sync = SyncMetadata.now(ownerId: ownerId, clock: now);
+      final slotsToWrite = imported.timeSlots.isNotEmpty
+          ? imported.timeSlots
+          : await getTimeSlots();
 
-        if (imported.isLegacy) {
-          // v1.0 格式：创建默认集
-          final defaultSet = ScheduleSet(
-            id: defaultSetId,
-            name: '我的课表',
-            semesterStart: defaultSemesterStart,
-          );
+      await db.transaction((txn) async {
+        // 软删除现有学期与课表，保持云端同步墓碑一致
+        final existingSemesters = await txn.query(
+          'semesters',
+          columns: ['id'],
+          where: 'deleted_at IS NULL',
+        );
+        for (final row in existingSemesters) {
+          await _softDeleteSemesterInTxn(txn, row['id'] as String, nowIso);
+        }
+
+        final targetSemesters = imported.isLegacy
+            ? [
+                Semester(
+                  id: defaultSetId,
+                  name: '我的课表',
+                  semesterStart: defaultSemesterStart,
+                  sync: sync,
+                ),
+              ]
+            : imported.scheduleSets
+                  .map(
+                    (s) => Semester(
+                      id: s.id,
+                      name: s.name,
+                      semesterStart: s.semesterStart,
+                      sortOrder: s.sortOrder,
+                      sync: sync,
+                    ),
+                  )
+                  .toList();
+
+        for (final sem in targetSemesters) {
           await txn.insert(
-            'schedule_sets',
-            defaultSet.toMap(),
+            'semesters',
+            sem.toMap(),
             conflictAlgorithm: ConflictAlgorithm.replace,
           );
-        } else {
-          // v2.0 格式：导入课表集
-          for (final set in imported.scheduleSets) {
+          for (final slot in slotsToWrite) {
             await txn.insert(
-              'schedule_sets',
-              set.toMap(),
+              'semester_time_slots',
+              SemesterTimeSlot(
+                id: const Uuid().v4(),
+                semesterId: sem.id,
+                period: slot.period,
+                startTime: slot.startTime,
+                endTime: slot.endTime,
+                sync: sync,
+              ).toMap(),
               conflictAlgorithm: ConflictAlgorithm.replace,
             );
           }
         }
 
-        // 批量插入课程
+        final fallbackSemesterId = targetSemesters.first.id;
         for (final course in imported.courses) {
+          final semId = course.scheduleSetId.isEmpty
+              ? fallbackSemesterId
+              : course.scheduleSetId;
+          final subjectId = await _findOrCreateSubjectInTxn(
+            txn,
+            semesterId: semId,
+            course: course,
+            sync: sync,
+          );
           await txn.insert(
-            'courses',
-            course.toMap(),
+            'schedule_slots',
+            ScheduleSlot(
+              id: course.id,
+              subjectId: subjectId,
+              day: course.day,
+              startPeriod: course.startPeriod,
+              duration: course.duration,
+              room: course.room,
+              activeWeeks: course.activeWeeks,
+              reminderMinutesBefore: course.reminderMinutesBefore,
+              sync: sync,
+            ).toMap(),
             conflictAlgorithm: ConflictAlgorithm.replace,
           );
-        }
-
-        // 导入时间表
-        if (imported.timeSlots.isNotEmpty) {
-          await txn.delete('time_slots');
-          for (final slot in imported.timeSlots) {
-            await txn.insert('time_slots', slot.toMap());
-          }
         }
       });
 
@@ -383,7 +1492,7 @@ class DatabaseService {
         'version': imported.version,
         'coursesCount': imported.courses.length,
         'timeSlotsCount': imported.timeSlots.length,
-        'setsCount': imported.scheduleSets.length,
+        'setsCount': imported.isLegacy ? 1 : imported.scheduleSets.length,
       };
     } on ScheduleDataValidationException catch (e) {
       throw Exception('备份校验失败：${e.message}');

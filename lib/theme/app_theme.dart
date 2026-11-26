@@ -31,7 +31,7 @@ abstract class ScheduleDim {
 }
 
 /// 构建浅色主题
-ThemeData buildLightTheme(Color seed, {bool useSystemFont = false}) {
+ThemeData buildLightTheme(Color seed) {
   final cs = ColorScheme.fromSeed(
     seedColor: seed,
     brightness: Brightness.light,
@@ -51,11 +51,11 @@ ThemeData buildLightTheme(Color seed, {bool useSystemFont = false}) {
     outlineVariant: const Color(0xFFE0E0E0),
   );
 
-  return _buildTheme(warmCs, useSystemFont);
+  return _buildTheme(warmCs);
 }
 
 /// 构建深色主题
-ThemeData buildDarkTheme(Color seed, {bool useSystemFont = false}) {
+ThemeData buildDarkTheme(Color seed) {
   final cs = ColorScheme.fromSeed(seedColor: seed, brightness: Brightness.dark);
 
   final warmCs = cs.copyWith(
@@ -71,17 +71,15 @@ ThemeData buildDarkTheme(Color seed, {bool useSystemFont = false}) {
     outlineVariant: const Color(0xFF3A3A38),
   );
 
-  return _buildTheme(warmCs, useSystemFont);
+  return _buildTheme(warmCs);
 }
 
-ThemeData _buildTheme(ColorScheme cs, bool useSystemFont) {
+ThemeData _buildTheme(ColorScheme cs) {
   return ThemeData(
     useMaterial3: true,
     colorScheme: cs,
     brightness: cs.brightness,
     scaffoldBackgroundColor: cs.surface,
-    fontFamily: useSystemFont ? null : 'Newsreader',
-    fontFamilyFallback: useSystemFont ? null : const <String>['LXGWWenKai'],
 
     // ── AppBar ──
     appBarTheme: AppBarTheme(
@@ -91,21 +89,12 @@ ThemeData _buildTheme(ColorScheme cs, bool useSystemFont) {
       surfaceTintColor: Colors.transparent,
       backgroundColor: cs.surface,
       foregroundColor: cs.onSurface,
-      titleTextStyle: useSystemFont
-          ? TextStyle(
-              fontSize: 18,
-              fontWeight: FontWeight.w600,
-              color: cs.onSurface,
-              letterSpacing: -0.2,
-            )
-          : TextStyle(
-              fontFamily: 'Newsreader',
-              fontFamilyFallback: const <String>['LXGWWenKai'],
-              fontSize: 18,
-              fontWeight: FontWeight.w600,
-              color: cs.onSurface,
-              letterSpacing: -0.2,
-            ),
+      titleTextStyle: TextStyle(
+        fontSize: 18,
+        fontWeight: FontWeight.w600,
+        color: cs.onSurface,
+        letterSpacing: -0.2,
+      ),
     ),
 
     // ── Card ──

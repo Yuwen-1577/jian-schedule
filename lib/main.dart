@@ -16,19 +16,15 @@ import 'pages/home_page.dart';
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
 
-  // Windows / Linux 需要专门初始化 sqflite
-  if (Platform.isWindows || Platform.isLinux) {
+  // Windows 需要初始化 sqflite_common_ffi
+  if (Platform.isWindows) {
     sqfliteFfiInit();
     databaseFactory = databaseFactoryFfi;
   }
 
-  // HomeWidget 仅在移动端有后台回调实现。
-  if (Platform.isAndroid || Platform.isIOS) {
+  // HomeWidget 仅在 Android 有后台回调实现。
+  if (Platform.isAndroid) {
     await HomeWidget.registerInteractivityCallback(backgroundCallback);
-  }
-
-  // Windows / Linux 没有当前通知插件实现，启动时直接跳过。
-  if (Platform.isAndroid || Platform.isIOS || Platform.isMacOS) {
     await NotificationService().initialize();
   }
 
@@ -73,7 +69,7 @@ Future<void> backgroundCallback(Uri? uri) async {
       await prefs.setString('activeSetId', activeSet.id);
     }
     final courses = await db.getCoursesBySet(activeSet.id);
-    final timeSlots = await db.getTimeSlots();
+    final timeSlots = await db.getTimeSlots(semesterId: activeSet.id);
     final today = DateTime.now().weekday;
     final currentWeek = calculateCurrentTeachingWeek(activeSet.semesterStart);
 
@@ -106,14 +102,8 @@ class ScheduleApp extends StatelessWidget {
           title: '简课表',
           debugShowCheckedModeBanner: false,
           themeMode: settings.themeMode,
-          theme: buildLightTheme(
-            settings.seedColor,
-            useSystemFont: settings.useSystemFont,
-          ),
-          darkTheme: buildDarkTheme(
-            settings.seedColor,
-            useSystemFont: settings.useSystemFont,
-          ),
+          theme: buildLightTheme(settings.seedColor),
+          darkTheme: buildDarkTheme(settings.seedColor),
           home: const HomePage(),
         );
       },

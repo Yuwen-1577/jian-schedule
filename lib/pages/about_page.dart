@@ -45,7 +45,7 @@ class AboutPage extends StatelessWidget {
                     ),
                     const SizedBox(height: 4),
                     Text(
-                      '跨平台课表管理工具',
+                      '大学生个人学习工作台',
                       style: TextStyle(
                         fontSize: 14,
                         color: Theme.of(context).colorScheme.onSurfaceVariant,
@@ -88,9 +88,9 @@ class AboutPage extends StatelessWidget {
                     ),
                     const Divider(height: 1),
                     const ListTile(
-                      leading: Icon(Icons.phone_android),
-                      title: Text('平台状态'),
-                      subtitle: Text('Android 已验证 · 其他平台为实验性支持'),
+                      leading: Icon(Icons.devices_outlined),
+                      title: Text('目标平台'),
+                      subtitle: Text('Android & Windows 双端自适应'),
                     ),
                     const Divider(height: 1),
                     const ListTile(
@@ -102,7 +102,7 @@ class AboutPage extends StatelessWidget {
                     const ListTile(
                       leading: Icon(Icons.storage),
                       title: Text('数据存储'),
-                      subtitle: Text('本地 SQLite 数据库'),
+                      subtitle: Text('本地优先 SQLite v5（云端同步就绪）'),
                     ),
                   ],
                 ),

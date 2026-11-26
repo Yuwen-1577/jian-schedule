@@ -50,24 +50,18 @@ class OcrConfigSection extends StatelessWidget {
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               Text(
-                '推荐使用阿里云的【通义千问】，国内访问速度快，表格识别能力极强，且新用户赠送海量免费额度。',
+                '默认已预设 DeepSeek 接口（支持视觉识图与提纲出题），也兼容阿里云百炼、OpenAI 等任意 OpenAI 协议接口。后续上线账号服务后将支持免配置官方免费额度。',
                 style: TextStyle(fontWeight: FontWeight.bold),
               ),
               SizedBox(height: 12),
-              Text('1. 浏览器访问 dashscope.aliyun.com 并登录（支持支付宝快速登录）。'),
+              Text('1. 访问 platform.deepseek.com（或任意兼容平台）并登录。'),
               SizedBox(height: 4),
-              Text('2. 在百炼控制台的左侧菜单找到「API-KEY 管理」。'),
+              Text('2. 在控制台创建 API Key（通常以 sk- 开头）并复制。'),
               SizedBox(height: 4),
-              Text('3. 点击「创建新的 API-KEY」，将生成的一串字符（通常以 sk- 开头）复制下来。'),
-              SizedBox(height: 4),
-              Text('4. 将这串字符粘贴到下方的「API Key」设置项中。'),
-              SizedBox(height: 4),
+              Text('3. 将其粘贴到下方「API Key」设置项即可使用。'),
+              SizedBox(height: 12),
               Text(
-                '5. 默认的 API Base URL 和 Model Name 已经为您预设好兼容阿里模型的参数，无需修改即可直接使用。',
-              ),
-              SizedBox(height: 16),
-              Text(
-                '注：如果你使用 OpenAI 或者其他兼容格式的中转站，请对应修改 URL 和模型名称。',
+                '注：如需使用其他模型服务商，对应修改 API Base URL 和 Model Name 即可。',
                 style: TextStyle(color: Colors.grey, fontSize: 12),
               ),
             ],
@@ -90,7 +84,7 @@ class OcrConfigSection extends StatelessWidget {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        const SectionTitle(title: 'OCR 大模型配置'),
+        const SectionTitle(title: 'AI 模型配置（自带 Key）'),
         Card(
           child: Column(
             children: [

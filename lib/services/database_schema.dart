@@ -1,0 +1,409 @@
+import 'dart:convert';
+
+import 'package:sqflite/sqflite.dart';
+import 'package:uuid/uuid.dart';
+
+import '../models/course.dart';
+import '../models/time_slot.dart';
+import '../models/workspace/workspace_models.dart';
+import '../utils/constants.dart';
+
+/// SQLite Schema v5 — 面向「以课程为中心 + 云端账号双向同步」的个人学习工作台。
+///
+/// 所有业务表均包含统一的同步元字段：
+/// `owner_id`, `created_at`, `updated_at`, `deleted_at`, `sync_status`
+class WorkspaceDatabaseSchema {
+  static const int version = 5;
+
+  /// 按外键依赖从父表到子表的拓扑序排列；云同步 push/pull 严格遵守此顺序。
+  static const List<String> syncableTables = [
+    'semesters',
+    'semester_time_slots',
+    'subjects',
+    'schedule_slots',
+    'task_events',
+    'course_notes',
+    'quiz_questions',
+    'quiz_attempts',
+  ];
+
+  static const String _syncColumns = '''
+    owner_id TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    deleted_at TEXT,
+    sync_status INTEGER NOT NULL DEFAULT 1
+  ''';
+
+  static Future<void> createV5Tables(DatabaseExecutor db) async {
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS sync_meta (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+      )
+    ''');
+
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS semesters (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        semester_start TEXT NOT NULL,
+        max_weeks INTEGER NOT NULL DEFAULT 25,
+        sort_order INTEGER NOT NULL DEFAULT 0,
+        $_syncColumns
+      )
+    ''');
+
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS semester_time_slots (
+        id TEXT PRIMARY KEY,
+        semester_id TEXT NOT NULL,
+        period INTEGER NOT NULL,
+        start_time TEXT NOT NULL,
+        end_time TEXT NOT NULL,
+        $_syncColumns,
+        FOREIGN KEY (semester_id) REFERENCES semesters(id) ON DELETE CASCADE
+      )
+    ''');
+
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS subjects (
+        id TEXT PRIMARY KEY,
+        semester_id TEXT NOT NULL,
+        name TEXT NOT NULL,
+        teacher TEXT NOT NULL DEFAULT '',
+        color_value INTEGER NOT NULL DEFAULT 4283215696,
+        note TEXT NOT NULL DEFAULT '',
+        $_syncColumns,
+        FOREIGN KEY (semester_id) REFERENCES semesters(id) ON DELETE CASCADE
+      )
+    ''');
+
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS schedule_slots (
+        id TEXT PRIMARY KEY,
+        subject_id TEXT NOT NULL,
+        day INTEGER NOT NULL,
+        start_period INTEGER NOT NULL,
+        duration INTEGER NOT NULL DEFAULT 2,
+        room TEXT NOT NULL DEFAULT '',
+        active_weeks TEXT NOT NULL DEFAULT '[]',
+        reminder_minutes_before INTEGER NOT NULL DEFAULT 15,
+        $_syncColumns,
+        FOREIGN KEY (subject_id) REFERENCES subjects(id) ON DELETE CASCADE
+      )
+    ''');
+
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS task_events (
+        id TEXT PRIMARY KEY,
+        semester_id TEXT NOT NULL,
+        subject_id TEXT,
+        kind TEXT NOT NULL DEFAULT 'ddl',
+        title TEXT NOT NULL,
+        due_at TEXT NOT NULL,
+        location TEXT NOT NULL DEFAULT '',
+        note TEXT NOT NULL DEFAULT '',
+        is_done INTEGER NOT NULL DEFAULT 0,
+        reminder_minutes_before INTEGER NOT NULL DEFAULT 60,
+        $_syncColumns,
+        FOREIGN KEY (semester_id) REFERENCES semesters(id) ON DELETE CASCADE,
+        FOREIGN KEY (subject_id) REFERENCES subjects(id) ON DELETE SET NULL
+      )
+    ''');
+
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS course_notes (
+        id TEXT PRIMARY KEY,
+        subject_id TEXT NOT NULL,
+        title TEXT NOT NULL,
+        markdown TEXT NOT NULL DEFAULT '',
+        is_pinned INTEGER NOT NULL DEFAULT 0,
+        $_syncColumns,
+        FOREIGN KEY (subject_id) REFERENCES subjects(id) ON DELETE CASCADE
+      )
+    ''');
+
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS quiz_questions (
+        id TEXT PRIMARY KEY,
+        subject_id TEXT NOT NULL,
+        chapter TEXT NOT NULL DEFAULT '未分章',
+        kind TEXT NOT NULL DEFAULT 'single',
+        stem TEXT NOT NULL,
+        options TEXT NOT NULL DEFAULT '{}',
+        answer TEXT NOT NULL,
+        explanation TEXT NOT NULL DEFAULT '',
+        $_syncColumns,
+        FOREIGN KEY (subject_id) REFERENCES subjects(id) ON DELETE CASCADE
+      )
+    ''');
+
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS quiz_attempts (
+        id TEXT PRIMARY KEY,
+        question_id TEXT NOT NULL,
+        is_wrong INTEGER NOT NULL DEFAULT 0,
+        wrong_count INTEGER NOT NULL DEFAULT 0,
+        correct_count INTEGER NOT NULL DEFAULT 0,
+        last_reviewed_at TEXT NOT NULL,
+        $_syncColumns,
+        FOREIGN KEY (question_id) REFERENCES quiz_questions(id) ON DELETE CASCADE
+      )
+    ''');
+
+    // 常用查询与同步索引
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_time_slots_semester '
+      'ON semester_time_slots (semester_id, period)',
+    );
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_subjects_semester '
+      'ON subjects (semester_id, deleted_at)',
+    );
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_slots_subject '
+      'ON schedule_slots (subject_id, deleted_at)',
+    );
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_tasks_semester_due '
+      'ON task_events (semester_id, due_at, deleted_at)',
+    );
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_notes_subject '
+      'ON course_notes (subject_id, is_pinned, updated_at)',
+    );
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_quiz_subject_chapter '
+      'ON quiz_questions (subject_id, chapter, deleted_at)',
+    );
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_attempts_question '
+      'ON quiz_attempts (question_id, is_wrong)',
+    );
+  }
+
+  static Future<void> seedDefaultWorkspace(
+    DatabaseExecutor db, {
+    DateTime? clock,
+  }) async {
+    final now = (clock ?? DateTime.now()).toUtc();
+    final sync = SyncMetadata.now(clock: now);
+    final semester = Semester(
+      id: defaultSetId,
+      name: '我的课表',
+      semesterStart: defaultSemesterStart,
+      sortOrder: 0,
+      sync: sync,
+    );
+    await db.insert(
+      'semesters',
+      semester.toMap(),
+      conflictAlgorithm: ConflictAlgorithm.replace,
+    );
+    for (final slot in defaultTimeSlots) {
+      final item = SemesterTimeSlot(
+        id: 'slot_${defaultSetId}_${slot.period}',
+        semesterId: defaultSetId,
+        period: slot.period,
+        startTime: slot.startTime,
+        endTime: slot.endTime,
+        sync: sync,
+      );
+      await db.insert(
+        'semester_time_slots',
+        item.toMap(),
+        conflictAlgorithm: ConflictAlgorithm.replace,
+      );
+    }
+  }
+
+  /// 将旧版 v1-v4 数据库无损迁移至 v5：
+  /// - `schedule_sets` -> `semesters`
+  /// - `time_slots` -> 每个学期的 `semester_time_slots`
+  /// - `courses` -> 按 `(scheduleSetId, name)` 归并为 `subjects` + `schedule_slots`
+  static Future<void> migrateFromLegacyV4(
+    DatabaseExecutor db, {
+    DateTime? clock,
+  }) async {
+    await createV5Tables(db);
+
+    final now = (clock ?? DateTime.now()).toUtc();
+    final sync = SyncMetadata.now(clock: now);
+    const uuid = Uuid();
+
+    final hasLegacySets = await _tableExists(db, 'schedule_sets');
+    final hasLegacyCourses = await _tableExists(db, 'courses');
+    final hasLegacySlots = await _tableExists(db, 'time_slots');
+
+    final legacySets = hasLegacySets
+        ? await db.query('schedule_sets', orderBy: 'sortOrder ASC')
+        : <Map<String, dynamic>>[];
+
+    final semesterIds = <String>{};
+    if (legacySets.isEmpty) {
+      final fallback = Semester(
+        id: defaultSetId,
+        name: '我的课表',
+        semesterStart: defaultSemesterStart,
+        sortOrder: 0,
+        sync: sync,
+      );
+      await db.insert(
+        'semesters',
+        fallback.toMap(),
+        conflictAlgorithm: ConflictAlgorithm.replace,
+      );
+      semesterIds.add(fallback.id);
+    } else {
+      for (final row in legacySets) {
+        final rawId = (row['id'] as String?)?.trim();
+        final semId = (rawId == null || rawId.isEmpty) ? uuid.v4() : rawId;
+        final semester = Semester(
+          id: semId,
+          name: (row['name'] as String?)?.trim().isNotEmpty == true
+              ? (row['name'] as String).trim()
+              : '我的课表',
+          semesterStart:
+              DateTime.tryParse(row['semesterStart'] as String? ?? '') ??
+              defaultSemesterStart,
+          sortOrder: row['sortOrder'] as int? ?? 0,
+          sync: sync,
+        );
+        await db.insert(
+          'semesters',
+          semester.toMap(),
+          conflictAlgorithm: ConflictAlgorithm.replace,
+        );
+        semesterIds.add(semId);
+      }
+    }
+
+    // 迁移时间段：每个学期获得一份独立的作息配置
+    final legacySlots = hasLegacySlots
+        ? await db.query('time_slots', orderBy: 'period ASC')
+        : <Map<String, dynamic>>[];
+    final sourceSlots = legacySlots.isEmpty
+        ? defaultTimeSlots
+        : legacySlots.map(TimeSlot.fromMap).toList();
+
+    for (final semId in semesterIds) {
+      for (final slot in sourceSlots) {
+        final item = SemesterTimeSlot(
+          id: 'slot_${semId}_${slot.period}',
+          semesterId: semId,
+          period: slot.period,
+          startTime: slot.startTime,
+          endTime: slot.endTime,
+          sync: sync,
+        );
+        await db.insert(
+          'semester_time_slots',
+          item.toMap(),
+          conflictAlgorithm: ConflictAlgorithm.replace,
+        );
+      }
+    }
+
+    // 迁移课程：按 (semesterId, courseName) 归并成 Subject，保留每条原记录为 ScheduleSlot
+    if (hasLegacyCourses) {
+      final legacyCourses = await db.query('courses');
+      final defaultSemesterId = semesterIds.first;
+      final subjectKeyToId = <String, String>{};
+
+      for (final row in legacyCourses) {
+        final course = Course.fromMap(row);
+        final semId = semesterIds.contains(course.scheduleSetId)
+            ? course.scheduleSetId
+            : defaultSemesterId;
+        final normalizedName = course.name.trim().isEmpty
+            ? '未命名课程'
+            : course.name.trim();
+        final subjectKey = '$semId||$normalizedName';
+
+        var subjectId = subjectKeyToId[subjectKey];
+        if (subjectId == null) {
+          subjectId = uuid.v4();
+          subjectKeyToId[subjectKey] = subjectId;
+          final subject = Subject(
+            id: subjectId,
+            semesterId: semId,
+            name: normalizedName,
+            teacher: course.teacher.trim(),
+            colorValue: course.colorValue,
+            note: course.note.trim(),
+            sync: sync,
+          );
+          await db.insert(
+            'subjects',
+            subject.toMap(),
+            conflictAlgorithm: ConflictAlgorithm.replace,
+          );
+        }
+
+        final slotId = course.id.trim().isEmpty ? uuid.v4() : course.id.trim();
+        final slot = ScheduleSlot(
+          id: slotId,
+          subjectId: subjectId,
+          day: course.day.clamp(1, 7),
+          startPeriod: course.startPeriod < 1 ? 1 : course.startPeriod,
+          duration: course.duration < 1 ? 1 : course.duration,
+          room: course.room.trim(),
+          activeWeeks: course.activeWeeks.isEmpty
+              ? List<int>.generate(maxWeekCount, (i) => i + 1)
+              : course.activeWeeks,
+          reminderMinutesBefore: course.reminderMinutesBefore,
+          sync: sync,
+        );
+        await db.insert(
+          'schedule_slots',
+          slot.toMap(),
+          conflictAlgorithm: ConflictAlgorithm.replace,
+        );
+      }
+    }
+
+    // 清理旧版冗余表，确立 v5 单数据源
+    if (hasLegacyCourses) await db.execute('DROP TABLE IF EXISTS courses');
+    if (hasLegacySets) await db.execute('DROP TABLE IF EXISTS schedule_sets');
+    if (hasLegacySlots) await db.execute('DROP TABLE IF EXISTS time_slots');
+
+    await db.insert('sync_meta', {
+      'key': 'migrated_from_v4_at',
+      'value': now.toIso8601String(),
+    }, conflictAlgorithm: ConflictAlgorithm.replace);
+  }
+
+  static Future<bool> _tableExists(DatabaseExecutor db, String name) async {
+    final rows = await db.rawQuery(
+      "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?",
+      [name],
+    );
+    return rows.isNotEmpty;
+  }
+
+  /// 辅助方法：规范化 JSON 字段中的数组/对象列（用于服务端同步数据落库）。
+  static Map<String, dynamic> normalizeRemoteRow(
+    String table,
+    Map<String, dynamic> row,
+  ) {
+    final normalized = Map<String, dynamic>.from(row);
+    normalized['sync_status'] = SyncStatus.synced.code;
+    if (table == 'schedule_slots' && normalized['active_weeks'] is List) {
+      normalized['active_weeks'] = jsonEncode(normalized['active_weeks']);
+    }
+    if (table == 'quiz_questions' && normalized['options'] is Map) {
+      normalized['options'] = jsonEncode(normalized['options']);
+    }
+    if (table == 'task_events' && normalized['is_done'] is bool) {
+      normalized['is_done'] = (normalized['is_done'] as bool) ? 1 : 0;
+    }
+    if (table == 'course_notes' && normalized['is_pinned'] is bool) {
+      normalized['is_pinned'] = (normalized['is_pinned'] as bool) ? 1 : 0;
+    }
+    if (table == 'quiz_attempts' && normalized['is_wrong'] is bool) {
+      normalized['is_wrong'] = (normalized['is_wrong'] as bool) ? 1 : 0;
+    }
+    return normalized;
+  }
+}

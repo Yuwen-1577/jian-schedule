@@ -3,13 +3,12 @@ import 'package:provider/provider.dart';
 
 import '../providers/schedule_provider.dart';
 import '../providers/settings_provider.dart';
-import '../services/excel_import_helper.dart';
 import '../services/ocr_import_helper.dart';
+import '../services/wakeup_bin_import_helper.dart';
 import '../utils/constants.dart';
 import '../widgets/today_courses.dart';
 import '../widgets/week_grid.dart';
 import 'course_edit_page.dart';
-import 'edu_import/strong_wisdom_import_page.dart';
 import 'schedule_set_manage_page.dart';
 import 'settings_page.dart';
 import 'time_setting_page.dart';
@@ -94,11 +93,11 @@ class _SchedulePageState extends State<SchedulePage> {
               ),
               PopupMenuDivider(),
               PopupMenuItem(
-                value: 'import_webview',
+                value: 'import_wakeup_bin',
                 child: ListTile(
                   contentPadding: EdgeInsets.zero,
-                  leading: Icon(Icons.language_outlined),
-                  title: Text('从教务系统导入'),
+                  leading: Icon(Icons.file_open_outlined),
+                  title: Text('导入 WakeUp 课表 (.bin)'),
                 ),
               ),
               PopupMenuItem(
@@ -106,15 +105,7 @@ class _SchedulePageState extends State<SchedulePage> {
                 child: ListTile(
                   contentPadding: EdgeInsets.zero,
                   leading: Icon(Icons.document_scanner_outlined),
-                  title: Text('从课表截图导入'),
-                ),
-              ),
-              PopupMenuItem(
-                value: 'import_excel',
-                child: ListTile(
-                  contentPadding: EdgeInsets.zero,
-                  leading: Icon(Icons.table_view_outlined),
-                  title: Text('从 Excel 导入'),
+                  title: Text('AI 识图导入课表'),
                 ),
               ),
               PopupMenuDivider(),
@@ -213,19 +204,13 @@ class _SchedulePageState extends State<SchedulePage> {
       case 'today_courses':
         _scaffoldKey.currentState?.openEndDrawer();
         return;
-      case 'import_webview':
-        await Navigator.push(
-          context,
-          MaterialPageRoute(builder: (_) => const StrongWisdomImportPage()),
-        );
+      case 'import_wakeup_bin':
+        await WakeupBinImportHelper.importFromWakeupBin(context, provider);
         return;
       case 'import_ocr':
         if (!mounted) return;
         final settings = context.read<SettingsProvider>();
         await OcrImportHelper.importFromOcr(context, provider, settings);
-        return;
-      case 'import_excel':
-        await ExcelImportHelper.importFromExcel(context, provider);
         return;
       case 'time':
         await Navigator.push(

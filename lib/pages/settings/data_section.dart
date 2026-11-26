@@ -5,10 +5,8 @@ import 'package:provider/provider.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:intl/intl.dart';
 import '../../providers/schedule_provider.dart';
-
-import '../../services/excel_import_helper.dart';
 import '../../services/schedule_backup_file_service.dart';
-
+import '../../services/wakeup_bin_import_helper.dart';
 import 'settings_widgets.dart';
 
 class DataSection extends StatelessWidget {
@@ -244,12 +242,14 @@ class DataSection extends StatelessWidget {
               ),
               const Divider(height: 1),
               ListTile(
-                leading: const Icon(Icons.grid_on),
-                title: const Text('从 Excel 导入'),
-                subtitle: const Text('支持 .xlsx 格式课表文件'),
+                leading: const Icon(Icons.file_open_outlined),
+                title: const Text('导入 WakeUp 课表 (.bin)'),
+                subtitle: const Text('原生解析 WakeUp 导出文件并新建独立学期'),
                 trailing: const Icon(Icons.chevron_right),
-                onTap: () =>
-                    ExcelImportHelper.importFromExcel(context, provider),
+                onTap: () => WakeupBinImportHelper.importFromWakeupBin(
+                  context,
+                  provider,
+                ),
               ),
               const Divider(height: 1),
               ListTile(

@@ -91,7 +91,7 @@ class WeekGrid extends StatelessWidget {
                   icon: Icons.event_available_outlined,
                   title: '第$week周还没有课程',
                   message: provider.courses.isEmpty
-                      ? '添加第一门课程，或从教务系统、截图、Excel 导入课表。'
+                      ? '添加第一门课程，或从 WakeUp 导出文件 (.bin)、AI 识图导入课表。'
                       : '这一周暂时空闲，可以切换周次或添加临时课程。',
                   actionLabel: '添加课程',
                   onAction: () => CourseEditBottomSheet.show(context),

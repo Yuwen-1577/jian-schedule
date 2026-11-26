@@ -4,10 +4,10 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../models/course.dart';
 import '../models/schedule_set.dart';
 import '../models/time_slot.dart';
+import '../models/workspace/semester.dart';
 import '../services/database_service.dart';
-import '../services/edu_import/edu_import_commit_service.dart';
-import '../services/edu_import/edu_import_models.dart';
 import '../services/notification_service.dart';
+import '../services/wakeup_bin_parser.dart';
 import '../services/widget_service.dart';
 import '../utils/constants.dart';
 
@@ -145,7 +145,7 @@ class ScheduleProvider extends ChangeNotifier {
       }
     }
     await _loadCoursesForActiveSet();
-    _timeSlots = await _db.getTimeSlots();
+    _timeSlots = await _db.getTimeSlots(semesterId: _activeSetId);
     _maxPeriod = _timeSlots.isNotEmpty ? _timeSlots.last.period : 12;
     recalculateWeek();
     _initialized = true;
@@ -174,6 +174,8 @@ class ScheduleProvider extends ChangeNotifier {
       }
     }
     await _loadCoursesForActiveSet();
+    _timeSlots = await _db.getTimeSlots(semesterId: _activeSetId);
+    _maxPeriod = _timeSlots.isNotEmpty ? _timeSlots.last.period : 12;
     recalculateWeek();
     notifyListeners();
     _syncAll();
@@ -259,7 +261,7 @@ class ScheduleProvider extends ChangeNotifier {
 
   // 更新时间段
   Future<void> updateTimeSlot(TimeSlot slot) async {
-    await _db.updateTimeSlot(slot);
+    await _db.updateTimeSlot(slot, semesterId: _activeSetId);
     final index = _timeSlots.indexWhere((t) => t.period == slot.period);
     if (index != -1) {
       _timeSlots[index] = slot;
@@ -285,7 +287,7 @@ class ScheduleProvider extends ChangeNotifier {
             )
             .toList()
           ..sort((a, b) => a.period.compareTo(b.period));
-    await _db.saveTimeSlots(normalized);
+    await _db.saveTimeSlots(normalized, semesterId: _activeSetId);
     _timeSlots = normalized;
     _maxPeriod = normalized.isEmpty
         ? 12
@@ -295,13 +297,22 @@ class ScheduleProvider extends ChangeNotifier {
   }
 
   // 导出 JSON
-  Future<String> exportJson() => _db.exportToJson();
+  Future<String> exportJson() =>
+      _db.exportToJson(activeSemesterId: _activeSetId);
 
   // 导入 JSON
   Future<Map<String, dynamic>> importJson(String jsonStr) async {
     final result = await _db.importFromJson(jsonStr);
     await loadData();
     return result;
+  }
+
+  // 原生导入 WakeUp .bin：以独立新学期写入并自动切换，不覆盖其他学期
+  Future<Semester> importWakeupBin(WakeupBinImportResult result) async {
+    final semester = await _db.importWakeupResult(result);
+    _scheduleSets = await _db.getScheduleSets();
+    await switchSet(semester.id);
+    return semester;
   }
 
   // 导入课程到当前课表集
@@ -321,35 +332,6 @@ class ScheduleProvider extends ChangeNotifier {
     notifyListeners();
     _syncAll();
     return coursesToInsert.length;
-  }
-
-  Future<ImportCommitResult> commitEduImport(
-    EduImportBatch batch,
-    ImportMode mode,
-  ) async {
-    final plan = EduImportCommitService.createPlan(
-      batch: batch,
-      scheduleSetId: _activeSetId,
-      existingCourses: _courses,
-      mode: mode,
-    );
-
-    if (mode == ImportMode.replace) {
-      await _db.replaceCoursesForSet(_activeSetId, plan.courses);
-    } else if (plan.courses.isNotEmpty) {
-      await _db.insertCourses(plan.courses);
-    }
-
-    if (mode == ImportMode.replace || plan.courses.isNotEmpty) {
-      await _loadCoursesForActiveSet();
-      notifyListeners();
-      _syncAll();
-    }
-    return ImportCommitResult(
-      insertedCount: plan.courses.length,
-      skippedCount: plan.skippedCount,
-      invalidCount: plan.invalidCount,
-    );
   }
 
   String _courseFingerprint(Course course) {
