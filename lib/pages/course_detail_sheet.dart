@@ -3,9 +3,11 @@ import 'package:provider/provider.dart';
 import 'package:uuid/uuid.dart';
 import '../models/course.dart';
 import '../providers/schedule_provider.dart';
+import '../providers/workspace_provider.dart';
 import '../theme/app_theme.dart';
 
 import 'course_edit_page.dart';
+import 'workspace/subject_space_view.dart';
 
 class CourseDetailBottomSheet extends StatefulWidget {
   final Course course;
@@ -100,8 +102,20 @@ class _CourseDetailBottomSheetState extends State<CourseDetailBottomSheet> {
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
+    final wsColors = WorkspaceColors.of(context);
     final provider = context.read<ScheduleProvider>();
     final timeSlots = provider.timeSlots;
+
+    // 兼容仅挂载 ScheduleProvider 的独立 Widget 测试，安全读取可选 WorkspaceProvider
+    WorkspaceProvider? workspace;
+    try {
+      workspace = context.watch<WorkspaceProvider>();
+    } on ProviderNotFoundException {
+      workspace = null;
+    }
+    final summary =
+        workspace?.findSummaryById(course.subjectId) ??
+        workspace?.findSummaryByName(course.name);
 
     String timeStr = '';
     if (course.startPeriod >= 1 && course.endPeriod <= timeSlots.length) {
@@ -202,6 +216,74 @@ class _CourseDetailBottomSheetState extends State<CourseDetailBottomSheet> {
               icon: Icons.notes_outlined,
               text: course.note,
               color: cs.onSurfaceVariant,
+            ),
+          ],
+          if (summary != null) ...[
+            const SizedBox(height: Gap.xl),
+            Material(
+              color: wsColors.cardBg,
+              borderRadius: BorderRadius.circular(AppRadius.md),
+              child: InkWell(
+                borderRadius: BorderRadius.circular(AppRadius.md),
+                onTap: _submitting
+                    ? null
+                    : () {
+                        final nav = Navigator.of(context);
+                        nav.pop();
+                        nav.push(
+                          MaterialPageRoute(
+                            builder: (_) => SubjectSpacePage(
+                              subjectId: summary.subject.id,
+                            ),
+                          ),
+                        );
+                      },
+                child: Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: Gap.lg,
+                    vertical: Gap.md,
+                  ),
+                  decoration: BoxDecoration(
+                    borderRadius: BorderRadius.circular(AppRadius.md),
+                    border: Border.all(color: wsColors.subtleBorder),
+                  ),
+                  child: Row(
+                    children: [
+                      Icon(
+                        Icons.auto_stories_outlined,
+                        size: 20,
+                        color: cs.primary,
+                      ),
+                      const SizedBox(width: Gap.md),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            const Text(
+                              '进入课程专属空间',
+                              style: TextStyle(
+                                fontSize: 14.5,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                            Text(
+                              '${summary.pendingTaskCount} 待办 · '
+                              '${summary.noteCount} 速记 · '
+                              '${summary.quizCount} 题',
+                              style: TextStyle(
+                                fontSize: 12,
+                                color: cs.onSurfaceVariant,
+                                fontFeatures: tabularFigureFeatures,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                      Icon(Icons.arrow_forward_rounded, color: cs.primary),
+                    ],
+                  ),
+                ),
+              ),
             ),
           ],
         ],

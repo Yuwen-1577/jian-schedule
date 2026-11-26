@@ -1,0 +1,669 @@
+import 'dart:math';
+
+import 'package:flutter/material.dart';
+import 'package:provider/provider.dart';
+
+import '../../models/workspace/quiz_question.dart';
+import '../../providers/workspace_provider.dart';
+import '../../theme/app_theme.dart';
+import '../../theme/responsive.dart';
+
+/// 课程沉浸刷题与问答闪卡页面（支持单选/多选/判断/闪卡 + 章节筛选 + 自动错题本）。
+class QuizSessionPage extends StatefulWidget {
+  const QuizSessionPage({
+    super.key,
+    required this.subjectId,
+    required this.subjectName,
+    this.wrongOnly = false,
+    this.initialChapter,
+  });
+
+  final String subjectId;
+  final String subjectName;
+  final bool wrongOnly;
+  final String? initialChapter;
+
+  @override
+  State<QuizSessionPage> createState() => _QuizSessionPageState();
+}
+
+class _QuizSessionPageState extends State<QuizSessionPage> {
+  final Random _random = Random();
+  List<QuizQuestion> _deck = const [];
+  int _index = 0;
+  int _correct = 0;
+  int _wrong = 0;
+  bool _submitted = false;
+  bool _lastCorrect = false;
+  bool _flashcardRevealed = false;
+  Set<String> _selected = {};
+  String _chapter = '全部';
+  late bool _wrongOnly;
+
+  @override
+  void initState() {
+    super.initState();
+    _wrongOnly = widget.wrongOnly;
+    _chapter = widget.initialChapter ?? '全部';
+    WidgetsBinding.instance.addPostFrameCallback((_) => _buildDeck());
+  }
+
+  void _buildDeck() {
+    final ws = context.read<WorkspaceProvider>();
+    final source = ws.questionsForSubject(
+      widget.subjectId,
+      wrongOnly: _wrongOnly,
+    );
+    final filtered = _chapter == '全部'
+        ? List<QuizQuestion>.from(source)
+        : source.where((q) => q.chapter == _chapter).toList();
+    filtered.shuffle(_random);
+    setState(() {
+      _deck = filtered;
+      _index = 0;
+      _submitted = false;
+      _flashcardRevealed = false;
+      _selected = {};
+    });
+  }
+
+  QuizQuestion? get _current =>
+      _deck.isEmpty || _index >= _deck.length ? null : _deck[_index];
+
+  Future<void> _submitObjective(QuizQuestion question) async {
+    if (_submitted || _selected.isEmpty) return;
+    final expected = question.answer
+        .toUpperCase()
+        .replaceAll(RegExp(r'[^A-Z0-9T|F|对|错]'), '')
+        .split('')
+        .where((s) => s.isNotEmpty)
+        .toSet();
+    final actual = _selected.map((s) => s.toUpperCase()).toSet();
+    final isCorrect =
+        actual.length == expected.length && actual.containsAll(expected);
+
+    setState(() {
+      _submitted = true;
+      _lastCorrect = isCorrect;
+      if (isCorrect) {
+        _correct++;
+      } else {
+        _wrong++;
+      }
+    });
+    await context.read<WorkspaceProvider>().recordQuizResult(
+      subjectId: widget.subjectId,
+      questionId: question.id,
+      correct: isCorrect,
+    );
+  }
+
+  Future<void> _gradeFlashcard(QuizQuestion question, bool mastered) async {
+    setState(() {
+      if (mastered) {
+        _correct++;
+      } else {
+        _wrong++;
+      }
+    });
+    await context.read<WorkspaceProvider>().recordQuizResult(
+      subjectId: widget.subjectId,
+      questionId: question.id,
+      correct: mastered,
+    );
+    _next();
+  }
+
+  void _next() {
+    if (_index + 1 < _deck.length) {
+      setState(() {
+        _index++;
+        _submitted = false;
+        _flashcardRevealed = false;
+        _selected = {};
+      });
+    } else {
+      _buildDeck();
+      if (mounted) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(const SnackBar(content: Text('本轮刷题完成，已重新洗牌！')));
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    final wsColors = WorkspaceColors.of(context);
+    final provider = context.watch<WorkspaceProvider>();
+    final allQuestions = provider.questionsForSubject(
+      widget.subjectId,
+      wrongOnly: _wrongOnly,
+    );
+    final chapters = <String>{'全部', ...allQuestions.map((q) => q.chapter)};
+    final current = _current;
+
+    return Scaffold(
+      appBar: AppBar(
+        title: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              widget.subjectName,
+              style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant),
+            ),
+            Text(
+              _wrongOnly ? '错题攻坚' : '题库刷题',
+              style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
+            ),
+          ],
+        ),
+        actions: [
+          Padding(
+            padding: const EdgeInsets.only(right: Gap.lg),
+            child: Row(
+              children: [
+                _StatPill(
+                  label: '$_correct',
+                  icon: Icons.check_circle_outline,
+                  color: wsColors.done,
+                  bg: wsColors.doneBg,
+                ),
+                const SizedBox(width: Gap.sm),
+                _StatPill(
+                  label: '$_wrong',
+                  icon: Icons.cancel_outlined,
+                  color: wsColors.urgent,
+                  bg: wsColors.urgentBg,
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+      body: ReadableWidth(
+        maxWidth: 740,
+        padding: const EdgeInsets.all(Gap.xl),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            // 筛选栏：章节 + 全部/错题
+            Wrap(
+              spacing: Gap.sm,
+              runSpacing: Gap.sm,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                FilterChip(
+                  label: const Text('仅刷错题'),
+                  selected: _wrongOnly,
+                  onSelected: (v) {
+                    setState(() => _wrongOnly = v);
+                    _buildDeck();
+                  },
+                ),
+                if (chapters.length > 2)
+                  DropdownButtonHideUnderline(
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(horizontal: Gap.md),
+                      decoration: BoxDecoration(
+                        color: wsColors.cardBg,
+                        borderRadius: BorderRadius.circular(AppRadius.sm),
+                        border: Border.all(color: wsColors.subtleBorder),
+                      ),
+                      child: DropdownButton<String>(
+                        value: chapters.contains(_chapter) ? _chapter : '全部',
+                        isDense: true,
+                        items: [
+                          for (final c in chapters)
+                            DropdownMenuItem(value: c, child: Text(c)),
+                        ],
+                        onChanged: (v) {
+                          if (v == null) return;
+                          setState(() => _chapter = v);
+                          _buildDeck();
+                        },
+                      ),
+                    ),
+                  ),
+                if (_deck.isNotEmpty)
+                  Text(
+                    '第 ${_index + 1} / ${_deck.length} 题',
+                    style: TextStyle(
+                      fontSize: 13,
+                      color: cs.onSurfaceVariant,
+                      fontFeatures: tabularFigureFeatures,
+                    ),
+                  ),
+              ],
+            ),
+            const SizedBox(height: Gap.md),
+            if (_deck.isNotEmpty)
+              ClipRRect(
+                borderRadius: BorderRadius.circular(AppRadius.full),
+                child: LinearProgressIndicator(
+                  value: (_index + 1) / _deck.length,
+                  minHeight: 4,
+                  backgroundColor: cs.surfaceContainerHigh,
+                ),
+              ),
+            const SizedBox(height: Gap.xl),
+
+            // 题目主卡片
+            Expanded(
+              child: current == null
+                  ? Center(
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(
+                            _wrongOnly
+                                ? Icons.verified_outlined
+                                : Icons.quiz_outlined,
+                            size: 48,
+                            color: cs.onSurfaceVariant.withValues(alpha: 0.6),
+                          ),
+                          const SizedBox(height: Gap.md),
+                          Text(
+                            _wrongOnly ? '太棒了，当前没有待攻克的错题' : '该课程还没有题目',
+                            style: TextStyle(
+                              fontSize: 16,
+                              fontWeight: FontWeight.w600,
+                              color: cs.onSurface,
+                            ),
+                          ),
+                          const SizedBox(height: Gap.xs),
+                          Text(
+                            _wrongOnly
+                                ? '可以切回全部题库再巩固一遍'
+                                : '返回课程空间的「刷题」页即可手动添题或导入 JSON 题库',
+                            style: TextStyle(color: cs.onSurfaceVariant),
+                          ),
+                        ],
+                      ),
+                    )
+                  : SingleChildScrollView(
+                      child: _buildQuestionCard(context, current),
+                    ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildQuestionCard(BuildContext context, QuizQuestion q) {
+    final cs = Theme.of(context).colorScheme;
+    final wsColors = WorkspaceColors.of(context);
+    final kindLabel = switch (q.kind) {
+      QuizQuestionKind.single => '单选题',
+      QuizQuestionKind.multi => '多选题',
+      QuizQuestionKind.judge => '判断题',
+      QuizQuestionKind.flashcard => '问答闪卡',
+    };
+
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(Gap.xl),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Row(
+              children: [
+                Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 4,
+                  ),
+                  decoration: BoxDecoration(
+                    color: cs.primary.withValues(alpha: 0.1),
+                    borderRadius: BorderRadius.circular(AppRadius.sm),
+                  ),
+                  child: Text(
+                    kindLabel,
+                    style: TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w600,
+                      color: cs.primary,
+                    ),
+                  ),
+                ),
+                const SizedBox(width: Gap.sm),
+                Expanded(
+                  child: Text(
+                    q.chapter,
+                    style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant),
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: Gap.lg),
+            SelectableText(
+              q.stem,
+              style: const TextStyle(
+                fontSize: 17,
+                fontWeight: FontWeight.w600,
+                height: 1.55,
+              ),
+            ),
+            const SizedBox(height: Gap.xl),
+
+            if (q.isFlashcard)
+              _buildFlashcardArea(q, cs, wsColors)
+            else
+              _buildObjectiveArea(q, cs, wsColors),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildFlashcardArea(
+    QuizQuestion q,
+    ColorScheme cs,
+    WorkspaceColors wsColors,
+  ) {
+    if (!_flashcardRevealed) {
+      return OutlinedButton.icon(
+        onPressed: () => setState(() => _flashcardRevealed = true),
+        icon: const Icon(Icons.flip_outlined, size: 18),
+        label: const Text('翻看参考答案'),
+        style: OutlinedButton.styleFrom(
+          padding: const EdgeInsets.symmetric(vertical: 16),
+        ),
+      );
+    }
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Container(
+          padding: const EdgeInsets.all(Gap.lg),
+          decoration: BoxDecoration(
+            color: cs.surfaceContainerLow,
+            borderRadius: BorderRadius.circular(AppRadius.sm),
+            border: Border.all(color: wsColors.subtleBorder),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                '参考答案',
+                style: TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.w600,
+                  color: cs.primary,
+                ),
+              ),
+              const SizedBox(height: Gap.sm),
+              SelectableText(
+                q.answer,
+                style: const TextStyle(fontSize: 15, height: 1.65),
+              ),
+              if (q.explanation.isNotEmpty) ...[
+                const SizedBox(height: Gap.md),
+                Text(
+                  q.explanation,
+                  style: TextStyle(
+                    fontSize: 13.5,
+                    height: 1.6,
+                    color: cs.onSurfaceVariant,
+                  ),
+                ),
+              ],
+            ],
+          ),
+        ),
+        const SizedBox(height: Gap.lg),
+        Row(
+          children: [
+            Expanded(
+              child: OutlinedButton.icon(
+                onPressed: () => _gradeFlashcard(q, false),
+                icon: Icon(Icons.close, color: wsColors.urgent, size: 18),
+                label: Text(
+                  '没记住 · 记错题',
+                  style: TextStyle(color: wsColors.urgent),
+                ),
+                style: OutlinedButton.styleFrom(
+                  side: BorderSide(color: wsColors.urgent.withValues(alpha: 0.4)),
+                  padding: const EdgeInsets.symmetric(vertical: 13),
+                ),
+              ),
+            ),
+            const SizedBox(width: Gap.md),
+            Expanded(
+              child: FilledButton.icon(
+                onPressed: () => _gradeFlashcard(q, true),
+                icon: const Icon(Icons.check, size: 18),
+                label: const Text('已掌握 · 下一题'),
+              ),
+            ),
+          ],
+        ),
+      ],
+    );
+  }
+
+  Widget _buildObjectiveArea(
+    QuizQuestion q,
+    ColorScheme cs,
+    WorkspaceColors wsColors,
+  ) {
+    final entries = q.options.isNotEmpty
+        ? q.options.entries.toList()
+        : const [MapEntry('T', '正确'), MapEntry('F', '错误')];
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        for (final entry in entries) ...[
+          _OptionTile(
+            optionKey: entry.key,
+            label: entry.value,
+            selected: _selected.contains(entry.key),
+            submitted: _submitted,
+            isCorrectOption: q.answer.toUpperCase().contains(
+              entry.key.toUpperCase(),
+            ),
+            onTap: _submitted
+                ? null
+                : () {
+                    setState(() {
+                      if (q.isMultiple) {
+                        if (!_selected.remove(entry.key)) {
+                          _selected.add(entry.key);
+                        }
+                      } else {
+                        _selected = {entry.key};
+                      }
+                    });
+                    if (!q.isMultiple) {
+                      _submitObjective(q);
+                    }
+                  },
+          ),
+          const SizedBox(height: Gap.sm),
+        ],
+        if (_submitted) ...[
+          const SizedBox(height: Gap.sm),
+          Container(
+            padding: const EdgeInsets.all(Gap.md),
+            decoration: BoxDecoration(
+              color: _lastCorrect ? wsColors.doneBg : wsColors.urgentBg,
+              borderRadius: BorderRadius.circular(AppRadius.sm),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    Icon(
+                      _lastCorrect
+                          ? Icons.check_circle_outline
+                          : Icons.error_outline,
+                      size: 18,
+                      color: _lastCorrect ? wsColors.done : wsColors.urgent,
+                    ),
+                    const SizedBox(width: Gap.sm),
+                    Text(
+                      _lastCorrect
+                          ? '回答正确'
+                          : '回答有误 · 正确答案：${q.answer}（已自动加入错题本）',
+                      style: TextStyle(
+                        fontWeight: FontWeight.w600,
+                        color: _lastCorrect ? wsColors.done : wsColors.urgent,
+                      ),
+                    ),
+                  ],
+                ),
+                if (q.explanation.isNotEmpty) ...[
+                  const SizedBox(height: Gap.xs),
+                  Text(
+                    q.explanation,
+                    style: TextStyle(
+                      fontSize: 13.5,
+                      height: 1.55,
+                      color: cs.onSurface,
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+          const SizedBox(height: Gap.md),
+          FilledButton(onPressed: _next, child: const Text('下一题')),
+        ] else if (q.isMultiple) ...[
+          const SizedBox(height: Gap.md),
+          FilledButton(
+            onPressed: _selected.isEmpty ? null : () => _submitObjective(q),
+            child: const Text('提交多选答案'),
+          ),
+        ],
+      ],
+    );
+  }
+}
+
+class _OptionTile extends StatelessWidget {
+  const _OptionTile({
+    required this.optionKey,
+    required this.label,
+    required this.selected,
+    required this.submitted,
+    required this.isCorrectOption,
+    required this.onTap,
+  });
+
+  final String optionKey;
+  final String label;
+  final bool selected;
+  final bool submitted;
+  final bool isCorrectOption;
+  final VoidCallback? onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    final ws = WorkspaceColors.of(context);
+
+    Color borderColor = ws.subtleBorder;
+    Color bgColor = ws.cardBg;
+    if (submitted) {
+      if (isCorrectOption) {
+        borderColor = ws.done;
+        bgColor = ws.doneBg;
+      } else if (selected && !isCorrectOption) {
+        borderColor = ws.urgent;
+        bgColor = ws.urgentBg;
+      }
+    } else if (selected) {
+      borderColor = cs.primary;
+      bgColor = cs.primary.withValues(alpha: 0.08);
+    }
+
+    return Material(
+      color: bgColor,
+      borderRadius: BorderRadius.circular(AppRadius.sm),
+      child: InkWell(
+        onTap: onTap,
+        borderRadius: BorderRadius.circular(AppRadius.sm),
+        child: Container(
+          padding: const EdgeInsets.symmetric(
+            horizontal: Gap.lg,
+            vertical: Gap.md,
+          ),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(AppRadius.sm),
+            border: Border.all(
+              color: borderColor,
+              width: (selected || (submitted && isCorrectOption)) ? 1.5 : 0.75,
+            ),
+          ),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              SizedBox(
+                width: 24,
+                child: Text(
+                  '$optionKey.',
+                  style: TextStyle(
+                    fontWeight: FontWeight.w700,
+                    color: selected ? cs.primary : cs.onSurfaceVariant,
+                  ),
+                ),
+              ),
+              Expanded(
+                child: Text(
+                  label,
+                  style: const TextStyle(fontSize: 15, height: 1.45),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _StatPill extends StatelessWidget {
+  const _StatPill({
+    required this.label,
+    required this.icon,
+    required this.color,
+    required this.bg,
+  });
+
+  final String label;
+  final IconData icon;
+  final Color color;
+  final Color bg;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+      decoration: BoxDecoration(
+        color: bg,
+        borderRadius: BorderRadius.circular(AppRadius.full),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(icon, size: 15, color: color),
+          const SizedBox(width: 4),
+          Text(
+            label,
+            style: TextStyle(
+              fontSize: 13,
+              fontWeight: FontWeight.w600,
+              color: color,
+              fontFeatures: tabularFigureFeatures,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}

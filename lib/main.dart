@@ -6,6 +6,7 @@ import 'dart:io';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 import 'providers/schedule_provider.dart';
 import 'providers/settings_provider.dart';
+import 'providers/workspace_provider.dart';
 import 'services/database_service.dart';
 import 'services/notification_service.dart';
 import 'services/widget_service.dart';
@@ -34,6 +35,16 @@ void main() async {
     MultiProvider(
       providers: [
         ChangeNotifierProvider(create: (_) => ScheduleProvider()..loadData()),
+        ChangeNotifierProxyProvider<ScheduleProvider, WorkspaceProvider>(
+          create: (_) => WorkspaceProvider(),
+          update: (_, schedule, workspace) {
+            final ws = workspace ?? WorkspaceProvider();
+            if (schedule.initialized) {
+              ws.syncFromSchedule(schedule.activeSetId, schedule.dataRevision);
+            }
+            return ws;
+          },
+        ),
         ChangeNotifierProvider.value(value: settings),
       ],
       child: const ScheduleApp(),

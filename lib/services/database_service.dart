@@ -389,6 +389,39 @@ class DatabaseService {
     return rows.map(Subject.fromMap).toList();
   }
 
+  /// 一次聚合查询获取指定学期下每门课程的排课数、未完成 DDL 数、笔记数、题量与错题数，避免 N+1 查询。
+  Future<Map<String, Map<String, int>>> getSubjectStatsBySemester(
+    String semesterId,
+  ) async {
+    final db = await database;
+    final rows = await db.rawQuery(
+      '''
+      SELECT
+        s.id AS subject_id,
+        (SELECT COUNT(*) FROM schedule_slots sl WHERE sl.subject_id = s.id AND sl.deleted_at IS NULL) AS slot_count,
+        (SELECT COUNT(*) FROM task_events t WHERE t.subject_id = s.id AND t.deleted_at IS NULL AND t.is_done = 0) AS pending_task_count,
+        (SELECT COUNT(*) FROM course_notes n WHERE n.subject_id = s.id AND n.deleted_at IS NULL) AS note_count,
+        (SELECT COUNT(*) FROM quiz_questions q WHERE q.subject_id = s.id AND q.deleted_at IS NULL) AS quiz_count,
+        (SELECT COUNT(*) FROM quiz_questions q
+           INNER JOIN quiz_attempts a ON a.question_id = q.id AND a.deleted_at IS NULL
+           WHERE q.subject_id = s.id AND q.deleted_at IS NULL AND a.is_wrong = 1) AS wrong_quiz_count
+      FROM subjects s
+      WHERE s.semester_id = ? AND s.deleted_at IS NULL
+      ''',
+      [semesterId],
+    );
+    return {
+      for (final row in rows)
+        row['subject_id'] as String: {
+          'slotCount': (row['slot_count'] as int?) ?? 0,
+          'pendingTaskCount': (row['pending_task_count'] as int?) ?? 0,
+          'noteCount': (row['note_count'] as int?) ?? 0,
+          'quizCount': (row['quiz_count'] as int?) ?? 0,
+          'wrongQuizCount': (row['wrong_quiz_count'] as int?) ?? 0,
+        },
+    };
+  }
+
   Future<Subject?> getSubject(String id) async {
     final db = await database;
     final rows = await db.query(

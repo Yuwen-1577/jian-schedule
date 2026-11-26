@@ -25,6 +25,7 @@ class ScheduleProvider extends ChangeNotifier {
   List<ScheduleSet> _scheduleSets = [];
   String _activeSetId = defaultSetId;
   bool _initialized = false;
+  int _dataRevision = 0;
   int _syncRevision = 0;
   Future<void> _backgroundSyncQueue = Future<void>.value();
 
@@ -39,6 +40,7 @@ class ScheduleProvider extends ChangeNotifier {
   List<ScheduleSet> get scheduleSets => List.unmodifiable(_scheduleSets);
   String get activeSetId => _activeSetId;
   bool get initialized => _initialized;
+  int get dataRevision => _dataRevision;
 
   ScheduleSet? get activeSet {
     if (_scheduleSets.isEmpty) return null;
@@ -395,6 +397,7 @@ class ScheduleProvider extends ChangeNotifier {
 
   // 同步所有后台任务（小部件 + 通知）
   void _syncAll() {
+    _dataRevision++;
     final revision = ++_syncRevision;
     _backgroundSyncQueue = _backgroundSyncQueue
         .then((_) async {

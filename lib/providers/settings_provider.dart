@@ -12,7 +12,8 @@ class SettingsProvider extends ChangeNotifier {
   String _ocrApiKey = '';
   String _ocrModelName = defaultAiModelName;
   bool _initialized = false;
-  Color _seedColor = Colors.blue;
+  // 克制的编辑感赤陶暖棕作为默认主强调色（用户可在设置里随时切换）
+  Color _seedColor = const Color(0xFFC6613F);
   SharedPreferences? _prefs;
 
   ThemeMode get themeMode => _themeMode;

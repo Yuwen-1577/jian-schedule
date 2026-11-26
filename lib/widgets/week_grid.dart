@@ -38,8 +38,6 @@ class WeekGrid extends StatelessWidget {
     }
 
     const periodHeight = ScheduleDim.periodHeight;
-    final availWidth =
-        MediaQuery.of(context).size.width - ScheduleDim.timeColumnWidth;
 
     final semesterStart = provider.semesterStart;
     final monday = semesterStart.add(Duration(days: (week - 1) * 7));
@@ -49,55 +47,64 @@ class WeekGrid extends StatelessWidget {
       (index) => provider.getCoursesForDay(week, index + 1),
     ).any((courses) => courses.isNotEmpty);
 
-    return Column(
-      children: [
-        // 固定的顶部表头
-        Row(
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final availWidth =
+            (constraints.maxWidth - ScheduleDim.timeColumnWidth).clamp(
+              160.0,
+              double.infinity,
+            );
+        return Column(
           children: [
-            _CornerHeader(month: month),
-            Expanded(
-              child: _DayHeader(days: days, monday: monday),
+            // 固定的顶部表头
+            Row(
+              children: [
+                _CornerHeader(month: month),
+                Expanded(
+                  child: _DayHeader(days: days, monday: monday),
+                ),
+              ],
             ),
-          ],
-        ),
-        // 可随主体滚动的课表与时间轴
-        Expanded(
-          child: hasVisibleCourses
-              ? SingleChildScrollView(
-                  child: Row(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      TimeColumn(
-                        timeSlots: timeSlots,
-                        periodHeight: periodHeight,
-                      ),
-                      Expanded(
-                        child: SizedBox(
-                          height: periodHeight * timeSlots.length,
-                          child: _GridBody(
-                            week: week,
-                            days: days,
+            // 可随主体滚动的课表与时间轴
+            Expanded(
+              child: hasVisibleCourses
+                  ? SingleChildScrollView(
+                      child: Row(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          TimeColumn(
                             timeSlots: timeSlots,
                             periodHeight: periodHeight,
-                            availWidth: availWidth,
-                            provider: provider,
                           ),
-                        ),
+                          Expanded(
+                            child: SizedBox(
+                              height: periodHeight * timeSlots.length,
+                              child: _GridBody(
+                                week: week,
+                                days: days,
+                                timeSlots: timeSlots,
+                                periodHeight: periodHeight,
+                                availWidth: availWidth,
+                                provider: provider,
+                              ),
+                            ),
+                          ),
+                        ],
                       ),
-                    ],
-                  ),
-                )
-              : _EmptyGridState(
-                  icon: Icons.event_available_outlined,
-                  title: '第$week周还没有课程',
-                  message: provider.courses.isEmpty
-                      ? '添加第一门课程，或从 WakeUp 导出文件 (.bin)、AI 识图导入课表。'
-                      : '这一周暂时空闲，可以切换周次或添加临时课程。',
-                  actionLabel: '添加课程',
-                  onAction: () => CourseEditBottomSheet.show(context),
-                ),
-        ),
-      ],
+                    )
+                  : _EmptyGridState(
+                      icon: Icons.event_available_outlined,
+                      title: '第$week周还没有课程',
+                      message: provider.courses.isEmpty
+                          ? '添加第一门课程，或从 WakeUp 导出文件 (.bin)、AI 识图导入课表。'
+                          : '这一周暂时空闲，可以切换周次或添加临时课程。',
+                      actionLabel: '添加课程',
+                      onAction: () => CourseEditBottomSheet.show(context),
+                    ),
+            ),
+          ],
+        );
+      },
     );
   }
 }
