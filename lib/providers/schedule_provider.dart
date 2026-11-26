@@ -6,6 +6,7 @@ import '../models/schedule_set.dart';
 import '../models/time_slot.dart';
 import '../models/workspace/semester.dart';
 import '../services/database_service.dart';
+import '../services/demo_workspace_seeder.dart';
 import '../services/notification_service.dart';
 import '../services/wakeup_bin_parser.dart';
 import '../services/widget_service.dart';
@@ -315,6 +316,19 @@ class ScheduleProvider extends ChangeNotifier {
     _scheduleSets = await _db.getScheduleSets();
     await switchSet(semester.id);
     return semester;
+  }
+
+  /// 清空现有数据并载入一套完整 2026 秋季学期演示工作台数据（含课表、DDL/考试、Markdown 笔记与多题型题库）。
+  Future<void> resetToDemoWorkspace() async {
+    final targetId = await DemoWorkspaceSeeder.resetAndSeedShowcase(_db);
+    _prefs ??= await SharedPreferences.getInstance();
+    await _prefs?.setString('activeSetId', targetId);
+    _activeSetId = targetId;
+    await loadData();
+    _selectedDate = _dateOnly(DateTime.now());
+    _viewedWeek = calculateCurrentWeek(_semesterStart);
+    _syncAll();
+    notifyListeners();
   }
 
   // 导入课程到当前课表集

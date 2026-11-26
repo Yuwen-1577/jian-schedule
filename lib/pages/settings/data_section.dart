@@ -253,6 +253,34 @@ class DataSection extends StatelessWidget {
               ),
               const Divider(height: 1),
               ListTile(
+                leading: const Icon(Icons.auto_awesome_outlined),
+                title: const Text('载入全量体验演示数据'),
+                subtitle: const Text('清空旧数据，生成 2026 秋季课表、DDL、笔记与刷题题库'),
+                trailing: const Icon(Icons.chevron_right),
+                onTap: () async {
+                  final ok = await showDialog<bool>(
+                    context: context,
+                    builder: (ctx) => AlertDialog(
+                      title: const Text('替换为全量演示数据？'),
+                      content: const Text('将清空当前所有本地课表与记录，并生成一套完整体验数据。'),
+                      actions: [
+                        TextButton(
+                          onPressed: () => Navigator.pop(ctx, false),
+                          child: const Text('取消'),
+                        ),
+                        FilledButton(
+                          onPressed: () => Navigator.pop(ctx, true),
+                          child: const Text('确认载入'),
+                        ),
+                      ],
+                    ),
+                  );
+                  if (ok != true || !context.mounted) return;
+                  await provider.resetToDemoWorkspace();
+                },
+              ),
+              const Divider(height: 1),
+              ListTile(
                 leading: const Icon(Icons.delete_outline, color: Colors.red),
                 title: const Text(
                   '清空当前课表课程',

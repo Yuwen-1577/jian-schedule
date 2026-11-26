@@ -1286,6 +1286,37 @@ class _DataPane extends StatelessWidget {
                 child: const Text('选择备份'),
               ),
             ),
+            _PrefRow(
+              title: '载入全量体验演示数据',
+              subtitle: '清空当前旧数据，生成 2026 秋季课表、DDL/考试、Markdown 速记与 26 道多题型题库',
+              trailing: OutlinedButton(
+                onPressed: () async {
+                  final ok = await showDialog<bool>(
+                    context: context,
+                    builder: (ctx) => AlertDialog(
+                      title: const Text('替换为全量演示数据？'),
+                      content: const Text('此操作将清空当前所有本地课表与记录，并载入全新演示工作台数据。'),
+                      actions: [
+                        TextButton(
+                          onPressed: () => Navigator.pop(ctx, false),
+                          child: const Text('取消'),
+                        ),
+                        FilledButton(
+                          onPressed: () => Navigator.pop(ctx, true),
+                          child: const Text('确认载入'),
+                        ),
+                      ],
+                    ),
+                  );
+                  if (ok != true || !context.mounted) return;
+                  await provider.resetToDemoWorkspace();
+                  if (context.mounted) {
+                    AppToast.show(context, '已载入 2026 秋季全量体验数据');
+                  }
+                },
+                child: const Text('一键载入'),
+              ),
+            ),
           ],
         ),
         const SizedBox(height: 20),
