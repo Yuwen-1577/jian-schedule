@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 
 import '../providers/schedule_provider.dart';
@@ -7,15 +8,17 @@ import '../services/wakeup_bin_import_helper.dart';
 import '../theme/app_theme.dart';
 import '../theme/responsive.dart';
 import '../utils/constants.dart';
+import '../widgets/desktop_window_bar.dart';
+import 'desktop/desktop_settings_view.dart';
 import 'schedule_page.dart';
-import 'settings_page.dart';
 import 'workspace/subject_space_view.dart';
 import 'workspace/subjects_hub_page.dart';
 import 'workspace/today_workspace_page.dart';
 
-/// 双端自适应主工作台骨架：
-/// - 窄屏 (`< 840px`，Android 手机)：极简三栏底栏（今日 / 课表 / 课程）
-/// - 宽屏 (`>= 840px`，Windows 桌面)：248px 温润暖灰左侧边栏 + 主工作区
+/// 双端架构总入口：
+/// - Android 手机 (`< 840px`)：三栏底部导航 + 堆叠路由，遵循移动端单手操作习惯；
+/// - Windows 横屏 (`>= 840px`)：Claude Desktop / Linear 风格常驻 220px 侧栏 + 右侧全功能工作区
+///   （今日 / 周课表 / 课程空间 / 设置均在壳内无闪烁切换，支持 Ctrl+1/2/3 与 Ctrl+, 快捷键）。
 class HomePage extends StatefulWidget {
   const HomePage({super.key});
 
@@ -24,14 +27,33 @@ class HomePage extends StatefulWidget {
 }
 
 class _HomePageState extends State<HomePage> {
-  // 0: 今日总览, 1: 周课表, 2: 课程空间
+  // 0: 今日总览, 1: 周课表, 2: 课程空间, 3: 桌面壳内设置（仅宽屏使用）
   int _currentIndex = 1;
+  int _lastWorkspaceIndex = 1;
+  DesktopSettingsTab _settingsTab = DesktopSettingsTab.general;
+
+  void _selectDesktopTab(int index) {
+    setState(() {
+      if (index != 3) _lastWorkspaceIndex = index;
+      _currentIndex = index;
+    });
+  }
+
+  void _openDesktopSettings([
+    DesktopSettingsTab tab = DesktopSettingsTab.general,
+  ]) {
+    setState(() {
+      if (_currentIndex != 3) _lastWorkspaceIndex = _currentIndex;
+      _settingsTab = tab;
+      _currentIndex = 3;
+    });
+  }
 
   void _openSubjectFromAnywhere(String subjectId, {required bool isDesktop}) {
     final ws = context.read<WorkspaceProvider>();
     ws.selectSubject(subjectId);
     if (isDesktop) {
-      setState(() => _currentIndex = 2);
+      _selectDesktopTab(2);
     } else {
       Navigator.of(context).push(
         MaterialPageRoute(
@@ -41,51 +63,196 @@ class _HomePageState extends State<HomePage> {
     }
   }
 
+  Future<void> _showQuickCreateSubject(BuildContext context) async {
+    final nameCtrl = TextEditingController();
+    final teacherCtrl = TextEditingController();
+    var selectedColor = presetColors.first;
+
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) => AlertDialog(
+          title: const Text('新建课程空间'),
+          content: SizedBox(
+            width: 360,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                TextField(
+                  controller: nameCtrl,
+                  autofocus: true,
+                  decoration: const InputDecoration(
+                    labelText: '课程名称 *',
+                    hintText: '例如：中国近现代史纲要',
+                  ),
+                ),
+                const SizedBox(height: Gap.md),
+                TextField(
+                  controller: teacherCtrl,
+                  decoration: const InputDecoration(labelText: '授课教师（可选）'),
+                ),
+                const SizedBox(height: Gap.md),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: [
+                    for (final c in presetColors.take(8))
+                      InkWell(
+                        onTap: () => setDialogState(() => selectedColor = c),
+                        customBorder: const CircleBorder(),
+                        child: Container(
+                          width: 24,
+                          height: 24,
+                          decoration: BoxDecoration(
+                            color: intToColor(c),
+                            shape: BoxShape.circle,
+                            border: selectedColor == c
+                                ? Border.all(
+                                    color: Theme.of(ctx).colorScheme.onSurface,
+                                    width: 2,
+                                  )
+                                : null,
+                          ),
+                        ),
+                      ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              child: const Text('创建'),
+            ),
+          ],
+        ),
+      ),
+    );
+
+    final name = nameCtrl.text.trim();
+    final teacher = teacherCtrl.text.trim();
+    nameCtrl.dispose();
+    teacherCtrl.dispose();
+
+    if (confirmed != true || name.isEmpty || !context.mounted) return;
+    final created = await context.read<WorkspaceProvider>().createSubject(
+      name: name,
+      teacher: teacher,
+      colorValue: selectedColor,
+    );
+    if (context.mounted) {
+      _openSubjectFromAnywhere(created.id, isDesktop: true);
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final ws = context.watch<WorkspaceProvider>();
     final pendingTasks = ws.pendingTaskCount;
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    DesktopWindowService.instance.setDarkMode(isDark);
 
     return LayoutBuilder(
       builder: (context, constraints) {
         final wide = isDesktopLayout(constraints.maxWidth);
-
-        final body = IndexedStack(
-          index: _currentIndex,
-          children: [
-            TodayWorkspacePage(
-              onOpenSubject: (id) =>
-                  _openSubjectFromAnywhere(id, isDesktop: wide),
-            ),
-            const SchedulePage(),
-            const SubjectsHubPage(),
-          ],
-        );
+        final mobileIndex = _currentIndex > 2 ? _lastWorkspaceIndex : _currentIndex;
 
         if (wide) {
-          return Scaffold(
-            body: Row(
-              children: [
-                _DesktopSidebar(
-                  currentIndex: _currentIndex,
-                  pendingTaskCount: pendingTasks,
-                  onSelectTab: (index) => setState(() => _currentIndex = index),
-                  onSelectSubject: (id) =>
-                      _openSubjectFromAnywhere(id, isDesktop: true),
+          return CallbackShortcuts(
+            bindings: {
+              const SingleActivator(LogicalKeyboardKey.digit1, control: true):
+                  () => _selectDesktopTab(0),
+              const SingleActivator(LogicalKeyboardKey.digit2, control: true):
+                  () => _selectDesktopTab(1),
+              const SingleActivator(LogicalKeyboardKey.digit3, control: true):
+                  () => _selectDesktopTab(2),
+              const SingleActivator(LogicalKeyboardKey.comma, control: true):
+                  () => _openDesktopSettings(),
+            },
+            child: Focus(
+              autofocus: true,
+              child: Scaffold(
+                body: Row(
+                  children: [
+                    _DesktopSidebar(
+                      currentIndex: _currentIndex,
+                      pendingTaskCount: pendingTasks,
+                      onSelectTab: (index) {
+                        if (index == 2 && _currentIndex == 2) {
+                          ws.selectSubject(null);
+                        }
+                        _selectDesktopTab(index);
+                      },
+                      onSelectSubject: (id) =>
+                          _openSubjectFromAnywhere(id, isDesktop: true),
+                      onCreateSubject: () => _showQuickCreateSubject(context),
+                      onOpenSettings: () => _openDesktopSettings(),
+                    ),
+                    VerticalDivider(
+                      width: 1,
+                      color: WorkspaceColors.of(context).subtleBorder,
+                    ),
+                    Expanded(
+                      child: IndexedStack(
+                        index: _currentIndex,
+                        children: [
+                          TodayWorkspacePage(
+                            onOpenSubject: (id) =>
+                                _openSubjectFromAnywhere(id, isDesktop: true),
+                            onOpenSchedule: () => _selectDesktopTab(1),
+                          ),
+                          SchedulePage(
+                            onOpenSubject: (id) =>
+                                _openSubjectFromAnywhere(id, isDesktop: true),
+                            onOpenSettingsTab: (tab) =>
+                                _openDesktopSettings(tab),
+                          ),
+                          const SubjectsHubPage(),
+                          DesktopSettingsView(
+                            initialTab: _settingsTab,
+                            onClose: () =>
+                                _selectDesktopTab(_lastWorkspaceIndex),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
                 ),
-                VerticalDivider(
-                  width: 1,
-                  color: WorkspaceColors.of(context).subtleBorder,
-                ),
-                Expanded(child: body),
-              ],
+              ),
             ),
           );
         }
 
-        // 手机端：干净极简的三栏底部导航
+        // Android 手机端（或 Windows 窗口拉窄预览手机态时自动补齐 32px 可拖拽标题栏）
         return Scaffold(
-          body: body,
+          body: Column(
+            children: [
+              const CompactWindowsFallbackTitleBar(),
+              Expanded(
+                child: IndexedStack(
+                  index: mobileIndex,
+                  children: [
+                    TodayWorkspacePage(
+                      onOpenSubject: (id) =>
+                          _openSubjectFromAnywhere(id, isDesktop: false),
+                      onOpenSchedule: () => setState(() => _currentIndex = 1),
+                    ),
+                    SchedulePage(
+                      onOpenSubject: (id) =>
+                          _openSubjectFromAnywhere(id, isDesktop: false),
+                    ),
+                    const SubjectsHubPage(),
+                  ],
+                ),
+              ),
+            ],
+          ),
           bottomNavigationBar: DecoratedBox(
             decoration: BoxDecoration(
               border: Border(
@@ -96,7 +263,7 @@ class _HomePageState extends State<HomePage> {
               ),
             ),
             child: NavigationBar(
-              selectedIndex: _currentIndex,
+              selectedIndex: mobileIndex,
               onDestinationSelected: (index) =>
                   setState(() => _currentIndex = index),
               destinations: [
@@ -132,19 +299,23 @@ class _HomePageState extends State<HomePage> {
   }
 }
 
-/// Windows 宽屏左侧固定边栏（Linear / Things 3 编辑感结构）。
+/// Windows 桌面左侧边栏：220px 紧凑无冗余边框（Claude Desktop / Linear 密度）。
 class _DesktopSidebar extends StatelessWidget {
   const _DesktopSidebar({
     required this.currentIndex,
     required this.pendingTaskCount,
     required this.onSelectTab,
     required this.onSelectSubject,
+    required this.onCreateSubject,
+    required this.onOpenSettings,
   });
 
   final int currentIndex;
   final int pendingTaskCount;
   final ValueChanged<int> onSelectTab;
   final ValueChanged<String> onSelectSubject;
+  final VoidCallback onCreateSubject;
+  final VoidCallback onOpenSettings;
 
   @override
   Widget build(BuildContext context) {
@@ -155,94 +326,100 @@ class _DesktopSidebar extends StatelessWidget {
     final teachingWeek = schedule.actualTeachingWeek;
 
     return Container(
-      width: 248,
+      width: ScheduleDim.desktopSidebarWidth,
       color: wsColors.sidebarBg,
-      child: SafeArea(
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            // 顶部品牌与学期切换器
-            Padding(
-              padding: const EdgeInsets.fromLTRB(Gap.lg, Gap.lg, Gap.md, Gap.md),
-              child: PopupMenuButton<String>(
-                tooltip: '切换学期',
-                onSelected: (id) => schedule.switchSet(id),
-                itemBuilder: (_) => [
-                  for (final set in schedule.scheduleSets)
-                    PopupMenuItem(
-                      value: set.id,
-                      child: Row(
-                        children: [
-                          Icon(
-                            set.id == schedule.activeSetId
-                                ? Icons.check
-                                : Icons.layers_outlined,
-                            size: 18,
-                          ),
-                          const SizedBox(width: Gap.sm),
-                          Expanded(child: Text(set.name)),
-                        ],
-                      ),
-                    ),
-                ],
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          // 顶部 44px 无框可拖拽学期切换栏（与右侧融合标题栏严丝合缝对齐）
+          Stack(
+            children: [
+              DesktopWindowDragArea(
                 child: Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: Gap.md,
-                    vertical: Gap.sm,
-                  ),
-                  decoration: BoxDecoration(
-                    color: wsColors.cardBg,
-                    borderRadius: BorderRadius.circular(AppRadius.sm),
-                    border: Border.all(
-                      color: wsColors.subtleBorder,
-                      width: 0.75,
+                  height: ScheduleDim.desktopToolbarHeight,
+                  padding: const EdgeInsets.symmetric(horizontal: 10),
+                  child: Align(
+                    alignment: Alignment.centerLeft,
+                    child: PopupMenuButton<String>(
+              tooltip: '切换学期',
+              onSelected: (id) => schedule.switchSet(id),
+              itemBuilder: (_) => [
+                for (final set in schedule.scheduleSets)
+                  PopupMenuItem(
+                    value: set.id,
+                    height: 36,
+                    child: Row(
+                      children: [
+                        Icon(
+                          set.id == schedule.activeSetId
+                              ? Icons.check
+                              : Icons.layers_outlined,
+                          size: 16,
+                          color: set.id == schedule.activeSetId
+                              ? cs.primary
+                              : cs.onSurfaceVariant,
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Text(
+                            set.name,
+                            style: const TextStyle(fontSize: 13),
+                          ),
+                        ),
+                      ],
                     ),
+                  ),
+              ],
+              child: InkWell(
+                borderRadius: BorderRadius.circular(6),
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 6,
+                    vertical: 6,
                   ),
                   child: Row(
                     children: [
                       Container(
-                        width: 28,
-                        height: 28,
+                        width: 22,
+                        height: 22,
                         decoration: BoxDecoration(
-                          color: cs.primary.withValues(alpha: 0.14),
-                          borderRadius: BorderRadius.circular(6),
+                          color: cs.primary,
+                          borderRadius: BorderRadius.circular(5),
                         ),
                         child: Icon(
-                          Icons.schedule,
-                          size: 16,
-                          color: cs.primary,
+                          Icons.grid_view_rounded,
+                          size: 13,
+                          color: cs.onPrimary,
                         ),
                       ),
-                      const SizedBox(width: Gap.sm),
+                      const SizedBox(width: 8),
                       Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(
-                              schedule.activeSet?.name ?? '简课表',
-                              style: const TextStyle(
-                                fontSize: 13.5,
-                                fontWeight: FontWeight.w700,
-                              ),
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                            ),
-                            Text(
-                              teachingWeek == null
-                                  ? '假期 / 学期外'
-                                  : '第 $teachingWeek 周',
-                              style: TextStyle(
-                                fontSize: 11.5,
-                                color: cs.onSurfaceVariant,
-                                fontFeatures: tabularFigureFeatures,
-                              ),
-                            ),
-                          ],
+                        child: Text(
+                          schedule.activeSet?.name ?? '简课表',
+                          style: const TextStyle(
+                            fontSize: 13.5,
+                            fontWeight: FontWeight.w600,
+                            letterSpacing: -0.1,
+                          ),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
                         ),
                       ),
+                      if (teachingWeek != null) ...[
+                        const SizedBox(width: 4),
+                        Text(
+                          'W$teachingWeek',
+                          style: TextStyle(
+                            fontSize: 11,
+                            fontWeight: FontWeight.w600,
+                            color: cs.onSurfaceVariant,
+                            fontFeatures: tabularFigureFeatures,
+                          ),
+                        ),
+                      ],
                       Icon(
                         Icons.unfold_more,
-                        size: 16,
+                        size: 15,
                         color: cs.onSurfaceVariant,
                       ),
                     ],
@@ -250,207 +427,259 @@ class _DesktopSidebar extends StatelessWidget {
                 ),
               ),
             ),
-
-            // 主导航
-            Padding(
-              padding: const EdgeInsets.symmetric(horizontal: Gap.md),
-              child: Column(
-                children: [
-                  _SidebarNavItem(
-                    icon: Icons.wb_sunny_outlined,
-                    selectedIcon: Icons.wb_sunny,
-                    label: '今日总览',
-                    selected: currentIndex == 0,
-                    badge: pendingTaskCount > 0 ? '$pendingTaskCount' : null,
-                    onTap: () => onSelectTab(0),
-                  ),
-                  const SizedBox(height: 2),
-                  _SidebarNavItem(
-                    icon: Icons.calendar_view_week_outlined,
-                    selectedIcon: Icons.calendar_view_week,
-                    label: '周课表',
-                    selected: currentIndex == 1,
-                    onTap: () => onSelectTab(1),
-                  ),
-                  const SizedBox(height: 2),
-                  _SidebarNavItem(
-                    icon: Icons.auto_stories_outlined,
-                    selectedIcon: Icons.auto_stories,
-                    label: '课程空间',
-                    selected: currentIndex == 2,
-                    badge: workspace.subjects.isNotEmpty
-                        ? '${workspace.subjects.length}'
-                        : null,
-                    onTap: () => onSelectTab(2),
-                  ),
-                ],
+          ),
+        ),
               ),
-            ),
+              const DesktopTopResizeStrip(),
+            ],
+          ),
 
-            const SizedBox(height: Gap.lg),
-            Padding(
-              padding: const EdgeInsets.symmetric(horizontal: Gap.lg),
-              child: Text(
-                '本学期课程',
-                style: TextStyle(
-                  fontSize: 11.5,
-                  fontWeight: FontWeight.w600,
-                  color: cs.onSurfaceVariant,
+          // 主视图导航
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+            child: Column(
+              children: [
+                _SidebarNavItem(
+                  icon: Icons.wb_sunny_outlined,
+                  selectedIcon: Icons.wb_sunny,
+                  label: '今日总览',
+                  selected: currentIndex == 0,
+                  badge: pendingTaskCount > 0 ? '$pendingTaskCount' : null,
+                  onTap: () => onSelectTab(0),
                 ),
-              ),
+                const SizedBox(height: 1),
+                _SidebarNavItem(
+                  icon: Icons.calendar_view_week_outlined,
+                  selectedIcon: Icons.calendar_view_week,
+                  label: '周课表',
+                  selected: currentIndex == 1,
+                  onTap: () => onSelectTab(1),
+                ),
+                const SizedBox(height: 1),
+                _SidebarNavItem(
+                  icon: Icons.auto_stories_outlined,
+                  selectedIcon: Icons.auto_stories,
+                  label: '课程空间',
+                  selected:
+                      currentIndex == 2 && workspace.selectedSubjectId == null,
+                  badge: workspace.subjects.isNotEmpty
+                      ? '${workspace.subjects.length}'
+                      : null,
+                  onTap: () {
+                    workspace.selectSubject(null);
+                    onSelectTab(2);
+                  },
+                ),
+              ],
             ),
-            const SizedBox(height: Gap.xs),
+          ),
 
-            // 课程快速直达列表
-            Expanded(
-              child: workspace.subjects.isEmpty
-                  ? Padding(
-                      padding: const EdgeInsets.all(Gap.lg),
-                      child: Text(
-                        '暂无课程',
-                        style: TextStyle(
-                          fontSize: 12.5,
-                          color: cs.onSurfaceVariant,
-                        ),
+          const SizedBox(height: 12),
+
+          // 课程区标题 + 行内「+」新建按钮
+          Padding(
+            padding: const EdgeInsets.fromLTRB(14, 0, 8, 4),
+            child: Row(
+              children: [
+                Text(
+                  '本学期课程',
+                  style: TextStyle(
+                    fontSize: 11,
+                    fontWeight: FontWeight.w600,
+                    color: cs.onSurfaceVariant.withValues(alpha: 0.85),
+                    letterSpacing: 0.2,
+                  ),
+                ),
+                const Spacer(),
+                Tooltip(
+                  message: '新建课程空间',
+                  child: InkWell(
+                    onTap: onCreateSubject,
+                    borderRadius: BorderRadius.circular(4),
+                    child: Padding(
+                      padding: const EdgeInsets.all(3),
+                      child: Icon(
+                        Icons.add,
+                        size: 15,
+                        color: cs.onSurfaceVariant,
                       ),
-                    )
-                  : ListView.builder(
-                      padding: const EdgeInsets.symmetric(horizontal: Gap.md),
-                      itemCount: workspace.subjects.length,
-                      itemBuilder: (context, index) {
-                        final item = workspace.subjects[index];
-                        final active =
-                            currentIndex == 2 &&
-                            workspace.selectedSubjectId == item.subject.id;
-                        return InkWell(
-                          borderRadius: BorderRadius.circular(AppRadius.sm),
-                          onTap: () => onSelectSubject(item.subject.id),
-                          child: Container(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: Gap.md,
-                              vertical: 7,
-                            ),
-                            decoration: BoxDecoration(
-                              color: active
-                                  ? cs.primary.withValues(alpha: 0.1)
-                                  : Colors.transparent,
-                              borderRadius: BorderRadius.circular(AppRadius.sm),
-                            ),
-                            child: Row(
-                              children: [
-                                Container(
-                                  width: 8,
-                                  height: 8,
-                                  decoration: BoxDecoration(
-                                    color: intToColor(item.subject.colorValue),
-                                    shape: BoxShape.circle,
-                                  ),
-                                ),
-                                const SizedBox(width: Gap.sm),
-                                Expanded(
-                                  child: Text(
-                                    item.subject.name,
-                                    style: TextStyle(
-                                      fontSize: 13,
-                                      fontWeight: active
-                                          ? FontWeight.w600
-                                          : FontWeight.w400,
-                                      color: active
-                                          ? cs.primary
-                                          : cs.onSurface,
-                                    ),
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                  ),
-                                ),
-                                if (item.pendingTaskCount > 0)
-                                  Text(
-                                    '${item.pendingTaskCount}',
-                                    style: TextStyle(
-                                      fontSize: 11.5,
-                                      fontWeight: FontWeight.w600,
-                                      color: wsColors.urgent,
-                                      fontFeatures: tabularFigureFeatures,
-                                    ),
-                                  ),
-                              ],
-                            ),
-                          ),
-                        );
-                      },
                     ),
+                  ),
+                ),
+              ],
             ),
+          ),
 
-            // 底部快捷工具与云同步预留胶囊
-            Divider(color: wsColors.subtleBorder),
-            Padding(
-              padding: const EdgeInsets.all(Gap.md),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  _SidebarNavItem(
-                    icon: Icons.file_open_outlined,
-                    selectedIcon: Icons.file_open,
-                    label: '导入 WakeUp (.bin)',
-                    selected: false,
-                    onTap: () => WakeupBinImportHelper.importFromWakeupBin(
-                      context,
-                      schedule,
-                    ),
-                  ),
-                  const SizedBox(height: 2),
-                  _SidebarNavItem(
-                    icon: Icons.settings_outlined,
-                    selectedIcon: Icons.settings,
-                    label: '设置',
-                    selected: false,
-                    onTap: () => Navigator.of(context).push(
-                      MaterialPageRoute(builder: (_) => const SettingsPage()),
-                    ),
-                  ),
-                  const SizedBox(height: Gap.sm),
-                  Container(
+          // 课程快速直达列表
+          Expanded(
+            child: workspace.subjects.isEmpty
+                ? Padding(
                     padding: const EdgeInsets.symmetric(
-                      horizontal: Gap.md,
+                      horizontal: 14,
                       vertical: 8,
                     ),
-                    decoration: BoxDecoration(
-                      color: wsColors.cardBg,
-                      borderRadius: BorderRadius.circular(AppRadius.sm),
-                      border: Border.all(
-                        color: wsColors.subtleBorder,
-                        width: 0.75,
+                    child: Text(
+                      '暂无课程，可导入 .bin 或点 + 新建',
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: cs.onSurfaceVariant.withValues(alpha: 0.75),
                       ),
                     ),
-                    child: Row(
-                      children: [
-                        Icon(
-                          Icons.cloud_off_outlined,
-                          size: 15,
-                          color: cs.onSurfaceVariant,
-                        ),
-                        const SizedBox(width: Gap.sm),
-                        Expanded(
-                          child: Text(
-                            '本地模式 · 云同步筹备中',
-                            style: TextStyle(
-                              fontSize: 11.5,
-                              color: cs.onSurfaceVariant,
+                  )
+                : ListView.builder(
+                    padding: const EdgeInsets.symmetric(horizontal: 8),
+                    itemCount: workspace.subjects.length,
+                    itemBuilder: (context, index) {
+                      final item = workspace.subjects[index];
+                      final active =
+                          currentIndex == 2 &&
+                          workspace.selectedSubjectId == item.subject.id;
+                      return Padding(
+                        padding: const EdgeInsets.only(bottom: 1),
+                        child: Material(
+                          color: active
+                              ? cs.onSurface.withValues(alpha: 0.07)
+                              : Colors.transparent,
+                          borderRadius: BorderRadius.circular(6),
+                          child: InkWell(
+                            borderRadius: BorderRadius.circular(6),
+                            onTap: () => onSelectSubject(item.subject.id),
+                            child: SizedBox(
+                              height: 30,
+                              child: Padding(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 8,
+                                ),
+                                child: Row(
+                                  children: [
+                                    Container(
+                                      width: 7,
+                                      height: 7,
+                                      decoration: BoxDecoration(
+                                        color: _sidebarDotColor(
+                                          intToColor(item.subject.colorValue),
+                                          Theme.of(context).brightness ==
+                                              Brightness.dark,
+                                        ),
+                                        shape: BoxShape.circle,
+                                      ),
+                                    ),
+                                    const SizedBox(width: 8),
+                                    Expanded(
+                                      child: Text(
+                                        item.subject.name,
+                                        style: TextStyle(
+                                          fontSize: 13,
+                                          fontWeight: active
+                                              ? FontWeight.w600
+                                              : FontWeight.w400,
+                                          color: active
+                                              ? cs.onSurface
+                                              : cs.onSurface.withValues(
+                                                  alpha: 0.86,
+                                                ),
+                                        ),
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                      ),
+                                    ),
+                                    if (item.pendingTaskCount > 0)
+                                      Text(
+                                        '${item.pendingTaskCount}',
+                                        style: TextStyle(
+                                          fontSize: 11,
+                                          fontWeight: FontWeight.w600,
+                                          color: wsColors.urgent,
+                                          fontFeatures: tabularFigureFeatures,
+                                        ),
+                                      ),
+                                  ],
+                                ),
+                              ),
                             ),
-                            overflow: TextOverflow.ellipsis,
                           ),
                         ),
-                      ],
-                    ),
+                      );
+                    },
                   ),
-                ],
-              ),
+          ),
+
+          // 底部紧凑工具与同步状态条
+          Divider(color: wsColors.subtleBorder),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(8, 6, 8, 8),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                _SidebarNavItem(
+                  icon: Icons.file_open_outlined,
+                  selectedIcon: Icons.file_open,
+                  label: '导入 WakeUp (.bin)',
+                  selected: false,
+                  onTap: () => WakeupBinImportHelper.importFromWakeupBin(
+                    context,
+                    schedule,
+                  ),
+                ),
+                const SizedBox(height: 1),
+                _SidebarNavItem(
+                  icon: Icons.settings_outlined,
+                  selectedIcon: Icons.settings,
+                  label: '设置',
+                  selected: currentIndex == 3,
+                  onTap: onOpenSettings,
+                ),
+                const SizedBox(height: 6),
+                Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 8,
+                    vertical: 4,
+                  ),
+                  child: Row(
+                    children: [
+                      Container(
+                        width: 6,
+                        height: 6,
+                        decoration: BoxDecoration(
+                          color: cs.onSurfaceVariant.withValues(alpha: 0.45),
+                          shape: BoxShape.circle,
+                        ),
+                      ),
+                      const SizedBox(width: 7),
+                      Expanded(
+                        child: Text(
+                          '本地模式 · 云同步筹备中',
+                          style: TextStyle(
+                            fontSize: 11,
+                            color: cs.onSurfaceVariant.withValues(alpha: 0.8),
+                          ),
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
             ),
-          ],
-        ),
+          ),
+        ],
       ),
     );
   }
+}
+
+Color _sidebarDotColor(Color color, bool isDark) {
+  final hsl = HSLColor.fromColor(color);
+  if (isDark) {
+    return hsl
+        .withSaturation((hsl.saturation + 0.25).clamp(0.32, 0.72))
+        .withLightness(hsl.lightness.clamp(0.56, 0.72))
+        .toColor();
+  }
+  return hsl
+      .withSaturation((hsl.saturation + 0.2).clamp(0.3, 0.68))
+      .withLightness(hsl.lightness.clamp(0.4, 0.56))
+      .toColor();
 }
 
 class _SidebarNavItem extends StatelessWidget {
@@ -474,45 +703,51 @@ class _SidebarNavItem extends StatelessWidget {
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
     return Material(
-      color: selected ? cs.primary.withValues(alpha: 0.12) : Colors.transparent,
-      borderRadius: BorderRadius.circular(AppRadius.sm),
+      color: selected
+          ? cs.onSurface.withValues(alpha: 0.075)
+          : Colors.transparent,
+      borderRadius: BorderRadius.circular(6),
       child: InkWell(
         onTap: onTap,
-        borderRadius: BorderRadius.circular(AppRadius.sm),
-        child: Padding(
-          padding: const EdgeInsets.symmetric(
-            horizontal: Gap.md,
-            vertical: 9,
-          ),
-          child: Row(
-            children: [
-              Icon(
-                selected ? selectedIcon : icon,
-                size: 19,
-                color: selected ? cs.primary : cs.onSurfaceVariant,
-              ),
-              const SizedBox(width: Gap.md),
-              Expanded(
-                child: Text(
-                  label,
-                  style: TextStyle(
-                    fontSize: 13.5,
-                    fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
-                    color: selected ? cs.primary : cs.onSurface,
+        borderRadius: BorderRadius.circular(6),
+        child: SizedBox(
+          height: 31,
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 8),
+            child: Row(
+              children: [
+                Icon(
+                  selected ? selectedIcon : icon,
+                  size: 16,
+                  color: selected ? cs.primary : cs.onSurfaceVariant,
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    label,
+                    style: TextStyle(
+                      fontSize: 13,
+                      fontWeight: selected ? FontWeight.w600 : FontWeight.w400,
+                      color: selected
+                          ? cs.onSurface
+                          : cs.onSurface.withValues(alpha: 0.86),
+                    ),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
                   ),
                 ),
-              ),
-              if (badge != null)
-                Text(
-                  badge!,
-                  style: TextStyle(
-                    fontSize: 12,
-                    fontWeight: FontWeight.w600,
-                    color: selected ? cs.primary : cs.onSurfaceVariant,
-                    fontFeatures: tabularFigureFeatures,
+                if (badge != null)
+                  Text(
+                    badge!,
+                    style: TextStyle(
+                      fontSize: 11.5,
+                      fontWeight: FontWeight.w600,
+                      color: selected ? cs.primary : cs.onSurfaceVariant,
+                      fontFeatures: tabularFigureFeatures,
+                    ),
                   ),
-                ),
-            ],
+              ],
+            ),
           ),
         ),
       ),

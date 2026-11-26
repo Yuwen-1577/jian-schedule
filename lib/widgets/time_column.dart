@@ -17,28 +17,48 @@ class TimeColumn extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
+    final ws = WorkspaceColors.of(context);
 
     return Container(
       width: width,
       decoration: BoxDecoration(
-        color: cs.surfaceContainerLow,
-        border: Border(right: BorderSide(color: cs.outlineVariant, width: 0.5)),
+        color: cs.surface,
+        border: Border(right: BorderSide(color: ws.subtleBorder, width: 0.75)),
       ),
       child: Column(
         children: timeSlots.map((slot) {
           return Container(
             height: periodHeight,
-            padding: const EdgeInsets.symmetric(horizontal: 2),
-            alignment: Alignment.center,
+            padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 4),
+            decoration: BoxDecoration(
+              border: Border(
+                bottom: BorderSide(
+                  color: ws.subtleBorder.withValues(alpha: 0.55),
+                  width: 0.5,
+                ),
+              ),
+            ),
             child: Column(
               mainAxisAlignment: MainAxisAlignment.center,
               children: [
                 Text(
+                  '${slot.period}',
+                  style: TextStyle(
+                    fontSize: 11.5,
+                    fontWeight: FontWeight.w600,
+                    color: cs.onSurface,
+                    height: 1.15,
+                    fontFeatures: tabularFigureFeatures,
+                  ),
+                ),
+                const SizedBox(height: 2),
+                Text(
                   slot.startTime,
                   style: TextStyle(
-                    fontSize: 10,
+                    fontSize: 9.5,
                     color: cs.onSurfaceVariant,
-                    height: 1.2,
+                    height: 1.15,
+                    fontFeatures: tabularFigureFeatures,
                   ),
                 ),
                 Text(
@@ -46,7 +66,8 @@ class TimeColumn extends StatelessWidget {
                   style: TextStyle(
                     fontSize: 9,
                     color: cs.onSurfaceVariant.withValues(alpha: 0.6),
-                    height: 1.2,
+                    height: 1.15,
+                    fontFeatures: tabularFigureFeatures,
                   ),
                 ),
               ],

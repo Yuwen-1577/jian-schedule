@@ -11,6 +11,8 @@ import '../../providers/schedule_provider.dart';
 import '../../providers/workspace_provider.dart';
 import '../../theme/app_theme.dart';
 import '../../utils/constants.dart';
+import '../../widgets/app_toast.dart';
+import '../../widgets/desktop_window_bar.dart';
 import '../course_edit_page.dart';
 import 'note_editor_page.dart';
 import 'quiz_session_page.dart';
@@ -34,16 +36,18 @@ class SubjectSpacePage extends StatelessWidget {
   }
 }
 
-/// 课程专属空间核心视图：既可作为手机独立页内容，也可直接嵌入 Windows 宽屏右侧分栏。
+/// 课程专属空间核心视图：既可作为手机独立页内容，也可在 Windows 桌面直接全宽呈现。
 class SubjectSpaceView extends StatefulWidget {
   const SubjectSpaceView({
     super.key,
     required this.subjectId,
     this.showHeaderTitle = true,
+    this.onBackToAllSubjects,
   });
 
   final String subjectId;
   final bool showHeaderTitle;
+  final VoidCallback? onBackToAllSubjects;
 
   @override
   State<SubjectSpaceView> createState() => _SubjectSpaceViewState();
@@ -172,14 +176,10 @@ class _SubjectSpaceViewState extends State<SubjectSpaceView> {
         jsonSource: raw,
       );
       if (!mounted) return;
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(SnackBar(content: Text('已导入 $count 道题目到「${subject.name}」')));
+      AppToast.show(context, '已导入 $count 道题目到「${subject.name}」');
     } catch (e) {
       if (!mounted) return;
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(SnackBar(content: Text('题库导入失败：$e')));
+      AppToast.show(context, '题库导入失败：$e', isError: true);
     }
   }
 
@@ -282,139 +282,230 @@ class _SubjectSpaceViewState extends State<SubjectSpaceView> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        // 顶部编辑感课程头
+        // 顶部课程面包屑 + 信息条 + 利落下划线分页栏（告别臃肿胶囊）
         Container(
-          padding: const EdgeInsets.fromLTRB(Gap.xl, Gap.lg, Gap.xl, Gap.md),
-          decoration: BoxDecoration(
-            color: cs.surface,
-            border: Border(bottom: BorderSide(color: wsColors.subtleBorder)),
-          ),
+          color: cs.surface,
           child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              Row(
-                crossAxisAlignment: CrossAxisAlignment.center,
-                children: [
-                  Container(
-                    width: 4,
-                    height: 38,
-                    decoration: BoxDecoration(
-                      color: accent,
-                      borderRadius: BorderRadius.circular(AppRadius.full),
-                    ),
-                  ),
-                  const SizedBox(width: Gap.md),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        if (widget.showHeaderTitle)
-                          Text(
-                            subject.name,
-                            style: const TextStyle(
-                              fontSize: 22,
-                              fontWeight: FontWeight.w700,
-                              letterSpacing: -0.4,
-                            ),
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                          ),
-                        Text(
-                          [
-                            if (subject.teacher.isNotEmpty)
-                              '教师：${subject.teacher}',
-                            '${summary.slotCount} 节排课',
-                            '${summary.pendingTaskCount} 项待办',
-                            '${summary.noteCount} 篇速记',
-                            '${summary.quizCount} 道题',
-                          ].join(' · '),
-                          style: TextStyle(
-                            fontSize: 13,
-                            color: cs.onSurfaceVariant,
-                            fontFeatures: tabularFigureFeatures,
-                          ),
+              if (widget.onBackToAllSubjects != null)
+                DesktopHeaderBar(
+                  leading: [
+                    InkWell(
+                      onTap: widget.onBackToAllSubjects,
+                      borderRadius: BorderRadius.circular(5),
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 6,
+                          vertical: 4,
                         ),
-                      ],
-                    ),
-                  ),
-                ],
-              ),
-              const SizedBox(height: Gap.md),
-
-              // 四段克制分段栏：手机端四等分完整展示不截断，桌面端舒展排布
-              LayoutBuilder(
-                builder: (context, constraints) {
-                  final compact = constraints.maxWidth < 520;
-                  final button = SegmentedButton<int>(
-                    showSelectedIcon: false,
-                    style: compact
-                        ? const ButtonStyle(
-                            visualDensity: VisualDensity.compact,
-                            padding: WidgetStatePropertyAll(
-                              EdgeInsets.symmetric(horizontal: 6, vertical: 8),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(
+                              Icons.grid_view_outlined,
+                              size: 14,
+                              color: cs.onSurfaceVariant,
                             ),
-                            textStyle: WidgetStatePropertyAll(
-                              TextStyle(
+                            const SizedBox(width: 5),
+                            Text(
+                              '全部课程',
+                              style: TextStyle(
                                 fontSize: 12.5,
-                                fontWeight: FontWeight.w500,
+                                color: cs.onSurfaceVariant,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                    Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 4),
+                      child: Text(
+                        '/',
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          color: cs.onSurfaceVariant.withValues(alpha: 0.5),
+                        ),
+                      ),
+                    ),
+                    Container(
+                      width: 8,
+                      height: 8,
+                      margin: const EdgeInsets.only(right: 7, left: 4),
+                      decoration: BoxDecoration(
+                        color: accent,
+                        shape: BoxShape.circle,
+                      ),
+                    ),
+                    ConstrainedBox(
+                      constraints: const BoxConstraints(maxWidth: 260),
+                      child: Text(
+                        subject.name,
+                        style: const TextStyle(
+                          fontSize: 14.5,
+                          fontWeight: FontWeight.w700,
+                        ),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                  ],
+                  trailing: [
+                    Text(
+                      [
+                        if (subject.teacher.isNotEmpty) subject.teacher,
+                        '${summary.slotCount} 节排课',
+                        '${summary.noteCount} 速记',
+                        '${summary.quizCount} 题',
+                      ].join(' · '),
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: cs.onSurfaceVariant,
+                        fontFeatures: tabularFigureFeatures,
+                      ),
+                    ),
+                  ],
+                )
+              else
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(
+                    Gap.lg,
+                    Gap.md,
+                    Gap.lg,
+                    Gap.xs,
+                  ),
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.center,
+                    children: [
+                      Container(
+                        width: 3.5,
+                        height: 30,
+                        decoration: BoxDecoration(
+                          color: accent,
+                          borderRadius: BorderRadius.circular(AppRadius.full),
+                        ),
+                      ),
+                      const SizedBox(width: Gap.sm),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            if (widget.showHeaderTitle)
+                              Text(
+                                subject.name,
+                                style: const TextStyle(
+                                  fontSize: 18,
+                                  fontWeight: FontWeight.w700,
+                                  letterSpacing: -0.3,
+                                ),
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                            Text(
+                              [
+                                if (subject.teacher.isNotEmpty)
+                                  '教师：${subject.teacher}',
+                                '${summary.slotCount} 节排课',
+                                '${summary.pendingTaskCount} 项待办',
+                                '${summary.noteCount} 篇速记',
+                                '${summary.quizCount} 道题',
+                              ].join(' · '),
+                              style: TextStyle(
+                                fontSize: 12,
+                                color: cs.onSurfaceVariant,
                                 fontFeatures: tabularFigureFeatures,
                               ),
                             ),
-                          )
-                        : null,
-                    segments: [
-                      ButtonSegment(
-                        value: 0,
-                        label: Text(compact ? '概览' : '排课概览'),
-                      ),
-                      ButtonSegment(
-                        value: 1,
-                        label: Text(
-                          compact
-                              ? '任务(${summary.pendingTaskCount})'
-                              : 'DDL / 考试 (${summary.pendingTaskCount})',
-                        ),
-                      ),
-                      ButtonSegment(
-                        value: 2,
-                        label: Text(
-                          compact
-                              ? '速记(${summary.noteCount})'
-                              : '速记 (${summary.noteCount})',
-                        ),
-                      ),
-                      ButtonSegment(
-                        value: 3,
-                        label: Text(
-                          compact
-                              ? '刷题(${summary.quizCount})'
-                              : '刷题 (${summary.quizCount})',
+                          ],
                         ),
                       ),
                     ],
-                    selected: {_tabIndex},
-                    onSelectionChanged: (v) =>
-                        setState(() => _tabIndex = v.first),
-                  );
-                  return compact
-                      ? SizedBox(width: double.infinity, child: button)
-                      : button;
-                },
+                  ),
+                ),
+
+              // 利落水平下划线 Tab 栏（Linear / Notion Desktop 风格）
+              Container(
+                decoration: BoxDecoration(
+                  border: Border(
+                    bottom: BorderSide(
+                      color: wsColors.subtleBorder,
+                      width: 0.75,
+                    ),
+                  ),
+                ),
+                child: LayoutBuilder(
+                  builder: (context, constraints) {
+                    final compact = constraints.maxWidth < 520;
+                    final tabs = [
+                      compact ? '概览' : '排课概览',
+                      compact
+                          ? '任务(${summary.pendingTaskCount})'
+                          : 'DDL / 考试 (${summary.pendingTaskCount})',
+                      compact
+                          ? '速记(${summary.noteCount})'
+                          : '速记 (${summary.noteCount})',
+                      compact
+                          ? '刷题(${summary.quizCount})'
+                          : '刷题 (${summary.quizCount})',
+                    ];
+                    return Padding(
+                      padding: EdgeInsets.symmetric(
+                        horizontal: compact ? Gap.sm : Gap.lg,
+                      ),
+                      child: Row(
+                        children: [
+                          for (int i = 0; i < tabs.length; i++)
+                            if (compact)
+                              Expanded(
+                                child: _UnderlineTabItem(
+                                  label: tabs[i],
+                                  selected: _tabIndex == i,
+                                  centered: true,
+                                  onTap: () => setState(() => _tabIndex = i),
+                                ),
+                              )
+                            else ...[
+                              _UnderlineTabItem(
+                                label: tabs[i],
+                                selected: _tabIndex == i,
+                                centered: false,
+                                onTap: () => setState(() => _tabIndex = i),
+                              ),
+                              const SizedBox(width: Gap.md),
+                            ],
+                        ],
+                      ),
+                    );
+                  },
+                ),
               ),
             ],
           ),
         ),
 
-        // 内容区
+        // 内容区：严格左对齐顶栏中轴，最大宽度 880 保持舒适阅读节奏
         Expanded(
-          child: AnimatedSwitcher(
-            duration: AppMotion.duration(context, AppMotion.fast),
-            child: switch (_tabIndex) {
-              0 => _buildOverviewTab(context, subject, slots, schedule, accent),
-              1 => _buildTasksTab(context, subject, tasks),
-              2 => _buildNotesTab(context, subject, notes),
-              _ => _buildQuizTab(context, subject, questions, summary),
-            },
+          child: Align(
+            alignment: Alignment.topLeft,
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 880),
+              child: AnimatedSwitcher(
+                duration: AppMotion.duration(context, AppMotion.fast),
+                child: switch (_tabIndex) {
+                  0 => _buildOverviewTab(
+                    context,
+                    subject,
+                    slots,
+                    schedule,
+                    accent,
+                  ),
+                  1 => _buildTasksTab(context, subject, tasks),
+                  2 => _buildNotesTab(context, subject, notes),
+                  _ => _buildQuizTab(context, subject, questions, summary),
+                },
+              ),
+            ),
           ),
         ),
       ],
@@ -434,22 +525,22 @@ class _SubjectSpaceViewState extends State<SubjectSpaceView> {
       key: const ValueKey('tab-overview'),
       padding: const EdgeInsets.all(Gap.xl),
       children: [
-        // 快捷操作胶囊
+        // 快捷操作栏（克制中性线框按钮，告别深色下的浑浊棕底）
         Wrap(
           spacing: Gap.sm,
           runSpacing: Gap.sm,
           children: [
-            FilledButton.tonalIcon(
+            OutlinedButton.icon(
               onPressed: () => _addOrEditTask(subject),
-              icon: const Icon(Icons.add_task_outlined, size: 18),
+              icon: const Icon(Icons.add_task_outlined, size: 16),
               label: const Text('记 DDL / 考试'),
             ),
-            FilledButton.tonalIcon(
+            OutlinedButton.icon(
               onPressed: () => _openNoteEditor(subject),
-              icon: const Icon(Icons.edit_note_outlined, size: 18),
+              icon: const Icon(Icons.edit_note_outlined, size: 17),
               label: const Text('写课堂速记'),
             ),
-            FilledButton.tonalIcon(
+            OutlinedButton.icon(
               onPressed: () => CourseEditBottomSheet.show(
                 context,
                 course: Course(
@@ -466,7 +557,7 @@ class _SubjectSpaceViewState extends State<SubjectSpaceView> {
                   scheduleSetId: subject.semesterId,
                 ),
               ),
-              icon: const Icon(Icons.calendar_today_outlined, size: 17),
+              icon: const Icon(Icons.calendar_today_outlined, size: 15),
               label: const Text('加一节排课'),
             ),
           ],
@@ -885,6 +976,7 @@ class TaskEventRowCard extends StatelessWidget {
     required this.onDelete,
     this.subjectName,
     this.subjectColor,
+    this.compact = false,
   });
 
   final TaskEvent event;
@@ -893,6 +985,7 @@ class TaskEventRowCard extends StatelessWidget {
   final VoidCallback onDelete;
   final String? subjectName;
   final Color? subjectColor;
+  final bool compact;
 
   @override
   Widget build(BuildContext context) {
@@ -1016,11 +1109,15 @@ class TaskEventRowCard extends StatelessWidget {
                                 ),
                               ),
                               const SizedBox(width: 4),
-                              Text(
-                                subjectName!,
-                                style: TextStyle(
-                                  fontSize: 12,
-                                  color: cs.onSurfaceVariant,
+                              Flexible(
+                                child: Text(
+                                  subjectName!,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    fontSize: 12,
+                                    color: cs.onSurfaceVariant,
+                                  ),
                                 ),
                               ),
                             ],
@@ -1033,37 +1130,62 @@ class TaskEventRowCard extends StatelessWidget {
                               color: cs.onSurfaceVariant,
                             ),
                           ),
+                        if (compact)
+                          Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 6,
+                              vertical: 1.5,
+                            ),
+                            decoration: BoxDecoration(
+                              color: badgeBg,
+                              borderRadius: BorderRadius.circular(4),
+                            ),
+                            child: Text(
+                              countdown,
+                              style: TextStyle(
+                                fontSize: 10.5,
+                                fontWeight: FontWeight.w600,
+                                color: badgeColor,
+                                fontFeatures: tabularFigureFeatures,
+                              ),
+                            ),
+                          ),
                       ],
                     ),
                   ],
                 ),
               ),
-              const SizedBox(width: Gap.sm),
-              Container(
-                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-                decoration: BoxDecoration(
-                  color: badgeBg,
-                  borderRadius: BorderRadius.circular(AppRadius.sm),
-                ),
-                child: Text(
-                  countdown,
-                  style: TextStyle(
-                    fontSize: 11.5,
-                    fontWeight: FontWeight.w600,
-                    color: badgeColor,
-                    fontFeatures: tabularFigureFeatures,
+              if (!compact) ...[
+                const SizedBox(width: Gap.sm),
+                Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 8,
+                    vertical: 4,
+                  ),
+                  decoration: BoxDecoration(
+                    color: badgeBg,
+                    borderRadius: BorderRadius.circular(AppRadius.sm),
+                  ),
+                  child: Text(
+                    countdown,
+                    style: TextStyle(
+                      fontSize: 11.5,
+                      fontWeight: FontWeight.w600,
+                      color: badgeColor,
+                      fontFeatures: tabularFigureFeatures,
+                    ),
                   ),
                 ),
-              ),
-              IconButton(
-                tooltip: '删除',
-                icon: Icon(
-                  Icons.close,
-                  size: 16,
-                  color: cs.onSurfaceVariant.withValues(alpha: 0.7),
+                IconButton(
+                  tooltip: '删除',
+                  icon: Icon(
+                    Icons.close,
+                    size: 16,
+                    color: cs.onSurfaceVariant.withValues(alpha: 0.7),
+                  ),
+                  onPressed: onDelete,
                 ),
-                onPressed: onDelete,
-              ),
+              ],
             ],
           ),
         ),
@@ -1155,6 +1277,54 @@ class _EmptyPanel extends StatelessWidget {
             const SizedBox(height: Gap.lg),
             FilledButton.tonal(onPressed: onAction, child: Text(actionLabel)),
           ],
+        ),
+      ),
+    );
+  }
+}
+
+/// 桌面与手机共用的利落下划线分页项（替代厚重胶囊按钮）。
+class _UnderlineTabItem extends StatelessWidget {
+  const _UnderlineTabItem({
+    required this.label,
+    required this.selected,
+    required this.centered,
+    required this.onTap,
+  });
+
+  final String label;
+  final bool selected;
+  final bool centered;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    return InkWell(
+      onTap: onTap,
+      borderRadius: const BorderRadius.vertical(top: Radius.circular(4)),
+      child: Container(
+        height: 36,
+        alignment: centered ? Alignment.center : Alignment.centerLeft,
+        padding: EdgeInsets.symmetric(horizontal: centered ? 4 : 6),
+        decoration: BoxDecoration(
+          border: Border(
+            bottom: BorderSide(
+              color: selected ? cs.primary : Colors.transparent,
+              width: 2,
+            ),
+          ),
+        ),
+        child: Text(
+          label,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: TextStyle(
+            fontSize: centered ? 12.5 : 13,
+            fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
+            color: selected ? cs.onSurface : cs.onSurfaceVariant,
+            fontFeatures: tabularFigureFeatures,
+          ),
         ),
       ),
     );

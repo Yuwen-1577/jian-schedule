@@ -11,123 +11,684 @@ import '../../theme/app_theme.dart';
 import '../../theme/responsive.dart';
 import '../../utils/constants.dart';
 import '../../utils/time_utils.dart';
+import '../../widgets/app_toast.dart';
+import '../../widgets/desktop_window_bar.dart';
 import '../course_detail_sheet.dart';
 import '../settings_page.dart';
 import 'subject_space_view.dart';
 import 'task_event_sheet.dart';
 
-/// 全新「今日总览」工作台页面：
-/// - 顶部「此刻 / 下一节」实时焦点卡
-/// - 窄屏流式单栏 / 宽屏双栏（左：今日日程时间线；右：DDL 与考试倒计时面板）
-class TodayWorkspacePage extends StatelessWidget {
-  const TodayWorkspacePage({super.key, this.onOpenSubject});
+/// 今日工作台（桌面横屏与手机竖屏完全独立设计）：
+/// - Windows 桌面 (`>= 840px`)：48px 顶栏内嵌 7 天快捷条 + 左右分隔线真双栏（左时间线日程 / 右键盘优先快速录 DDL）；
+/// - Android 手机 (`< 840px`)：单手流式单栏，杜绝双重空状态。
+class TodayWorkspacePage extends StatefulWidget {
+  const TodayWorkspacePage({
+    super.key,
+    this.onOpenSubject,
+    this.onOpenSchedule,
+  });
 
   final ValueChanged<String>? onOpenSubject;
+  final VoidCallback? onOpenSchedule;
 
-  Future<void> _createTask(BuildContext context) async {
+  @override
+  State<TodayWorkspacePage> createState() => _TodayWorkspacePageState();
+}
+
+class _TodayWorkspacePageState extends State<TodayWorkspacePage> {
+  final TextEditingController _quickAddCtrl = TextEditingController();
+  TaskEventKind _quickKind = TaskEventKind.ddl;
+  bool _showCompleted = true;
+
+  @override
+  void dispose() {
+    _quickAddCtrl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _createTask(BuildContext context, {String? presetTitle}) async {
     final schedule = context.read<ScheduleProvider>();
     final ws = context.read<WorkspaceProvider>();
-    final result = await TaskEventEditorSheet.show(
+    final event = await TaskEventEditorSheet.show(
       context,
       semesterId: schedule.activeSetId,
       subjects: ws.subjects.map((s) => s.subject).toList(),
+      existing: presetTitle != null && presetTitle.isNotEmpty
+          ? TaskEvent(
+              semesterId: schedule.activeSetId,
+              kind: _quickKind,
+              title: presetTitle,
+              dueAt: DateTime.now().add(const Duration(days: 1)),
+            )
+          : null,
     );
-    if (result == null || !context.mounted) return;
-    await ws.saveTaskEvent(result);
+    if (event != null && context.mounted) {
+      await ws.saveTaskEvent(event);
+      if (!context.mounted) return;
+      AppToast.show(context, '已添加「${event.title}」');
+    }
   }
 
-  Future<void> _editTask(BuildContext context, TaskEvent event) async {
+  Future<void> _submitQuickTask(BuildContext context) async {
+    final title = _quickAddCtrl.text.trim();
+    if (title.isEmpty) return;
+    final schedule = context.read<ScheduleProvider>();
     final ws = context.read<WorkspaceProvider>();
-    final result = await TaskEventEditorSheet.show(
-      context,
-      semesterId: event.semesterId,
-      subjects: ws.subjects.map((s) => s.subject).toList(),
-      existing: event,
+    final now = DateTime.now();
+    final defaultDue = DateTime(
+      now.year,
+      now.month,
+      now.day,
+      23,
+      59,
+    ).add(const Duration(days: 1));
+    await ws.saveTaskEvent(
+      TaskEvent(
+        semesterId: schedule.activeSetId,
+        kind: _quickKind,
+        title: title,
+        dueAt: defaultDue,
+      ),
     );
-    if (result == null || !context.mounted) return;
-    await ws.saveTaskEvent(result);
+    _quickAddCtrl.clear();
+    if (!context.mounted) return;
+    AppToast.show(context, '已创建「$title」');
+  }
+
+  Future<void> _editTask(BuildContext context, TaskEvent task) async {
+    final schedule = context.read<ScheduleProvider>();
+    final ws = context.read<WorkspaceProvider>();
+    final updated = await TaskEventEditorSheet.show(
+      context,
+      semesterId: schedule.activeSetId,
+      subjects: ws.subjects.map((s) => s.subject).toList(),
+      existing: task,
+    );
+    if (updated != null && context.mounted) {
+      await ws.saveTaskEvent(updated);
+      if (!context.mounted) return;
+      AppToast.show(context, '已更新「${updated.title}」');
+    }
+  }
+
+  Future<void> _toggleTask(BuildContext context, TaskEvent task) async {
+    final ws = context.read<WorkspaceProvider>();
+    await ws.toggleTaskDone(task);
+    if (!context.mounted) return;
+    AppToast.show(
+      context,
+      task.isDone ? '已恢复为待办' : '已完成「${task.title}」',
+      actionLabel: '撤销',
+      onAction: () => ws.toggleTaskDone(task.copyWith(isDone: !task.isDone)),
+    );
   }
 
   void _openSubjectSpace(BuildContext context, String? subjectId) {
-    if (subjectId == null || subjectId.isEmpty) return;
-    if (onOpenSubject != null) {
-      onOpenSubject!(subjectId);
-      return;
+    if (subjectId == null) return;
+    if (widget.onOpenSubject != null) {
+      widget.onOpenSubject!(subjectId);
+    } else {
+      Navigator.of(context).push(
+        MaterialPageRoute(
+          builder: (_) => SubjectSpacePage(subjectId: subjectId),
+        ),
+      );
     }
-    Navigator.of(context).push(
-      MaterialPageRoute(builder: (_) => SubjectSpacePage(subjectId: subjectId)),
-    );
   }
 
   @override
   Widget build(BuildContext context) {
     final schedule = context.watch<ScheduleProvider>();
     final ws = context.watch<WorkspaceProvider>();
-    final cs = Theme.of(context).colorScheme;
 
     if (!schedule.initialized) {
-      return const Scaffold(body: Center(child: CircularProgressIndicator()));
+      return const Center(child: CircularProgressIndicator());
     }
 
-    final selectedDate = schedule.selectedDate;
     final now = DateTime.now();
     final today = DateTime(now.year, now.month, now.day);
+    final selectedDate = schedule.selectedDate;
     final isToday = selectedDate == today;
     final teachingWeek = schedule.calculateTeachingWeekForDate(selectedDate);
     final dayCourses = schedule.getCoursesForDate(selectedDate);
     final todayCourses = schedule.getTodayCourses();
     final weekDay = '周${weekdayShortNames[selectedDate.weekday - 1]}';
 
-    return LayoutBuilder(
-      builder: (context, constraints) {
-        final wide = isDesktopLayout(constraints.maxWidth);
+    final desktop = isDesktopLayout(MediaQuery.sizeOf(context).width);
+    if (desktop) {
+      return _buildDesktopToday(
+        context,
+        schedule: schedule,
+        ws: ws,
+        today: today,
+        selectedDate: selectedDate,
+        isToday: isToday,
+        teachingWeek: teachingWeek,
+        dayCourses: dayCourses,
+        todayCourses: todayCourses,
+        weekDay: weekDay,
+      );
+    }
 
-        final header = Padding(
-          padding: EdgeInsets.fromLTRB(
-            Gap.xl,
-            wide ? Gap.xl : Gap.md,
-            Gap.xl,
-            Gap.md,
-          ),
+    return _buildMobileToday(
+      context,
+      schedule: schedule,
+      ws: ws,
+      today: today,
+      selectedDate: selectedDate,
+      isToday: isToday,
+      teachingWeek: teachingWeek,
+      dayCourses: dayCourses,
+      todayCourses: todayCourses,
+      weekDay: weekDay,
+    );
+  }
+
+  /// Windows 横屏专属今日工作台：顶部内嵌日期切换 + 真两栏分隔工作区（杜绝双重空状态卡片）。
+  Widget _buildDesktopToday(
+    BuildContext context, {
+    required ScheduleProvider schedule,
+    required WorkspaceProvider ws,
+    required DateTime today,
+    required DateTime selectedDate,
+    required bool isToday,
+    required int? teachingWeek,
+    required List<Course> dayCourses,
+    required List<Course> todayCourses,
+    required String weekDay,
+  }) {
+    final cs = Theme.of(context).colorScheme;
+    final wsColors = WorkspaceColors.of(context);
+    final monday = selectedDate.subtract(
+      Duration(days: selectedDate.weekday - 1),
+    );
+    final pendingTasks = ws.tasks.where((t) => !t.isDone).toList();
+    final doneTasks = ws.tasks.where((t) => t.isDone).toList();
+    final subjectMap = {for (final s in ws.subjects) s.subject.id: s.subject};
+
+    return Column(
+      children: [
+        // 统一 44px 融合式桌面顶栏（日期标题 + 内联一周条 + 窗口控制键）
+        DesktopHeaderBar(
+          leading: [
+            Text(
+              '${DateFormat('M月d日').format(selectedDate)} $weekDay',
+              style: const TextStyle(
+                fontSize: 15,
+                fontWeight: FontWeight.w700,
+                letterSpacing: -0.2,
+                fontFeatures: tabularFigureFeatures,
+              ),
+            ),
+            const SizedBox(width: Gap.sm),
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+              decoration: BoxDecoration(
+                color: cs.onSurface.withValues(alpha: 0.05),
+                borderRadius: BorderRadius.circular(5),
+              ),
+              child: Text(
+                teachingWeek == null ? '假期 / 学期外' : '第 $teachingWeek 周',
+                style: TextStyle(
+                  fontSize: 11.5,
+                  color: cs.onSurfaceVariant,
+                  fontFeatures: tabularFigureFeatures,
+                ),
+              ),
+            ),
+          ],
+          trailing: [
+            // 紧凑内联 7 日切换条
+            IconButton(
+              tooltip: '上一周',
+              visualDensity: VisualDensity.compact,
+              iconSize: 16,
+              icon: const Icon(Icons.chevron_left),
+              onPressed: () => schedule.setSelectedDate(
+                selectedDate.subtract(const Duration(days: 7)),
+              ),
+            ),
+            for (int i = 0; i < 7; i++)
+              Builder(
+                builder: (context) {
+                  final d = monday.add(Duration(days: i));
+                  final sel = d == selectedDate;
+                  final isT = d == today;
+                  return InkWell(
+                    borderRadius: BorderRadius.circular(6),
+                    onTap: () => schedule.setSelectedDate(d),
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 6,
+                        vertical: 4,
+                      ),
+                      decoration: BoxDecoration(
+                        color: sel ? cs.primary : Colors.transparent,
+                        borderRadius: BorderRadius.circular(6),
+                      ),
+                      child: Text(
+                        '${weekdayShortNames[i]} ${d.day}',
+                        style: TextStyle(
+                          fontSize: 12,
+                          fontWeight: sel || isT
+                              ? FontWeight.w600
+                              : FontWeight.w400,
+                          color: sel
+                              ? cs.onPrimary
+                              : (isT ? cs.primary : cs.onSurfaceVariant),
+                          fontFeatures: tabularFigureFeatures,
+                        ),
+                      ),
+                    ),
+                  );
+                },
+              ),
+            IconButton(
+              tooltip: '下一周',
+              visualDensity: VisualDensity.compact,
+              iconSize: 16,
+              icon: const Icon(Icons.chevron_right),
+              onPressed: () => schedule.setSelectedDate(
+                selectedDate.add(const Duration(days: 7)),
+              ),
+            ),
+            if (!isToday) ...[
+              const SizedBox(width: 4),
+              OutlinedButton(
+                onPressed: () => schedule.setSelectedDate(today),
+                style: OutlinedButton.styleFrom(
+                  minimumSize: const Size(0, 26),
+                  padding: const EdgeInsets.symmetric(horizontal: 9),
+                ),
+                child: const Text('今天', style: TextStyle(fontSize: 11.5)),
+              ),
+            ],
+          ],
+        ),
+
+        // 水平真两栏：左 54% 今日日程时间线 | 右 46% DDL 与考试工作台
+        Expanded(
           child: Row(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
+              // 左栏：今日课程时间线
               Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
+                flex: 54,
+                child: ListView(
+                  padding: const EdgeInsets.fromLTRB(28, 22, 28, 32),
                   children: [
-                    Text(
-                      '${DateFormat('M月d日').format(selectedDate)} $weekDay',
-                      style: const TextStyle(
-                        fontSize: 22,
-                        fontWeight: FontWeight.w700,
-                        letterSpacing: -0.4,
-                        fontFeatures: tabularFigureFeatures,
+                    // 仅在今天确实有正在上或待上课程时，展示实时状态横幅（杜绝双重空状态）
+                    if (isToday && todayCourses.isNotEmpty) ...[
+                      _NowNextBanner(
+                        courses: todayCourses,
+                        timeSlots: schedule.timeSlots,
+                        onOpenSubject: (id) => _openSubjectSpace(context, id),
+                        hideWhenIdle: true,
                       ),
+                      const SizedBox(height: 18),
+                    ],
+                    Row(
+                      children: [
+                        Text(
+                          isToday ? '今日日程' : '${DateFormat('M月d日').format(selectedDate)}日程',
+                          style: const TextStyle(
+                            fontSize: 14,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        Text(
+                          '${dayCourses.length} 节',
+                          style: TextStyle(
+                            fontSize: 12,
+                            color: cs.onSurfaceVariant,
+                            fontFeatures: tabularFigureFeatures,
+                          ),
+                        ),
+                      ],
                     ),
-                    const SizedBox(height: 2),
-                    Text(
-                      '${schedule.activeSet?.name ?? '当前学期'} · '
-                      '${teachingWeek == null ? '假期 / 学期外' : '第 $teachingWeek 周'}',
-                      style: TextStyle(
-                        fontSize: 13,
-                        color: cs.onSurfaceVariant,
-                      ),
-                    ),
+                    const SizedBox(height: 12),
+                    if (dayCourses.isEmpty)
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 24,
+                          vertical: 40,
+                        ),
+                        decoration: BoxDecoration(
+                          color: wsColors.cardBg,
+                          borderRadius: BorderRadius.circular(10),
+                          border: Border.all(
+                            color: wsColors.subtleBorder,
+                            width: 0.75,
+                          ),
+                        ),
+                        child: Column(
+                          children: [
+                            Icon(
+                              Icons.wb_sunny_outlined,
+                              size: 28,
+                              color: wsColors.done,
+                            ),
+                            const SizedBox(height: 10),
+                            Text(
+                              isToday ? '今天没有排课安排' : '这一天没有排课安排',
+                              style: const TextStyle(
+                                fontSize: 14.5,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                            const SizedBox(height: 4),
+                            Text(
+                              '适合整理课程速记、清一清右侧 DDL，或点左侧课程刷几道错题。',
+                              style: TextStyle(
+                                fontSize: 12.5,
+                                color: cs.onSurfaceVariant,
+                              ),
+                              textAlign: TextAlign.center,
+                            ),
+                            if (widget.onOpenSchedule != null) ...[
+                              const SizedBox(height: 14),
+                              OutlinedButton.icon(
+                                onPressed: widget.onOpenSchedule,
+                                icon: const Icon(
+                                  Icons.calendar_view_week_outlined,
+                                  size: 15,
+                                ),
+                                label: const Text('查看整周课表'),
+                              ),
+                            ],
+                          ],
+                        ),
+                      )
+                    else
+                      for (final c in dayCourses) ...[
+                        _DesktopTimelineCourseRow(
+                          course: c,
+                          timeSlots: schedule.timeSlots,
+                          onTap: () =>
+                              CourseDetailBottomSheet.show(context, course: c),
+                          onOpenSubject: c.subjectId != null
+                              ? () => _openSubjectSpace(context, c.subjectId)
+                              : null,
+                        ),
+                        const SizedBox(height: 8),
+                      ],
                   ],
                 ),
               ),
-              if (!isToday)
-                TextButton.icon(
-                  onPressed: () => schedule.setSelectedDate(today),
-                  icon: const Icon(Icons.today_outlined, size: 17),
-                  label: const Text('回今天'),
+
+              VerticalDivider(width: 1, color: wsColors.subtleBorder),
+
+              // 右栏：键盘优先 DDL & 考试工作台
+              Expanded(
+                flex: 46,
+                child: Container(
+                  color: wsColors.sidebarBg.withValues(alpha: 0.35),
+                  child: ListView(
+                    padding: const EdgeInsets.fromLTRB(24, 22, 24, 32),
+                    children: [
+                      Row(
+                        children: [
+                          const Text(
+                            'DDL 与考试倒计时',
+                            style: TextStyle(
+                              fontSize: 14,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          Text(
+                            '${pendingTasks.length} 待办',
+                            style: TextStyle(
+                              fontSize: 12,
+                              color: pendingTasks.isNotEmpty
+                                  ? wsColors.urgent
+                                  : cs.onSurfaceVariant,
+                              fontWeight: FontWeight.w600,
+                              fontFeatures: tabularFigureFeatures,
+                            ),
+                          ),
+                          const Spacer(),
+                          TextButton.icon(
+                            onPressed: () => _createTask(context),
+                            icon: const Icon(Icons.tune, size: 14),
+                            label: const Text('完整新建'),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 10),
+
+                      // 桌面键盘优先内联快速录入栏（输入标题直接回车即刻入库）
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 12,
+                          vertical: 4,
+                        ),
+                        decoration: BoxDecoration(
+                          color: wsColors.cardBg,
+                          borderRadius: BorderRadius.circular(8),
+                          border: Border.all(
+                            color: wsColors.subtleBorder,
+                            width: 0.75,
+                          ),
+                        ),
+                        child: Row(
+                          children: [
+                            InkWell(
+                              borderRadius: BorderRadius.circular(5),
+                              onTap: () => setState(() {
+                                _quickKind = _quickKind == TaskEventKind.ddl
+                                    ? TaskEventKind.exam
+                                    : TaskEventKind.ddl;
+                              }),
+                              child: Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 7,
+                                  vertical: 3,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: _quickKind == TaskEventKind.exam
+                                      ? wsColors.examBg
+                                      : cs.primary.withValues(alpha: 0.1),
+                                  borderRadius: BorderRadius.circular(5),
+                                ),
+                                child: Text(
+                                  _quickKind == TaskEventKind.exam
+                                      ? '考试'
+                                      : 'DDL',
+                                  style: TextStyle(
+                                    fontSize: 11,
+                                    fontWeight: FontWeight.w700,
+                                    color: _quickKind == TaskEventKind.exam
+                                        ? wsColors.exam
+                                        : cs.primary,
+                                  ),
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 10),
+                            Expanded(
+                              child: TextField(
+                                controller: _quickAddCtrl,
+                                style: const TextStyle(fontSize: 13),
+                                decoration: const InputDecoration(
+                                  hintText: '快速记一条任务（默认明晚截止），回车保存…',
+                                  hintStyle: TextStyle(fontSize: 12.5),
+                                  border: InputBorder.none,
+                                  enabledBorder: InputBorder.none,
+                                  focusedBorder: InputBorder.none,
+                                  filled: false,
+                                  isDense: true,
+                                  contentPadding: EdgeInsets.symmetric(
+                                    vertical: 8,
+                                  ),
+                                ),
+                                onSubmitted: (_) => _submitQuickTask(context),
+                              ),
+                            ),
+                            IconButton(
+                              tooltip: '回车添加',
+                              visualDensity: VisualDensity.compact,
+                              iconSize: 17,
+                              color: cs.primary,
+                              icon: const Icon(Icons.keyboard_return),
+                              onPressed: () => _submitQuickTask(context),
+                            ),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(height: 14),
+
+                      if (pendingTasks.isEmpty && doneTasks.isEmpty)
+                        Padding(
+                          padding: const EdgeInsets.symmetric(vertical: 28),
+                          child: Center(
+                            child: Text(
+                              '当前没有待办 DDL 或考试安排',
+                              style: TextStyle(
+                                fontSize: 13,
+                                color: cs.onSurfaceVariant,
+                              ),
+                            ),
+                          ),
+                        )
+                      else ...[
+                        for (final task in pendingTasks) ...[
+                          TaskEventRowCard(
+                            event: task,
+                            subjectName: subjectMap[task.subjectId]?.name,
+                            subjectColor: subjectMap[task.subjectId] != null
+                                ? intToColor(
+                                    subjectMap[task.subjectId]!.colorValue,
+                                  )
+                                : null,
+                            onToggleDone: () => _toggleTask(context, task),
+                            onTap: () => _editTask(context, task),
+                            onDelete: () => ws.deleteTaskEvent(task.id),
+                          ),
+                          const SizedBox(height: 8),
+                        ],
+                        if (doneTasks.isNotEmpty) ...[
+                          const SizedBox(height: 10),
+                          InkWell(
+                            borderRadius: BorderRadius.circular(5),
+                            onTap: () => setState(
+                              () => _showCompleted = !_showCompleted,
+                            ),
+                            child: Padding(
+                              padding: const EdgeInsets.symmetric(vertical: 4),
+                              child: Row(
+                                children: [
+                                  Icon(
+                                    _showCompleted
+                                        ? Icons.keyboard_arrow_down
+                                        : Icons.keyboard_arrow_right,
+                                    size: 16,
+                                    color: cs.onSurfaceVariant,
+                                  ),
+                                  const SizedBox(width: 4),
+                                  Text(
+                                    '已完成 (${doneTasks.length})',
+                                    style: TextStyle(
+                                      fontSize: 12,
+                                      fontWeight: FontWeight.w500,
+                                      color: cs.onSurfaceVariant,
+                                      fontFeatures: tabularFigureFeatures,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                          if (_showCompleted) ...[
+                            const SizedBox(height: 6),
+                            for (final task in doneTasks.take(10)) ...[
+                              TaskEventRowCard(
+                                event: task,
+                                subjectName: subjectMap[task.subjectId]?.name,
+                                subjectColor: subjectMap[task.subjectId] != null
+                                    ? intToColor(
+                                        subjectMap[task.subjectId]!.colorValue,
+                                      )
+                                    : null,
+                                onToggleDone: () => _toggleTask(context, task),
+                                onTap: () => _editTask(context, task),
+                                onDelete: () => ws.deleteTaskEvent(task.id),
+                              ),
+                              const SizedBox(height: 6),
+                            ],
+                          ],
+                        ],
+                      ],
+                    ],
+                  ),
                 ),
-              FilledButton.tonalIcon(
-                onPressed: () => _createTask(context),
-                icon: const Icon(Icons.add_task_outlined, size: 18),
-                label: const Text('记 DDL'),
               ),
-              if (!wide) ...[
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+
+  /// Android 手机竖屏流式单栏。
+  Widget _buildMobileToday(
+    BuildContext context, {
+    required ScheduleProvider schedule,
+    required WorkspaceProvider ws,
+    required DateTime today,
+    required DateTime selectedDate,
+    required bool isToday,
+    required int? teachingWeek,
+    required List<Course> dayCourses,
+    required List<Course> todayCourses,
+    required String weekDay,
+  }) {
+    final cs = Theme.of(context).colorScheme;
+
+    return SafeArea(
+      child: Column(
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(Gap.lg, Gap.md, Gap.lg, Gap.md),
+            child: Row(
+              children: [
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        '${DateFormat('M月d日').format(selectedDate)} $weekDay',
+                        style: const TextStyle(
+                          fontSize: 20,
+                          fontWeight: FontWeight.w700,
+                          letterSpacing: -0.3,
+                          fontFeatures: tabularFigureFeatures,
+                        ),
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        '${schedule.activeSet?.name ?? '当前学期'} · '
+                        '${teachingWeek == null ? '假期 / 学期外' : '第 $teachingWeek 周'}',
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          color: cs.onSurfaceVariant,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                if (!isToday)
+                  TextButton.icon(
+                    onPressed: () => schedule.setSelectedDate(today),
+                    icon: const Icon(Icons.today_outlined, size: 17),
+                    label: const Text('回今天'),
+                  ),
+                FilledButton.tonalIcon(
+                  onPressed: () => _createTask(context),
+                  icon: const Icon(Icons.add_task_outlined, size: 18),
+                  label: const Text('记 DDL'),
+                ),
                 const SizedBox(width: Gap.xs),
                 IconButton(
                   tooltip: '设置',
@@ -137,124 +698,182 @@ class TodayWorkspacePage extends StatelessWidget {
                   ),
                 ),
               ],
-            ],
+            ),
           ),
-        );
-
-        final dateStrip = _WeekDateStrip(
-          selectedDate: selectedDate,
-          today: today,
-          onSelect: schedule.setSelectedDate,
-        );
-
-        final focusBanner = _NowNextBanner(
-          courses: todayCourses,
-          timeSlots: schedule.timeSlots,
-          onOpenSubject: (id) => _openSubjectSpace(context, id),
-        );
-
-        final coursesSection = _DayScheduleList(
-          courses: dayCourses,
-          timeSlots: schedule.timeSlots,
-          isToday: isToday,
-          onTapCourse: (c) => CourseDetailBottomSheet.show(context, course: c),
-        );
-
-        final tasksSection = _UpcomingTasksPanel(
-          tasks: ws.tasks,
-          subjects: ws.subjects,
-          onToggle: (t) async {
-            await ws.toggleTaskDone(t);
-            if (!context.mounted) return;
-            ScaffoldMessenger.of(context).showSnackBar(
-              SnackBar(
-                content: Text(t.isDone ? '已恢复为待办' : '已完成「${t.title}」'),
-                action: SnackBarAction(
-                  label: '撤销',
-                  onPressed: () => ws.toggleTaskDone(t.copyWith(isDone: !t.isDone)),
-                ),
-              ),
-            );
-          },
-          onEdit: (t) => _editTask(context, t),
-          onDelete: (t) => ws.deleteTaskEvent(t.id),
-          onCreate: () => _createTask(context),
-        );
-
-        if (wide) {
-          // Windows 宽屏双栏：左今日课程时间线，右 DDL 与考试倒计时
-          return Column(
-            children: [
-              header,
-              Expanded(
-                child: Padding(
-                  padding: const EdgeInsets.fromLTRB(Gap.xl, 0, Gap.xl, Gap.xl),
-                  child: Row(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Expanded(
-                        flex: 11,
-                        child: ListView(
-                          children: [
-                            focusBanner,
-                            const SizedBox(height: Gap.lg),
-                            dateStrip,
-                            const SizedBox(height: Gap.lg),
-                            coursesSection,
-                          ],
-                        ),
-                      ),
-                      const SizedBox(width: Gap.xl),
-                      Expanded(
-                        flex: 9,
-                        child: ListView(children: [tasksSection]),
-                      ),
-                    ],
+          Expanded(
+            child: ListView(
+              padding: const EdgeInsets.fromLTRB(Gap.lg, 0, Gap.lg, Gap.xl),
+              children: [
+                if (isToday && todayCourses.isNotEmpty) ...[
+                  _NowNextBanner(
+                    courses: todayCourses,
+                    timeSlots: schedule.timeSlots,
+                    onOpenSubject: (id) => _openSubjectSpace(context, id),
+                    hideWhenIdle: true,
                   ),
+                  const SizedBox(height: Gap.md),
+                ],
+                _WeekDateStrip(
+                  selectedDate: selectedDate,
+                  today: today,
+                  onSelect: schedule.setSelectedDate,
                 ),
-              ),
-            ],
-          );
-        }
-
-        // Android 手机流式单栏
-        return SafeArea(
-          child: Column(
-            children: [
-              header,
-              Expanded(
-                child: ListView(
-                  padding: const EdgeInsets.fromLTRB(Gap.lg, 0, Gap.lg, Gap.xl),
-                  children: [
-                    focusBanner,
-                    const SizedBox(height: Gap.md),
-                    dateStrip,
-                    const SizedBox(height: Gap.lg),
-                    coursesSection,
-                    const SizedBox(height: Gap.xl),
-                    tasksSection,
-                  ],
+                const SizedBox(height: Gap.lg),
+                _DayScheduleList(
+                  courses: dayCourses,
+                  timeSlots: schedule.timeSlots,
+                  isToday: isToday,
+                  onTapCourse: (c) =>
+                      CourseDetailBottomSheet.show(context, course: c),
                 ),
-              ),
-            ],
+                const SizedBox(height: Gap.xl),
+                _UpcomingTasksPanel(
+                  tasks: ws.tasks,
+                  subjects: ws.subjects,
+                  onToggle: (t) => _toggleTask(context, t),
+                  onEdit: (t) => _editTask(context, t),
+                  onDelete: (t) => ws.deleteTaskEvent(t.id),
+                  onCreate: () => _createTask(context),
+                ),
+              ],
+            ),
           ),
-        );
-      },
+        ],
+      ),
     );
   }
 }
 
-/// 顶部实时状态横幅：精准区分「正在上课（含进度）」「下一节课（含倒计时）」「今日轻松」。
+class _DesktopTimelineCourseRow extends StatelessWidget {
+  const _DesktopTimelineCourseRow({
+    required this.course,
+    required this.timeSlots,
+    required this.onTap,
+    this.onOpenSubject,
+  });
+
+  final Course course;
+  final List<TimeSlot> timeSlots;
+  final VoidCallback onTap;
+  final VoidCallback? onOpenSubject;
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    final ws = WorkspaceColors.of(context);
+    final accent = intToColor(course.colorValue);
+    final start =
+        course.startPeriod >= 1 && course.startPeriod <= timeSlots.length
+        ? timeSlots[course.startPeriod - 1].startTime
+        : '--:--';
+    final end = course.endPeriod >= 1 && course.endPeriod <= timeSlots.length
+        ? timeSlots[course.endPeriod - 1].endTime
+        : '--:--';
+
+    return Material(
+      color: ws.cardBg,
+      borderRadius: BorderRadius.circular(9),
+      child: InkWell(
+        onTap: onTap,
+        borderRadius: BorderRadius.circular(9),
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(9),
+            border: Border.all(color: ws.subtleBorder, width: 0.75),
+          ),
+          child: Row(
+            children: [
+              SizedBox(
+                width: 52,
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      start,
+                      style: const TextStyle(
+                        fontSize: 13,
+                        fontWeight: FontWeight.w600,
+                        fontFeatures: tabularFigureFeatures,
+                      ),
+                    ),
+                    Text(
+                      end,
+                      style: TextStyle(
+                        fontSize: 11,
+                        color: cs.onSurfaceVariant,
+                        fontFeatures: tabularFigureFeatures,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              Container(
+                width: 3.5,
+                height: 34,
+                margin: const EdgeInsets.only(right: 12),
+                decoration: BoxDecoration(
+                  color: accent,
+                  borderRadius: BorderRadius.circular(2),
+                ),
+              ),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      course.name,
+                      style: const TextStyle(
+                        fontSize: 14,
+                        fontWeight: FontWeight.w600,
+                      ),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      [
+                        '第 ${course.startPeriod}–${course.endPeriod} 节',
+                        if (course.room.isNotEmpty) course.room,
+                        if (course.teacher.isNotEmpty) course.teacher,
+                      ].join(' · '),
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: cs.onSurfaceVariant,
+                        fontFeatures: tabularFigureFeatures,
+                      ),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ],
+                ),
+              ),
+              if (onOpenSubject != null)
+                TextButton(
+                  onPressed: onOpenSubject,
+                  child: const Text('课程空间 →', style: TextStyle(fontSize: 12)),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// 顶部实时状态横幅：精准区分「正在上课（含进度）」「下一节课（含倒计时）」。
 class _NowNextBanner extends StatelessWidget {
   const _NowNextBanner({
     required this.courses,
     required this.timeSlots,
     required this.onOpenSubject,
+    this.hideWhenIdle = false,
   });
 
   final List<Course> courses;
   final List<TimeSlot> timeSlots;
   final ValueChanged<String?> onOpenSubject;
+  final bool hideWhenIdle;
 
   @override
   Widget build(BuildContext context) {
@@ -291,69 +910,33 @@ class _NowNextBanner extends StatelessWidget {
 
     final active = ongoing ?? upcoming;
     if (active == null) {
-      return Container(
-        padding: const EdgeInsets.all(Gap.lg),
-        decoration: BoxDecoration(
-          color: ws.cardBg,
-          borderRadius: BorderRadius.circular(AppRadius.md),
-          border: Border.all(color: ws.subtleBorder, width: 0.75),
-        ),
-        child: Row(
-          children: [
-            Container(
-              width: 38,
-              height: 38,
-              decoration: BoxDecoration(
-                color: ws.doneBg,
-                borderRadius: BorderRadius.circular(AppRadius.sm),
-              ),
-              child: Icon(Icons.wb_sunny_outlined, color: ws.done, size: 20),
-            ),
-            const SizedBox(width: Gap.md),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    courses.isEmpty ? '今天没有课程安排' : '今日课程已全部结束',
-                    style: const TextStyle(
-                      fontSize: 15,
-                      fontWeight: FontWeight.w600,
-                    ),
-                  ),
-                  Text(
-                    '适合整理课程速记、清一清 DDL 或刷几道错题',
-                    style: TextStyle(fontSize: 12.5, color: cs.onSurfaceVariant),
-                  ),
-                ],
-              ),
-            ),
-          ],
-        ),
-      );
+      if (hideWhenIdle) return const SizedBox.shrink();
+      return const SizedBox.shrink();
     }
 
-    final accent = intToColor(active.colorValue);
     final isOngoing = ongoing != null;
-    final statusText = isOngoing
-        ? '正在上课 · 还有 $remainingMin 分钟下课'
+    final accent = intToColor(active.colorValue);
+    final badgeText = isOngoing
+        ? '正在上课 · 还剩 $remainingMin 分钟'
         : untilStartMin < 60
-        ? '下一节课 · $untilStartMin 分钟后开始'
-        : '下一节课 · ${untilStartMin ~/ 60} 小时 ${untilStartMin % 60} 分钟后';
+        ? '下一节 · $untilStartMin 分钟后'
+        : '下一节 · ${untilStartMin ~/ 60} 小时 ${untilStartMin % 60} 分后';
 
     return Material(
       color: ws.cardBg,
-      borderRadius: BorderRadius.circular(AppRadius.md),
+      borderRadius: BorderRadius.circular(10),
       child: InkWell(
-        borderRadius: BorderRadius.circular(AppRadius.md),
+        borderRadius: BorderRadius.circular(10),
         onTap: () => onOpenSubject(active.subjectId),
         child: Container(
-          padding: const EdgeInsets.all(Gap.lg),
+          padding: const EdgeInsets.all(Gap.md),
           decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(AppRadius.md),
+            borderRadius: BorderRadius.circular(10),
             border: Border.all(
-              color: accent.withValues(alpha: 0.45),
-              width: 1,
+              color: isOngoing
+                  ? accent.withValues(alpha: 0.55)
+                  : ws.subtleBorder,
+              width: isOngoing ? 1.1 : 0.75,
             ),
           ),
           child: Column(
@@ -362,25 +945,27 @@ class _NowNextBanner extends StatelessWidget {
               Row(
                 children: [
                   Container(
-                    width: 8,
-                    height: 8,
-                    decoration: BoxDecoration(
-                      color: accent,
-                      shape: BoxShape.circle,
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 8,
+                      vertical: 2.5,
                     ),
-                  ),
-                  const SizedBox(width: Gap.sm),
-                  Expanded(
+                    decoration: BoxDecoration(
+                      color: isOngoing
+                          ? accent.withValues(alpha: 0.16)
+                          : cs.primary.withValues(alpha: 0.1),
+                      borderRadius: BorderRadius.circular(5),
+                    ),
                     child: Text(
-                      statusText,
+                      badgeText,
                       style: TextStyle(
-                        fontSize: 12.5,
+                        fontSize: 11.5,
                         fontWeight: FontWeight.w600,
-                        color: accent,
+                        color: isOngoing ? accent : cs.primary,
                         fontFeatures: tabularFigureFeatures,
                       ),
                     ),
                   ),
+                  const Spacer(),
                   if (active.subjectId != null)
                     Text(
                       '课程空间 →',
@@ -391,13 +976,13 @@ class _NowNextBanner extends StatelessWidget {
                     ),
                 ],
               ),
-              const SizedBox(height: Gap.sm),
+              const SizedBox(height: 8),
               Text(
                 active.name,
                 style: const TextStyle(
-                  fontSize: 18,
+                  fontSize: 16,
                   fontWeight: FontWeight.w700,
-                  letterSpacing: -0.3,
+                  letterSpacing: -0.2,
                 ),
               ),
               const SizedBox(height: 2),
@@ -408,18 +993,18 @@ class _NowNextBanner extends StatelessWidget {
                   if (active.teacher.isNotEmpty) active.teacher,
                 ].join(' · '),
                 style: TextStyle(
-                  fontSize: 13,
+                  fontSize: 12.5,
                   color: cs.onSurfaceVariant,
                   fontFeatures: tabularFigureFeatures,
                 ),
               ),
               if (isOngoing) ...[
-                const SizedBox(height: Gap.md),
+                const SizedBox(height: 10),
                 ClipRRect(
                   borderRadius: BorderRadius.circular(AppRadius.full),
                   child: LinearProgressIndicator(
                     value: ongoingProgress.clamp(0.0, 1.0),
-                    minHeight: 5,
+                    minHeight: 4,
                     color: accent,
                     backgroundColor: accent.withValues(alpha: 0.14),
                   ),
@@ -460,22 +1045,22 @@ class _WeekDateStrip extends StatelessWidget {
     );
 
     return Container(
-      padding: const EdgeInsets.symmetric(horizontal: Gap.sm, vertical: Gap.sm),
+      padding: const EdgeInsets.symmetric(horizontal: Gap.xs, vertical: Gap.sm),
       decoration: BoxDecoration(
         color: ws.cardBg,
-        borderRadius: BorderRadius.circular(AppRadius.md),
+        borderRadius: BorderRadius.circular(10),
         border: Border.all(color: ws.subtleBorder, width: 0.75),
       ),
       child: Row(
         children: [
           IconButton(
             tooltip: '上一周',
-            visualDensity: VisualDensity.compact,
             icon: const Icon(Icons.chevron_left, size: 18),
+            visualDensity: VisualDensity.compact,
             onPressed: () =>
                 onSelect(selectedDate.subtract(const Duration(days: 7))),
           ),
-          for (var i = 0; i < 7; i++)
+          for (int i = 0; i < 7; i++)
             Expanded(
               child: Builder(
                 builder: (context) {
@@ -483,8 +1068,8 @@ class _WeekDateStrip extends StatelessWidget {
                   final selected = date == selectedDate;
                   final isToday = date == today;
                   return InkWell(
-                    onTap: () => onSelect(date),
                     borderRadius: BorderRadius.circular(AppRadius.sm),
+                    onTap: () => onSelect(date),
                     child: Container(
                       padding: const EdgeInsets.symmetric(vertical: 6),
                       decoration: BoxDecoration(
@@ -502,12 +1087,12 @@ class _WeekDateStrip extends StatelessWidget {
                                   : cs.onSurfaceVariant,
                             ),
                           ),
-                          const SizedBox(height: 2),
+                          const SizedBox(height: 3),
                           Text(
                             '${date.day}',
                             style: TextStyle(
                               fontSize: 14,
-                              fontWeight: (selected || isToday)
+                              fontWeight: selected || isToday
                                   ? FontWeight.w700
                                   : FontWeight.w500,
                               color: selected
@@ -525,10 +1110,9 @@ class _WeekDateStrip extends StatelessWidget {
             ),
           IconButton(
             tooltip: '下一周',
-            visualDensity: VisualDensity.compact,
             icon: const Icon(Icons.chevron_right, size: 18),
-            onPressed: () =>
-                onSelect(selectedDate.add(const Duration(days: 7))),
+            visualDensity: VisualDensity.compact,
+            onPressed: () => onSelect(selectedDate.add(const Duration(days: 7))),
           ),
         ],
       ),
@@ -573,109 +1157,75 @@ class _DayScheduleList extends StatelessWidget {
               padding: const EdgeInsets.all(Gap.xl),
               child: Center(
                 child: Text(
-                  '这一天没有排课',
-                  style: TextStyle(color: cs.onSurfaceVariant),
+                  isToday ? '今天没有排课，适合整理速记或清一清 DDL' : '这一天没有排课',
+                  style: TextStyle(color: cs.onSurfaceVariant, fontSize: 13.5),
                 ),
               ),
             ),
           )
         else
-          for (final course in courses) ...[
-            Builder(
-              builder: (context) {
-                final accent = intToColor(course.colorValue);
-                final startTime = _timeFor(course.startPeriod, isStart: true);
-                final endTime = _timeFor(course.endPeriod, isStart: false);
-                return Card(
-                  child: InkWell(
-                    borderRadius: BorderRadius.circular(AppRadius.md),
-                    onTap: () => onTapCourse(course),
-                    child: Padding(
-                      padding: const EdgeInsets.all(Gap.md),
-                      child: Row(
-                        children: [
-                          SizedBox(
-                            width: 52,
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.end,
-                              children: [
-                                Text(
-                                  startTime.isEmpty
-                                      ? '第${course.startPeriod}节'
-                                      : startTime,
-                                  style: const TextStyle(
-                                    fontSize: 13.5,
-                                    fontWeight: FontWeight.w700,
-                                    fontFeatures: tabularFigureFeatures,
-                                  ),
-                                ),
-                                Text(
-                                  endTime.isEmpty
-                                      ? '至${course.endPeriod}节'
-                                      : endTime,
-                                  style: TextStyle(
-                                    fontSize: 11.5,
-                                    color: cs.onSurfaceVariant,
-                                    fontFeatures: tabularFigureFeatures,
-                                  ),
-                                ),
-                              ],
+          for (final c in courses) ...[
+            Material(
+              color: ws.cardBg,
+              borderRadius: BorderRadius.circular(10),
+              child: InkWell(
+                borderRadius: BorderRadius.circular(10),
+                onTap: () => onTapCourse(c),
+                child: Container(
+                  padding: const EdgeInsets.all(Gap.md),
+                  decoration: BoxDecoration(
+                    borderRadius: BorderRadius.circular(10),
+                    border: Border.all(color: ws.subtleBorder, width: 0.75),
+                  ),
+                  child: Row(
+                    children: [
+                      Container(
+                        width: 3.5,
+                        height: 40,
+                        decoration: BoxDecoration(
+                          color: intToColor(c.colorValue),
+                          borderRadius: BorderRadius.circular(AppRadius.full),
+                        ),
+                      ),
+                      const SizedBox(width: Gap.md),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              c.name,
+                              style: const TextStyle(
+                                fontSize: 15,
+                                fontWeight: FontWeight.w600,
+                              ),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
                             ),
-                          ),
-                          const SizedBox(width: Gap.md),
-                          Container(
-                            width: 3.5,
-                            height: 40,
-                            decoration: BoxDecoration(
-                              color: accent,
-                              borderRadius: BorderRadius.circular(
-                                AppRadius.full,
+                            const SizedBox(height: 2),
+                            Text(
+                              [
+                                _formatSlotRange(c),
+                                if (c.room.isNotEmpty) c.room,
+                                if (c.teacher.isNotEmpty) c.teacher,
+                              ].join(' · '),
+                              style: TextStyle(
+                                fontSize: 12.5,
+                                color: cs.onSurfaceVariant,
+                                fontFeatures: tabularFigureFeatures,
                               ),
                             ),
-                          ),
-                          const SizedBox(width: Gap.md),
-                          Expanded(
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Text(
-                                  course.name,
-                                  style: const TextStyle(
-                                    fontSize: 15,
-                                    fontWeight: FontWeight.w600,
-                                  ),
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                ),
-                                const SizedBox(height: 2),
-                                Text(
-                                  [
-                                    if (course.room.isNotEmpty) course.room,
-                                    if (course.teacher.isNotEmpty)
-                                      course.teacher,
-                                    '第 ${course.startPeriod}–${course.endPeriod} 节',
-                                  ].join(' · '),
-                                  style: TextStyle(
-                                    fontSize: 12.5,
-                                    color: cs.onSurfaceVariant,
-                                  ),
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                ),
-                              ],
-                            ),
-                          ),
-                          Icon(
-                            Icons.chevron_right,
-                            size: 18,
-                            color: ws.subtleBorder,
-                          ),
-                        ],
+                          ],
+                        ),
                       ),
-                    ),
+                      Icon(
+                        Icons.chevron_right,
+                        size: 18,
+                        color: cs.onSurfaceVariant,
+                      ),
+                    ],
                   ),
-                );
-              },
+                ),
+              ),
             ),
             const SizedBox(height: Gap.sm),
           ],
@@ -683,13 +1233,17 @@ class _DayScheduleList extends StatelessWidget {
     );
   }
 
-  String _timeFor(int period, {required bool isStart}) {
-    for (final slot in timeSlots) {
-      if (slot.period == period) {
-        return isStart ? slot.startTime : slot.endTime;
-      }
+  String _formatSlotRange(Course c) {
+    final start = c.startPeriod >= 1 && c.startPeriod <= timeSlots.length
+        ? timeSlots[c.startPeriod - 1].startTime
+        : null;
+    final end = c.endPeriod >= 1 && c.endPeriod <= timeSlots.length
+        ? timeSlots[c.endPeriod - 1].endTime
+        : null;
+    if (start != null && end != null) {
+      return '$start–$end (第${c.startPeriod}–${c.endPeriod}节)';
     }
-    return '';
+    return '第${c.startPeriod}–${c.endPeriod}节';
   }
 }
 
@@ -714,7 +1268,8 @@ class _UpcomingTasksPanel extends StatelessWidget {
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
     final subjectMap = {for (final s in subjects) s.subject.id: s.subject};
-    final pendingCount = tasks.where((t) => !t.isDone).length;
+    final pending = tasks.where((t) => !t.isDone).toList();
+    final done = tasks.where((t) => t.isDone).toList();
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -722,7 +1277,7 @@ class _UpcomingTasksPanel extends StatelessWidget {
         Row(
           children: [
             Text(
-              'DDL 与考试倒计时 ($pendingCount 待办)',
+              'DDL 与考试倒计时 (${pending.length} 待办)',
               style: TextStyle(
                 fontSize: 13,
                 fontWeight: FontWeight.w600,
@@ -745,43 +1300,69 @@ class _UpcomingTasksPanel extends StatelessWidget {
               padding: const EdgeInsets.all(Gap.xl),
               child: Column(
                 children: [
-                  Text(
-                    '暂无待办 DDL 或考试',
-                    style: TextStyle(
-                      fontWeight: FontWeight.w600,
-                      color: cs.onSurface,
-                    ),
+                  Icon(
+                    Icons.task_alt_outlined,
+                    size: 32,
+                    color: cs.onSurfaceVariant.withValues(alpha: 0.55),
                   ),
-                  const SizedBox(height: Gap.xs),
+                  const SizedBox(height: Gap.sm),
+                  const Text(
+                    '近期没有 DDL 或考试倒计时',
+                    style: TextStyle(fontWeight: FontWeight.w600),
+                  ),
+                  const SizedBox(height: 4),
                   Text(
-                    '把作业截止和考试日期记下来，避免临考手忙脚乱',
-                    style: TextStyle(fontSize: 12.5, color: cs.onSurfaceVariant),
+                    '记下实验报告、论文截稿与期中期末考试，系统会按紧急程度自动排序。',
+                    textAlign: TextAlign.center,
+                    style: TextStyle(
+                      fontSize: 12.5,
+                      color: cs.onSurfaceVariant,
+                    ),
                   ),
                 ],
               ),
             ),
           )
-        else
-          for (final task in tasks) ...[
-            Builder(
-              builder: (context) {
-                final subj = task.subjectId != null
-                    ? subjectMap[task.subjectId!]
-                    : null;
-                return TaskEventRowCard(
-                  event: task,
-                  subjectName: subj?.name,
-                  subjectColor: subj != null
-                      ? intToColor(subj.colorValue)
-                      : null,
-                  onToggleDone: () => onToggle(task),
-                  onTap: () => onEdit(task),
-                  onDelete: () => onDelete(task),
-                );
-              },
+        else ...[
+          for (final task in pending) ...[
+            TaskEventRowCard(
+              event: task,
+              subjectName: subjectMap[task.subjectId]?.name,
+              subjectColor: subjectMap[task.subjectId] != null
+                  ? intToColor(subjectMap[task.subjectId]!.colorValue)
+                  : null,
+              onToggleDone: () => onToggle(task),
+              onTap: () => onEdit(task),
+              onDelete: () => onDelete(task),
             ),
             const SizedBox(height: Gap.sm),
           ],
+          if (done.isNotEmpty) ...[
+            const SizedBox(height: Gap.md),
+            Text(
+              '已完成 (${done.length})',
+              style: TextStyle(
+                fontSize: 12,
+                color: cs.onSurfaceVariant,
+                fontFeatures: tabularFigureFeatures,
+              ),
+            ),
+            const SizedBox(height: Gap.xs),
+            for (final task in done.take(8)) ...[
+              TaskEventRowCard(
+                event: task,
+                subjectName: subjectMap[task.subjectId]?.name,
+                subjectColor: subjectMap[task.subjectId] != null
+                    ? intToColor(subjectMap[task.subjectId]!.colorValue)
+                    : null,
+                onToggleDone: () => onToggle(task),
+                onTap: () => onEdit(task),
+                onDelete: () => onDelete(task),
+              ),
+              const SizedBox(height: Gap.sm),
+            ],
+          ],
+        ],
       ],
     );
   }

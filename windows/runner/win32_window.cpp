@@ -16,6 +16,12 @@ namespace {
 #define DWMWA_USE_IMMERSIVE_DARK_MODE 20
 #endif
 
+#ifndef DWMWA_WINDOW_CORNER_PREFERENCE
+#define DWMWA_WINDOW_CORNER_PREFERENCE 33
+#endif
+
+constexpr DWORD kDwmWindowCornerRound = 2;
+
 constexpr const wchar_t kWindowClassName[] = L"FLUTTER_RUNNER_WIN32_WINDOW";
 
 /// Registry key for app theme preference.
@@ -146,6 +152,17 @@ bool Win32Window::Create(const std::wstring& title,
 
   UpdateTheme(window);
 
+  // Enable Windows 11 rounded corners + 1px top DWM frame extension
+  // (keeps native shadow and Aero Snap while removing the white caption bar).
+  const DWORD corner_pref = kDwmWindowCornerRound;
+  DwmSetWindowAttribute(window, DWMWA_WINDOW_CORNER_PREFERENCE, &corner_pref,
+                        sizeof(corner_pref));
+  const MARGINS margins = {0, 0, 1, 0};
+  DwmExtendFrameIntoClientArea(window, &margins);
+  SetWindowPos(window, nullptr, 0, 0, 0, 0,
+               SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER |
+                   SWP_NOACTIVATE);
+
   return OnCreate();
 }
 
@@ -179,6 +196,44 @@ Win32Window::MessageHandler(HWND hwnd,
                             WPARAM const wparam,
                             LPARAM const lparam) noexcept {
   switch (message) {
+    case WM_NCCALCSIZE: {
+      if (wparam == TRUE) {
+        auto* params = reinterpret_cast<NCCALCSIZE_PARAMS*>(lparam);
+        if (IsZoomed(hwnd)) {
+          // Align maximized bounds strictly to the monitor work area.
+          HMONITOR monitor =
+              MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+          MONITORINFO mi{};
+          mi.cbSize = sizeof(mi);
+          if (GetMonitorInfo(monitor, &mi)) {
+            params->rgrc[0] = mi.rcWork;
+          }
+        } else {
+          // Keep native left/right/bottom resize borders while removing top caption.
+          const int border_x = GetSystemMetrics(SM_CXFRAME) +
+                               GetSystemMetrics(SM_CXPADDEDBORDER);
+          const int border_y = GetSystemMetrics(SM_CYFRAME) +
+                               GetSystemMetrics(SM_CXPADDEDBORDER);
+          params->rgrc[0].left += border_x;
+          params->rgrc[0].right -= border_x;
+          params->rgrc[0].bottom -= border_y;
+        }
+        return 0;
+      }
+      break;
+    }
+
+    case WM_GETMINMAXINFO: {
+      auto* mmi = reinterpret_cast<MINMAXINFO*>(lparam);
+      HMONITOR monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+      UINT dpi = FlutterDesktopGetDpiForMonitor(monitor);
+      double scale_factor = dpi / 96.0;
+      // Allow narrowing down to 380px to preview mobile layout live on Windows.
+      mmi->ptMinTrackSize.x = Scale(380, scale_factor);
+      mmi->ptMinTrackSize.y = Scale(540, scale_factor);
+      return 0;
+    }
+
     case WM_DESTROY:
       window_handle_ = nullptr;
       Destroy();
@@ -281,8 +336,13 @@ void Win32Window::UpdateTheme(HWND const window) {
                                &light_mode_size);
 
   if (result == ERROR_SUCCESS) {
-    BOOL enable_dark_mode = light_mode == 0;
-    DwmSetWindowAttribute(window, DWMWA_USE_IMMERSIVE_DARK_MODE,
-                          &enable_dark_mode, sizeof(enable_dark_mode));
+    SetDarkMode(window, light_mode == 0);
   }
+}
+
+void Win32Window::SetDarkMode(HWND const window, bool dark_mode) {
+  if (!window) return;
+  BOOL enable_dark_mode = dark_mode ? TRUE : FALSE;
+  DwmSetWindowAttribute(window, DWMWA_USE_IMMERSIVE_DARK_MODE,
+                        &enable_dark_mode, sizeof(enable_dark_mode));
 }

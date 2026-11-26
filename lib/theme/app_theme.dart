@@ -34,11 +34,13 @@ abstract class AppMotion {
 
 // ── 课程表专用尺寸 ──────────────────────────────────
 abstract class ScheduleDim {
-  static const double periodHeight = 72;
-  static const double timeColumnWidth = 48;
-  static const double dayHeaderHeight = 48;
-  static const double weekChipWidth = 42;
-  static const double courseCardRadius = 8;
+  static const double periodHeight = 64;
+  static const double timeColumnWidth = 52;
+  static const double dayHeaderHeight = 46;
+  static const double weekChipWidth = 40;
+  static const double courseCardRadius = 6;
+  static const double desktopToolbarHeight = 44;
+  static const double desktopSidebarWidth = 220;
 }
 
 /// 语义扩展色板：专门服务工作台（侧栏底、暖纸卡片、DDL 紧急红、考试琥珀、完成绿）。
@@ -163,11 +165,22 @@ ThemeData buildLightTheme(Color seed) {
   return _buildTheme(warmCs, WorkspaceColors.light);
 }
 
-/// 构建深色主题（低饱和暖炭墨）
+/// 构建深色主题（低饱和暖炭墨 — 复刻 Claude / Linear 深色质感）
 ThemeData buildDarkTheme(Color seed) {
   final cs = ColorScheme.fromSeed(seedColor: seed, brightness: Brightness.dark);
+  final isDefaultTerracotta = seed.toARGB32() == 0xFFC6613F;
 
   final warmCs = cs.copyWith(
+    primary: isDefaultTerracotta ? const Color(0xFFD97757) : cs.primary,
+    onPrimary: isDefaultTerracotta ? Colors.white : cs.onPrimary,
+    primaryContainer: isDefaultTerracotta
+        ? const Color(0xFF47281E)
+        : cs.primaryContainer,
+    onPrimaryContainer: isDefaultTerracotta
+        ? const Color(0xFFF6D5C8)
+        : cs.onPrimaryContainer,
+    secondaryContainer: const Color(0xFF282724),
+    onSecondaryContainer: const Color(0xFFECEAE4),
     surface: const Color(0xFF141413),
     surfaceContainerLowest: const Color(0xFF10100F),
     surfaceContainerLow: const Color(0xFF1C1C1A),
@@ -184,11 +197,26 @@ ThemeData buildDarkTheme(Color seed) {
 }
 
 ThemeData _buildTheme(ColorScheme cs, WorkspaceColors ws) {
+  final baseTextTheme = ThemeData(brightness: cs.brightness).textTheme.apply(
+    bodyColor: cs.onSurface,
+    displayColor: cs.onSurface,
+    fontFamilyFallback: const [
+      'Microsoft YaHei UI',
+      'PingFang SC',
+      'Noto Sans CJK SC',
+      'Segoe UI',
+    ],
+  );
+
   return ThemeData(
     useMaterial3: true,
     colorScheme: cs,
     brightness: cs.brightness,
+    visualDensity: VisualDensity.adaptivePlatformDensity,
+    textTheme: baseTextTheme,
     scaffoldBackgroundColor: cs.surface,
+    hoverColor: cs.onSurface.withValues(alpha: 0.045),
+    splashFactory: InkSparkle.splashFactory,
     extensions: [ws],
 
     // ── AppBar ──
@@ -199,11 +227,12 @@ ThemeData _buildTheme(ColorScheme cs, WorkspaceColors ws) {
       surfaceTintColor: Colors.transparent,
       backgroundColor: cs.surface,
       foregroundColor: cs.onSurface,
+      toolbarHeight: 50,
       titleTextStyle: TextStyle(
-        fontSize: 18,
+        fontSize: 16,
         fontWeight: FontWeight.w600,
         color: cs.onSurface,
-        letterSpacing: -0.3,
+        letterSpacing: -0.2,
       ),
     ),
 
@@ -213,7 +242,7 @@ ThemeData _buildTheme(ColorScheme cs, WorkspaceColors ws) {
       surfaceTintColor: Colors.transparent,
       color: ws.cardBg,
       shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(AppRadius.md),
+        borderRadius: BorderRadius.circular(10),
         side: BorderSide(color: ws.subtleBorder, width: 0.75),
       ),
       margin: EdgeInsets.zero,
@@ -326,10 +355,31 @@ ThemeData _buildTheme(ColorScheme cs, WorkspaceColors ws) {
     filledButtonTheme: FilledButtonThemeData(
       style: FilledButton.styleFrom(
         elevation: 0,
-        padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 12),
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(AppRadius.sm),
-        ),
+        minimumSize: const Size(0, 34),
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+        textStyle: const TextStyle(fontSize: 13, fontWeight: FontWeight.w500),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(7)),
+      ),
+    ),
+
+    // ── OutlinedButton ──
+    outlinedButtonTheme: OutlinedButtonThemeData(
+      style: OutlinedButton.styleFrom(
+        minimumSize: const Size(0, 34),
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+        side: BorderSide(color: ws.subtleBorder, width: 0.75),
+        textStyle: const TextStyle(fontSize: 13, fontWeight: FontWeight.w500),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(7)),
+      ),
+    ),
+
+    // ── TextButton ──
+    textButtonTheme: TextButtonThemeData(
+      style: TextButton.styleFrom(
+        minimumSize: const Size(0, 32),
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+        textStyle: const TextStyle(fontSize: 13, fontWeight: FontWeight.w500),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(7)),
       ),
     ),
 

@@ -14,7 +14,7 @@ import 'theme/app_theme.dart';
 import 'utils/constants.dart';
 import 'pages/home_page.dart';
 
-void main() async {
+Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
 
   // Windows 需要初始化 sqflite_common_ffi

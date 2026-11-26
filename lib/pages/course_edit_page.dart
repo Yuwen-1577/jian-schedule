@@ -4,6 +4,7 @@ import 'package:uuid/uuid.dart';
 import '../models/course.dart';
 import '../providers/schedule_provider.dart';
 import '../theme/app_theme.dart';
+import '../theme/responsive.dart';
 import '../utils/constants.dart';
 import '../widgets/color_picker.dart';
 
@@ -28,6 +29,26 @@ class CourseEditBottomSheet extends StatefulWidget {
     int? startPeriod,
     int? duration,
   }) {
+    final wide = isDesktopLayout(MediaQuery.sizeOf(context).width);
+    final editor = CourseEditBottomSheet(
+      initialCourse: course,
+      initialDay: day,
+      initialStartPeriod: startPeriod,
+      initialDuration: duration,
+    );
+    if (wide) {
+      return showDialog<void>(
+        context: context,
+        barrierDismissible: false,
+        builder: (_) => Dialog(
+          clipBehavior: Clip.antiAlias,
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 520, maxHeight: 680),
+            child: editor,
+          ),
+        ),
+      );
+    }
     return showModalBottomSheet(
       context: context,
       isScrollControlled: true,
@@ -38,12 +59,7 @@ class CourseEditBottomSheet extends StatefulWidget {
         padding: EdgeInsets.only(
           bottom: MediaQuery.of(context).viewInsets.bottom,
         ),
-        child: CourseEditBottomSheet(
-          initialCourse: course,
-          initialDay: day,
-          initialStartPeriod: startPeriod,
-          initialDuration: duration,
-        ),
+        child: editor,
       ),
     );
   }
@@ -521,18 +537,20 @@ class _CourseEditBottomSheetState extends State<CourseEditBottomSheet> {
     final cs = Theme.of(context).colorScheme;
     final isEditing = widget.initialCourse != null;
 
+    final wide = isDesktopLayout(MediaQuery.sizeOf(context).width);
+    final wsColors = WorkspaceColors.of(context);
     return PopScope(
       canPop: _allowPop,
       onPopInvokedWithResult: (didPop, result) {
         if (!didPop) _attemptClose();
       },
       child: Container(
-        padding: const EdgeInsets.all(Gap.xl),
+        padding: EdgeInsets.all(wide ? Gap.lg : Gap.xl),
         decoration: BoxDecoration(
-          color: cs.surfaceContainerLow,
-          borderRadius: const BorderRadius.vertical(
-            top: Radius.circular(AppRadius.lg),
-          ),
+          color: wide ? wsColors.cardBg : cs.surfaceContainerLow,
+          borderRadius: wide
+              ? BorderRadius.circular(AppRadius.md)
+              : const BorderRadius.vertical(top: Radius.circular(AppRadius.lg)),
         ),
         child: Form(
           key: _formKey,

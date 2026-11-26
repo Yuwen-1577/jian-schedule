@@ -2,6 +2,7 @@ import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 
 import '../providers/schedule_provider.dart';
+import '../widgets/app_toast.dart';
 import 'wakeup_bin_parser.dart';
 
 /// WakeUp `.bin` 课表导入交互助手。
@@ -30,13 +31,10 @@ class WakeupBinImportHelper {
       final semester = await provider.importWakeupBin(result);
       if (!context.mounted) return;
 
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(
-            '已新建学期「${semester.name}」：${result.subjects.length} 门课程，'
-            '${result.slots.length} 条排课',
-          ),
-        ),
+      AppToast.show(
+        context,
+        '已新建学期「${semester.name}」：${result.subjects.length} 门课程，'
+        '${result.slots.length} 条排课',
       );
     } on WakeupBinParseException catch (e) {
       if (!context.mounted) return;
@@ -147,8 +145,6 @@ class WakeupBinImportHelper {
   }
 
   static void _showError(BuildContext context, String message) {
-    ScaffoldMessenger.of(
-      context,
-    ).showSnackBar(SnackBar(content: Text(message)));
+    AppToast.show(context, message, isError: true);
   }
 }

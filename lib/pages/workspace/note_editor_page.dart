@@ -1,8 +1,10 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import '../../models/workspace/course_note.dart';
 import '../../theme/app_theme.dart';
 import '../../theme/responsive.dart';
+import '../../widgets/desktop_window_bar.dart';
 
 /// 轻量课程 Markdown 速记编辑器与阅读视图（纯 Flutter 零重依赖）。
 class NoteEditorPage extends StatefulWidget {
@@ -79,6 +81,157 @@ class _NoteEditorPageState extends State<NoteEditorPage> {
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
     final ws = WorkspaceColors.of(context);
+    final desktop = isDesktopLayout(MediaQuery.sizeOf(context).width);
+
+    // Windows 横屏：左右实时分栏（左编辑 / 右 Markdown 即时预览 + Ctrl+S 快捷键）
+    if (desktop) {
+      return CallbackShortcuts(
+        bindings: {
+          const SingleActivator(LogicalKeyboardKey.keyS, control: true):
+              _saveAndClose,
+        },
+        child: Scaffold(
+          body: Column(
+            children: [
+              DesktopHeaderBar(
+                leading: [
+                  TextButton.icon(
+                    onPressed: () => Navigator.of(context).pop(),
+                    icon: const Icon(Icons.arrow_back, size: 15),
+                    label: Text(widget.subjectName),
+                  ),
+                  Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 6),
+                    child: Text(
+                      '/',
+                      style: TextStyle(
+                        color: cs.onSurfaceVariant.withValues(alpha: 0.5),
+                      ),
+                    ),
+                  ),
+                  const Text(
+                    'Markdown 速记工作台',
+                    style: TextStyle(
+                      fontSize: 13.5,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ],
+                trailing: [
+                  IconButton(
+                    tooltip: _isPinned ? '取消置顶' : '置顶到课程顶部',
+                    visualDensity: VisualDensity.compact,
+                    iconSize: 18,
+                    icon: Icon(
+                      _isPinned ? Icons.push_pin : Icons.push_pin_outlined,
+                      color: _isPinned ? cs.primary : cs.onSurfaceVariant,
+                    ),
+                    onPressed: () => setState(() => _isPinned = !_isPinned),
+                  ),
+                  const SizedBox(width: Gap.xs),
+                  SizedBox(
+                    height: 28,
+                    child: FilledButton(
+                      onPressed: _saveAndClose,
+                      child: const Text('保存 (Ctrl+S)'),
+                    ),
+                  ),
+                ],
+              ),
+              Expanded(
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    // 左栏：源码编辑
+                    Expanded(
+                      child: Padding(
+                        padding: const EdgeInsets.fromLTRB(28, 22, 24, 24),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [
+                            TextField(
+                              controller: _titleController,
+                              onChanged: (_) => setState(() {}),
+                              style: const TextStyle(
+                                fontSize: 20,
+                                fontWeight: FontWeight.w700,
+                                letterSpacing: -0.3,
+                              ),
+                              decoration: const InputDecoration(
+                                hintText: '标题（例如：第 3 章重点 / 期末提纲）',
+                                border: InputBorder.none,
+                                enabledBorder: InputBorder.none,
+                                focusedBorder: InputBorder.none,
+                                filled: false,
+                                contentPadding: EdgeInsets.zero,
+                              ),
+                            ),
+                            Divider(color: ws.subtleBorder),
+                            const SizedBox(height: Gap.sm),
+                            Expanded(
+                              child: TextField(
+                                controller: _bodyController,
+                                onChanged: (_) => setState(() {}),
+                                maxLines: null,
+                                expands: true,
+                                textAlignVertical: TextAlignVertical.top,
+                                style: const TextStyle(
+                                  fontSize: 14,
+                                  height: 1.7,
+                                ),
+                                decoration: const InputDecoration(
+                                  hintText:
+                                      '支持 Markdown 语法：\n'
+                                      '# 一级标题 / ## 二级标题\n'
+                                      '- 要点列表\n'
+                                      '> 引用重点\n'
+                                      '**加粗重点** 与 `行内代码`',
+                                  border: InputBorder.none,
+                                  enabledBorder: InputBorder.none,
+                                  focusedBorder: InputBorder.none,
+                                  filled: false,
+                                  contentPadding: EdgeInsets.zero,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                    VerticalDivider(width: 1, color: ws.subtleBorder),
+                    // 右栏：实时渲染预览
+                    Expanded(
+                      child: Container(
+                        color: ws.cardBg,
+                        padding: const EdgeInsets.fromLTRB(28, 22, 28, 24),
+                        child:
+                            _titleController.text.trim().isEmpty &&
+                                _bodyController.text.trim().isEmpty
+                            ? Center(
+                                child: Text(
+                                  '实时预览区 · 在左侧输入 Markdown 即时渲染',
+                                  style: TextStyle(
+                                    fontSize: 13,
+                                    color: cs.onSurfaceVariant.withValues(
+                                      alpha: 0.65,
+                                    ),
+                                  ),
+                                ),
+                              )
+                            : _MarkdownPreview(
+                                title: _titleController.text.trim(),
+                                markdown: _bodyController.text,
+                              ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
 
     return Scaffold(
       appBar: AppBar(

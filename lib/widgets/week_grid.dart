@@ -6,7 +6,8 @@ import '../providers/schedule_provider.dart';
 import '../providers/settings_provider.dart';
 import '../theme/app_theme.dart';
 import '../utils/constants.dart';
-import '../pages/course_edit_page.dart'; // Contains CourseEditBottomSheet
+import '../utils/time_utils.dart';
+import '../pages/course_edit_page.dart';
 import '../pages/course_detail_sheet.dart';
 import '../pages/time_setting_page.dart';
 import 'course_card.dart';
@@ -14,8 +15,15 @@ import 'time_column.dart';
 
 class WeekGrid extends StatelessWidget {
   final int week;
+  final String? selectedCourseId;
+  final ValueChanged<Course>? onSelectCourse;
 
-  const WeekGrid({super.key, required this.week});
+  const WeekGrid({
+    super.key,
+    required this.week,
+    this.selectedCourseId,
+    this.onSelectCourse,
+  });
 
   @override
   Widget build(BuildContext context) {
@@ -54,6 +62,7 @@ class WeekGrid extends StatelessWidget {
               160.0,
               double.infinity,
             );
+        final desktopDensity = availWidth >= 520;
         return Column(
           children: [
             // 固定的顶部表头
@@ -61,7 +70,11 @@ class WeekGrid extends StatelessWidget {
               children: [
                 _CornerHeader(month: month),
                 Expanded(
-                  child: _DayHeader(days: days, monday: monday),
+                  child: _DayHeader(
+                    days: days,
+                    monday: monday,
+                    desktopDensity: desktopDensity,
+                  ),
                 ),
               ],
             ),
@@ -81,11 +94,14 @@ class WeekGrid extends StatelessWidget {
                               height: periodHeight * timeSlots.length,
                               child: _GridBody(
                                 week: week,
+                                monday: monday,
                                 days: days,
                                 timeSlots: timeSlots,
                                 periodHeight: periodHeight,
                                 availWidth: availWidth,
                                 provider: provider,
+                                selectedCourseId: selectedCourseId,
+                                onSelectCourse: onSelectCourse,
                               ),
                             ),
                           ),
@@ -96,7 +112,7 @@ class WeekGrid extends StatelessWidget {
                       icon: Icons.event_available_outlined,
                       title: '第$week周还没有课程',
                       message: provider.courses.isEmpty
-                          ? '添加第一门课程，或从 WakeUp 导出文件 (.bin)、AI 识图导入课表。'
+                          ? '点击上方新建课程，或从 WakeUp 导出文件 (.bin)、AI 识图导入课表。'
                           : '这一周暂时空闲，可以切换周次或添加临时课程。',
                       actionLabel: '添加课程',
                       onAction: () => CourseEditBottomSheet.show(context),
@@ -116,22 +132,25 @@ class _CornerHeader extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
+    final ws = WorkspaceColors.of(context);
     return Container(
       width: ScheduleDim.timeColumnWidth,
       height: ScheduleDim.dayHeaderHeight,
       decoration: BoxDecoration(
-        color: cs.surfaceContainerHighest,
+        color: cs.surface,
         border: Border(
-          bottom: BorderSide(color: cs.outlineVariant, width: 0.5),
+          right: BorderSide(color: ws.subtleBorder, width: 0.75),
+          bottom: BorderSide(color: ws.subtleBorder, width: 0.75),
         ),
       ),
       alignment: Alignment.center,
       child: Text(
         '$month月',
         style: TextStyle(
-          fontSize: 12,
+          fontSize: 11.5,
           fontWeight: FontWeight.w600,
           color: cs.onSurfaceVariant,
+          fontFeatures: tabularFigureFeatures,
         ),
       ),
     );
@@ -141,26 +160,32 @@ class _CornerHeader extends StatelessWidget {
 class _DayHeader extends StatelessWidget {
   final int days;
   final DateTime monday;
-  const _DayHeader({required this.days, required this.monday});
+  final bool desktopDensity;
+
+  const _DayHeader({
+    required this.days,
+    required this.monday,
+    required this.desktopDensity,
+  });
 
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
+    final ws = WorkspaceColors.of(context);
     final now = DateTime.now();
     final today = DateTime(now.year, now.month, now.day);
 
     return Container(
       height: ScheduleDim.dayHeaderHeight,
       decoration: BoxDecoration(
-        color: cs.surfaceContainerHighest,
-        border: Border(
-          bottom: BorderSide(color: cs.outlineVariant, width: 0.5),
-        ),
+        color: cs.surface,
+        border: Border(bottom: BorderSide(color: ws.subtleBorder, width: 0.75)),
       ),
       child: Row(
         children: List.generate(days, (i) {
           final date = monday.add(Duration(days: i));
           final isToday = date == today;
+          final isWeekend = i >= 5;
           return Expanded(
             child: Semantics(
               header: true,
@@ -168,33 +193,98 @@ class _DayHeader extends StatelessWidget {
                   '${date.month}月${date.day}日，${weekdayNames[i]}${isToday ? '，今天' : ''}',
               child: Container(
                 alignment: Alignment.center,
-                decoration: isToday
-                    ? BoxDecoration(
-                        color: cs.primaryContainer,
-                        borderRadius: BorderRadius.circular(AppRadius.sm),
-                      )
-                    : null,
-                child: Column(
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  children: [
-                    Text(
-                      weekdayShortNames[i],
-                      style: TextStyle(
-                        fontSize: 11,
-                        fontWeight: FontWeight.w500,
-                        color: isToday ? cs.primary : cs.onSurfaceVariant,
-                      ),
-                    ),
-                    Text(
-                      '${date.day}',
-                      style: TextStyle(
-                        fontSize: 13,
-                        fontWeight: isToday ? FontWeight.w700 : FontWeight.w500,
-                        color: isToday ? cs.primary : cs.onSurface,
-                      ),
-                    ),
-                  ],
+                decoration: BoxDecoration(
+                  color: isToday
+                      ? cs.primary.withValues(alpha: 0.04)
+                      : (isWeekend
+                            ? cs.onSurface.withValues(alpha: 0.014)
+                            : Colors.transparent),
+                  border: i < days - 1
+                      ? Border(
+                          right: BorderSide(
+                            color: ws.subtleBorder.withValues(alpha: 0.7),
+                            width: 0.75,
+                          ),
+                        )
+                      : null,
                 ),
+                child: desktopDensity
+                    // 桌面端 Notion Calendar 单行日期表头：周四 [27]
+                    ? Row(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: [
+                          Text(
+                            weekdayNames[i],
+                            style: TextStyle(
+                              fontSize: 12,
+                              fontWeight: isToday
+                                  ? FontWeight.w600
+                                  : FontWeight.w500,
+                              color: isToday ? cs.primary : cs.onSurfaceVariant,
+                            ),
+                          ),
+                          const SizedBox(width: 6),
+                          Container(
+                            width: 24,
+                            height: 24,
+                            alignment: Alignment.center,
+                            decoration: isToday
+                                ? BoxDecoration(
+                                    color: cs.primary,
+                                    shape: BoxShape.circle,
+                                  )
+                                : null,
+                            child: Text(
+                              '${date.day}',
+                              style: TextStyle(
+                                fontSize: 12.5,
+                                fontWeight: isToday
+                                    ? FontWeight.w700
+                                    : FontWeight.w500,
+                                color: isToday ? cs.onPrimary : cs.onSurface,
+                                fontFeatures: tabularFigureFeatures,
+                              ),
+                            ),
+                          ),
+                        ],
+                      )
+                    // 手机端双行紧凑表头
+                    : Column(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: [
+                          Text(
+                            weekdayShortNames[i],
+                            style: TextStyle(
+                              fontSize: 11,
+                              fontWeight: FontWeight.w500,
+                              color: isToday ? cs.primary : cs.onSurfaceVariant,
+                            ),
+                          ),
+                          const SizedBox(height: 1),
+                          Container(
+                            width: 22,
+                            height: 22,
+                            alignment: Alignment.center,
+                            decoration: isToday
+                                ? BoxDecoration(
+                                    color: cs.primary,
+                                    shape: BoxShape.circle,
+                                  )
+                                : null,
+                            child: Text(
+                              '${date.day}',
+                              style: TextStyle(
+                                fontSize: 12.5,
+                                fontWeight: isToday
+                                    ? FontWeight.w700
+                                    : FontWeight.w500,
+                                color: isToday ? cs.onPrimary : cs.onSurface,
+                                fontFeatures: tabularFigureFeatures,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
               ),
             ),
           );
@@ -224,32 +314,36 @@ class _EmptyGridState extends StatelessWidget {
     final cs = Theme.of(context).colorScheme;
     return Center(
       child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 320),
+        constraints: const BoxConstraints(maxWidth: 340),
         child: Padding(
           padding: const EdgeInsets.all(Gap.xl),
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
-              Icon(icon, size: 48, color: cs.primary),
+              Icon(icon, size: 36, color: cs.primary.withValues(alpha: 0.75)),
               const SizedBox(height: Gap.md),
               Text(
                 title,
                 textAlign: TextAlign.center,
                 style: const TextStyle(
-                  fontSize: 18,
+                  fontSize: 16,
                   fontWeight: FontWeight.w600,
                 ),
               ),
-              const SizedBox(height: Gap.sm),
+              const SizedBox(height: Gap.xs),
               Text(
                 message,
                 textAlign: TextAlign.center,
-                style: TextStyle(color: cs.onSurfaceVariant, height: 1.5),
+                style: TextStyle(
+                  fontSize: 13,
+                  color: cs.onSurfaceVariant,
+                  height: 1.5,
+                ),
               ),
               const SizedBox(height: Gap.lg),
               FilledButton.icon(
                 onPressed: onAction,
-                icon: const Icon(Icons.add),
+                icon: const Icon(Icons.add, size: 17),
                 label: Text(actionLabel),
               ),
             ],
@@ -262,19 +356,25 @@ class _EmptyGridState extends StatelessWidget {
 
 class _GridBody extends StatefulWidget {
   final int week;
+  final DateTime monday;
   final int days;
   final List<TimeSlot> timeSlots;
   final double periodHeight;
   final double availWidth;
   final ScheduleProvider provider;
+  final String? selectedCourseId;
+  final ValueChanged<Course>? onSelectCourse;
 
   const _GridBody({
     required this.week,
+    required this.monday,
     required this.days,
     required this.timeSlots,
     required this.periodHeight,
     required this.availWidth,
     required this.provider,
+    this.selectedCourseId,
+    this.onSelectCourse,
   });
 
   @override
@@ -286,18 +386,80 @@ class _GridBodyState extends State<_GridBody> {
   int? _dragStartPeriod;
   int? _dragEndPeriod;
 
+  /// 计算当前时刻在当日列中的纵坐标（若正在本周且处于课表时间范围内）。
+  (int dayIndex, double yOffset)? _computeNowLine() {
+    final now = DateTime.now();
+    final today = DateTime(now.year, now.month, now.day);
+    final diff = today.difference(widget.monday).inDays;
+    if (diff < 0 || diff >= widget.days) return null;
+
+    final nowMin = now.hour * 60 + now.minute;
+    for (int i = 0; i < widget.timeSlots.length; i++) {
+      final slot = widget.timeSlots[i];
+      final start = TimeUtils.parseMinutes(slot.startTime);
+      final end = TimeUtils.parseMinutes(slot.endTime);
+      if (end <= start) continue;
+      if (nowMin >= start && nowMin <= end) {
+        final fraction = (nowMin - start) / (end - start);
+        return (diff, (i + fraction) * widget.periodHeight);
+      }
+      if (i + 1 < widget.timeSlots.length) {
+        final nextStart = TimeUtils.parseMinutes(
+          widget.timeSlots[i + 1].startTime,
+        );
+        if (nowMin > end && nowMin < nextStart) {
+          return (diff, (i + 1) * widget.periodHeight);
+        }
+      }
+    }
+    return null;
+  }
+
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
+    final ws = WorkspaceColors.of(context);
     final totalHeight = widget.periodHeight * widget.timeSlots.length;
     final colWidth = widget.availWidth / widget.days;
-    final borderColor = cs.outlineVariant;
+    final now = DateTime.now();
+    final today = DateTime(now.year, now.month, now.day);
+    final nowLine = _computeNowLine();
 
     return SizedBox(
       height: totalHeight,
       child: Stack(
         children: [
-          // 水平网格线
+          // 列底色（今日淡暖高亮 + 周末微灰）+ 垂直日分隔线
+          Positioned.fill(
+            child: Row(
+              children: List.generate(widget.days, (col) {
+                final date = widget.monday.add(Duration(days: col));
+                final isToday = date == today;
+                final isWeekend = col >= 5;
+                return Expanded(
+                  child: Container(
+                    decoration: BoxDecoration(
+                      color: isToday
+                          ? cs.primary.withValues(alpha: 0.028)
+                          : (isWeekend
+                                ? cs.onSurface.withValues(alpha: 0.014)
+                                : Colors.transparent),
+                      border: col < widget.days - 1
+                          ? Border(
+                              right: BorderSide(
+                                color: ws.subtleBorder.withValues(alpha: 0.6),
+                                width: 0.75,
+                              ),
+                            )
+                          : null,
+                    ),
+                  ),
+                );
+              }),
+            ),
+          ),
+
+          // 水平节次网格线
           ...List.generate(widget.timeSlots.length, (row) {
             return Positioned(
               top: row * widget.periodHeight,
@@ -308,7 +470,7 @@ class _GridBodyState extends State<_GridBody> {
                 decoration: BoxDecoration(
                   border: Border(
                     bottom: BorderSide(
-                      color: borderColor.withValues(alpha: 0.3),
+                      color: ws.subtleBorder.withValues(alpha: 0.55),
                       width: 0.5,
                     ),
                   ),
@@ -317,7 +479,7 @@ class _GridBodyState extends State<_GridBody> {
             );
           }),
 
-          // 铺满网格用于接收拖拽事件 (创建新课程 或 接收卡片拖放)
+          // 铺满网格用于接收拖拽（触屏长按框选 + 桌面双击空白格快速新建）
           Positioned.fill(
             child: Row(
               children: List.generate(widget.days, (col) {
@@ -329,7 +491,6 @@ class _GridBodyState extends State<_GridBody> {
                       final RenderBox box =
                           context.findRenderObject() as RenderBox;
                       final localOffset = box.globalToLocal(details.offset);
-                      // Adjust dy to map to period
                       final droppedStartPeriod =
                           (localOffset.dy / widget.periodHeight).floor() + 1;
                       final course = details.data;
@@ -383,6 +544,24 @@ class _GridBodyState extends State<_GridBody> {
                     builder: (context, candidateData, rejectedData) {
                       return GestureDetector(
                         behavior: HitTestBehavior.opaque,
+                        onDoubleTapDown: (details) {
+                          final period =
+                              (details.localPosition.dy / widget.periodHeight)
+                                  .floor() +
+                              1;
+                          final clamped = period.clamp(
+                            1,
+                            widget.timeSlots.length,
+                          );
+                          final duration =
+                              clamped + 1 <= widget.timeSlots.length ? 2 : 1;
+                          CourseEditBottomSheet.show(
+                            context,
+                            day: d,
+                            startPeriod: clamped,
+                            duration: duration,
+                          );
+                        },
                         onLongPressStart: (details) {
                           setState(() {
                             _dragDay = d;
@@ -497,10 +676,8 @@ class _GridBodyState extends State<_GridBody> {
                                     widget.periodHeight,
                                 child: Container(
                                   decoration: BoxDecoration(
-                                    color: cs.primary.withValues(alpha: 0.2),
-                                    borderRadius: BorderRadius.circular(
-                                      AppRadius.sm,
-                                    ),
+                                    color: cs.primary.withValues(alpha: 0.16),
+                                    borderRadius: BorderRadius.circular(6),
                                     border: Border.all(
                                       color: cs.primary.withValues(alpha: 0.5),
                                     ),
@@ -519,6 +696,29 @@ class _GridBodyState extends State<_GridBody> {
 
           // 课程卡片 (分组渲染，支持横滑切牌)
           ..._buildCourseCards(context, colWidth),
+
+          // 实时当前时间指示线（仅在本周的今日列显示）
+          if (nowLine != null)
+            Positioned(
+              left: nowLine.$1 * colWidth - 3,
+              top: (nowLine.$2 - 3.5).clamp(0.0, totalHeight - 7),
+              width: colWidth + 3,
+              child: IgnorePointer(
+                child: Row(
+                  children: [
+                    Container(
+                      width: 7,
+                      height: 7,
+                      decoration: BoxDecoration(
+                        color: cs.primary,
+                        shape: BoxShape.circle,
+                      ),
+                    ),
+                    Expanded(child: Container(height: 1.5, color: cs.primary)),
+                  ],
+                ),
+              ),
+            ),
         ],
       ),
     );
@@ -546,6 +746,8 @@ class _GridBodyState extends State<_GridBody> {
               colWidth: colWidth,
               periodHeight: widget.periodHeight,
               parentContext: context,
+              selectedCourseId: widget.selectedCourseId,
+              onSelectCourse: widget.onSelectCourse,
             ),
           ),
         );
@@ -590,12 +792,16 @@ class _StackedCourseGroup extends StatefulWidget {
   final double colWidth;
   final double periodHeight;
   final BuildContext parentContext;
+  final String? selectedCourseId;
+  final ValueChanged<Course>? onSelectCourse;
 
   const _StackedCourseGroup({
     required this.group,
     required this.colWidth,
     required this.periodHeight,
     required this.parentContext,
+    this.selectedCourseId,
+    this.onSelectCourse,
   });
 
   @override
@@ -617,14 +823,12 @@ class _StackedCourseGroupState extends State<_StackedCourseGroup> {
   Widget build(BuildContext context) {
     final sorted = List<CoursePlacement>.from(widget.group);
     final topP = sorted.removeAt(_topIndex);
-    sorted.add(
-      topP,
-    ); // Put top element at the end of the list so it renders last (on top)
+    sorted.add(topP);
 
     final width = widget.colWidth - 4.0;
     final animationDuration = MediaQuery.disableAnimationsOf(context)
         ? Duration.zero
-        : const Duration(milliseconds: 220);
+        : const Duration(milliseconds: 200);
 
     return GestureDetector(
       behavior: HitTestBehavior.deferToChild,
@@ -669,10 +873,13 @@ class _StackedCourseGroupState extends State<_StackedCourseGroup> {
                   course: p.course,
                   width: width,
                   height: height,
+                  selected: widget.selectedCourseId == p.course.id,
                   stackCount: isTop ? widget.group.length : null,
                   onTap: () {
                     if (!isTop) {
                       setState(() => _topIndex = widget.group.indexOf(p));
+                    } else if (widget.onSelectCourse != null) {
+                      widget.onSelectCourse!(p.course);
                     } else {
                       CourseDetailBottomSheet.show(
                         widget.parentContext,

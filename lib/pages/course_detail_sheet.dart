@@ -5,6 +5,7 @@ import '../models/course.dart';
 import '../providers/schedule_provider.dart';
 import '../providers/workspace_provider.dart';
 import '../theme/app_theme.dart';
+import '../theme/responsive.dart';
 
 import 'course_edit_page.dart';
 import 'workspace/subject_space_view.dart';
@@ -19,6 +20,19 @@ class CourseDetailBottomSheet extends StatefulWidget {
       _CourseDetailBottomSheetState();
 
   static Future<void> show(BuildContext context, {required Course course}) {
+    final wide = isDesktopLayout(MediaQuery.sizeOf(context).width);
+    if (wide) {
+      return showDialog<void>(
+        context: context,
+        builder: (_) => Dialog(
+          clipBehavior: Clip.antiAlias,
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 420),
+            child: CourseDetailBottomSheet(course: course),
+          ),
+        ),
+      );
+    }
     return showModalBottomSheet(
       context: context,
       isScrollControlled: true,
@@ -124,13 +138,19 @@ class _CourseDetailBottomSheetState extends State<CourseDetailBottomSheet> {
       timeStr = ' $start-$end';
     }
 
+    final wide = isDesktopLayout(MediaQuery.sizeOf(context).width);
     return Container(
-      padding: const EdgeInsets.fromLTRB(Gap.xl, Gap.xl, Gap.xl, Gap.xxl * 2),
+      padding: EdgeInsets.fromLTRB(
+        Gap.xl,
+        Gap.xl,
+        Gap.xl,
+        wide ? Gap.xl : Gap.xxl * 2,
+      ),
       decoration: BoxDecoration(
-        color: cs.surfaceContainerLow,
-        borderRadius: const BorderRadius.vertical(
-          top: Radius.circular(AppRadius.lg),
-        ),
+        color: wide ? wsColors.cardBg : cs.surfaceContainerLow,
+        borderRadius: wide
+            ? BorderRadius.circular(AppRadius.md)
+            : const BorderRadius.vertical(top: Radius.circular(AppRadius.lg)),
       ),
       child: Column(
         mainAxisSize: MainAxisSize.min,

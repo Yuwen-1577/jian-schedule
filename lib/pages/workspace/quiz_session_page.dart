@@ -7,6 +7,7 @@ import '../../models/workspace/quiz_question.dart';
 import '../../providers/workspace_provider.dart';
 import '../../theme/app_theme.dart';
 import '../../theme/responsive.dart';
+import '../../widgets/desktop_window_bar.dart';
 
 /// 课程沉浸刷题与问答闪卡页面（支持单选/多选/判断/闪卡 + 章节筛选 + 自动错题本）。
 class QuizSessionPage extends StatefulWidget {
@@ -144,26 +145,78 @@ class _QuizSessionPageState extends State<QuizSessionPage> {
     final chapters = <String>{'全部', ...allQuestions.map((q) => q.chapter)};
     final current = _current;
 
+    final desktop = isDesktopLayout(MediaQuery.sizeOf(context).width);
     return Scaffold(
-      appBar: AppBar(
-        title: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text(
-              widget.subjectName,
-              style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant),
+      appBar: desktop
+          ? null
+          : AppBar(
+              title: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    widget.subjectName,
+                    style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant),
+                  ),
+                  Text(
+                    _wrongOnly ? '错题攻坚' : '题库刷题',
+                    style: const TextStyle(
+                      fontSize: 16,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ],
+              ),
+              actions: [
+                Padding(
+                  padding: const EdgeInsets.only(right: Gap.lg),
+                  child: Row(
+                    children: [
+                      _StatPill(
+                        label: '$_correct',
+                        icon: Icons.check_circle_outline,
+                        color: wsColors.done,
+                        bg: wsColors.doneBg,
+                      ),
+                      const SizedBox(width: Gap.sm),
+                      _StatPill(
+                        label: '$_wrong',
+                        icon: Icons.cancel_outlined,
+                        color: wsColors.urgent,
+                        bg: wsColors.urgentBg,
+                      ),
+                    ],
+                  ),
+                ),
+              ],
             ),
-            Text(
-              _wrongOnly ? '错题攻坚' : '题库刷题',
-              style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
-            ),
-          ],
-        ),
-        actions: [
-          Padding(
-            padding: const EdgeInsets.only(right: Gap.lg),
-            child: Row(
-              children: [
+      body: Column(
+        children: [
+          if (desktop)
+            DesktopHeaderBar(
+              leading: [
+                TextButton.icon(
+                  onPressed: () => Navigator.of(context).pop(),
+                  icon: const Icon(Icons.arrow_back, size: 15),
+                  label: Text(widget.subjectName),
+                ),
+                Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 6),
+                  child: Text(
+                    '/',
+                    style: TextStyle(
+                      color: cs.onSurfaceVariant.withValues(alpha: 0.5),
+                    ),
+                  ),
+                ),
+                Text(
+                  _wrongOnly ? '错题攻坚' : '题库刷题',
+                  style: const TextStyle(
+                    fontSize: 13.5,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ],
+              trailing: [
                 _StatPill(
                   label: '$_correct',
                   icon: Icons.check_circle_outline,
@@ -179,10 +232,8 @@ class _QuizSessionPageState extends State<QuizSessionPage> {
                 ),
               ],
             ),
-          ),
-        ],
-      ),
-      body: ReadableWidth(
+          Expanded(
+            child: ReadableWidth(
         maxWidth: 740,
         padding: const EdgeInsets.all(Gap.xl),
         child: Column(
@@ -288,6 +339,9 @@ class _QuizSessionPageState extends State<QuizSessionPage> {
             ),
           ],
         ),
+            ),
+          ),
+        ],
       ),
     );
   }

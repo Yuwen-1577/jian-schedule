@@ -1,0 +1,1559 @@
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:file_picker/file_picker.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter_colorpicker/flutter_colorpicker.dart';
+import 'package:intl/intl.dart';
+import 'package:package_info_plus/package_info_plus.dart';
+import 'package:provider/provider.dart';
+
+import '../../models/schedule_set.dart';
+import '../../models/time_slot.dart';
+import '../../providers/schedule_provider.dart';
+import '../../providers/settings_provider.dart';
+import '../../services/schedule_backup_file_service.dart';
+import '../../services/wakeup_bin_import_helper.dart';
+import '../../theme/app_theme.dart';
+import '../../utils/constants.dart';
+import '../../utils/time_utils.dart';
+import '../../widgets/app_toast.dart';
+import '../../widgets/desktop_window_bar.dart';
+
+/// 桌面端设置分类（Claude Desktop / Linear 两栏偏好设置逻辑，与手机设置页完全解耦）。
+enum DesktopSettingsTab {
+  general('常规与学期', Icons.tune_outlined),
+  appearance('外观与主题', Icons.palette_outlined),
+  timetable('上课时间表', Icons.schedule_outlined),
+  semesters('学期管理', Icons.layers_outlined),
+  data('数据与备份', Icons.folder_zip_outlined),
+  ai('AI 与云同步', Icons.auto_awesome_outlined),
+  about('关于简课表', Icons.info_outline);
+
+  const DesktopSettingsTab(this.label, this.icon);
+  final String label;
+  final IconData icon;
+}
+
+/// Windows 横屏专属两栏偏好设置工作台（嵌在主壳右侧，不推全屏返回页，不把开关拉到 1200px 远处）。
+class DesktopSettingsView extends StatefulWidget {
+  const DesktopSettingsView({
+    super.key,
+    this.initialTab = DesktopSettingsTab.general,
+    this.onClose,
+  });
+
+  final DesktopSettingsTab initialTab;
+  final VoidCallback? onClose;
+
+  @override
+  State<DesktopSettingsView> createState() => _DesktopSettingsViewState();
+}
+
+class _DesktopSettingsViewState extends State<DesktopSettingsView> {
+  late DesktopSettingsTab _tab;
+
+  @override
+  void initState() {
+    super.initState();
+    _tab = widget.initialTab;
+  }
+
+  @override
+  void didUpdateWidget(covariant DesktopSettingsView oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.initialTab != widget.initialTab) {
+      _tab = widget.initialTab;
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    final ws = WorkspaceColors.of(context);
+
+    return Column(
+      children: [
+        // 统一 44px 融合式桌面顶栏（可拖拽 + Windows 11 窗口控制键）
+        DesktopHeaderBar(
+          leading: [
+            const Text(
+              '设置',
+              style: TextStyle(fontSize: 15, fontWeight: FontWeight.w700),
+            ),
+            const SizedBox(width: Gap.sm),
+            Text(
+              _tab.label,
+              style: TextStyle(fontSize: 12.5, color: cs.onSurfaceVariant),
+            ),
+          ],
+          trailing: [
+            if (widget.onClose != null)
+              TextButton.icon(
+                onPressed: widget.onClose,
+                icon: const Icon(Icons.arrow_back, size: 15),
+                label: const Text('返回工作台'),
+              ),
+          ],
+        ),
+
+        // 水平两栏：左 192px 分类导航 + 右 640px 聚焦表单区（Claude Desktop 经典构图）
+        Expanded(
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Container(
+                width: 192,
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 10,
+                  vertical: 14,
+                ),
+                decoration: BoxDecoration(
+                  color: cs.surface,
+                  border: Border(
+                    right: BorderSide(color: ws.subtleBorder, width: 0.75),
+                  ),
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    for (final item in DesktopSettingsTab.values)
+                      Padding(
+                        padding: const EdgeInsets.only(bottom: 2),
+                        child: Material(
+                          color: _tab == item
+                              ? cs.onSurface.withValues(alpha: 0.07)
+                              : Colors.transparent,
+                          borderRadius: BorderRadius.circular(6),
+                          child: InkWell(
+                            borderRadius: BorderRadius.circular(6),
+                            onTap: () => setState(() => _tab = item),
+                            child: SizedBox(
+                              height: 32,
+                              child: Padding(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 10,
+                                ),
+                                child: Row(
+                                  children: [
+                                    Icon(
+                                      item.icon,
+                                      size: 16,
+                                      color: _tab == item
+                                          ? cs.primary
+                                          : cs.onSurfaceVariant,
+                                    ),
+                                    const SizedBox(width: 9),
+                                    Text(
+                                      item.label,
+                                      style: TextStyle(
+                                        fontSize: 13,
+                                        fontWeight: _tab == item
+                                            ? FontWeight.w600
+                                            : FontWeight.w400,
+                                        color: _tab == item
+                                            ? cs.onSurface
+                                            : cs.onSurface.withValues(
+                                                alpha: 0.85,
+                                              ),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+
+              Expanded(
+                child: SingleChildScrollView(
+                  padding: const EdgeInsets.fromLTRB(36, 28, 36, 48),
+                  child: Align(
+                    alignment: Alignment.topLeft,
+                    child: ConstrainedBox(
+                      constraints: const BoxConstraints(maxWidth: 620),
+                      child: switch (_tab) {
+                        DesktopSettingsTab.general => const _GeneralPane(),
+                        DesktopSettingsTab.appearance =>
+                          const _AppearancePane(),
+                        DesktopSettingsTab.timetable => const _TimetablePane(),
+                        DesktopSettingsTab.semesters => const _SemestersPane(),
+                        DesktopSettingsTab.data => const _DataPane(),
+                        DesktopSettingsTab.ai => const _AiAndSyncPane(),
+                        DesktopSettingsTab.about => const _AboutPane(),
+                      },
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+// ── 通用桌面偏好行（左标签说明，右紧凑控件，绝不在 1280px 屏幕左右失联） ──
+
+class _PaneHeader extends StatelessWidget {
+  const _PaneHeader({required this.title, required this.subtitle});
+
+  final String title;
+  final String subtitle;
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(
+          title,
+          style: const TextStyle(
+            fontSize: 18,
+            fontWeight: FontWeight.w700,
+            letterSpacing: -0.3,
+          ),
+        ),
+        const SizedBox(height: 4),
+        Text(
+          subtitle,
+          style: TextStyle(fontSize: 13, color: cs.onSurfaceVariant),
+        ),
+        const SizedBox(height: 20),
+      ],
+    );
+  }
+}
+
+class _PrefGroup extends StatelessWidget {
+  const _PrefGroup({required this.children, this.title});
+
+  final String? title;
+  final List<Widget> children;
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    final ws = WorkspaceColors.of(context);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        if (title != null) ...[
+          Text(
+            title!,
+            style: TextStyle(
+              fontSize: 12,
+              fontWeight: FontWeight.w600,
+              color: cs.onSurfaceVariant,
+            ),
+          ),
+          const SizedBox(height: 8),
+        ],
+        Container(
+          decoration: BoxDecoration(
+            color: ws.cardBg,
+            borderRadius: BorderRadius.circular(10),
+            border: Border.all(color: ws.subtleBorder, width: 0.75),
+          ),
+          child: Column(
+            children: [
+              for (int i = 0; i < children.length; i++) ...[
+                if (i > 0) Divider(color: ws.subtleBorder),
+                children[i],
+              ],
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+class _PrefRow extends StatelessWidget {
+  const _PrefRow({
+    required this.title,
+    this.subtitle,
+    required this.trailing,
+    this.destructive = false,
+  });
+
+  final String title;
+  final String? subtitle;
+  final Widget trailing;
+  final bool destructive;
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+      child: Row(
+        children: [
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  title,
+                  style: TextStyle(
+                    fontSize: 13.5,
+                    fontWeight: FontWeight.w500,
+                    color: destructive ? cs.error : cs.onSurface,
+                  ),
+                ),
+                if (subtitle != null) ...[
+                  const SizedBox(height: 2),
+                  Text(
+                    subtitle!,
+                    style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant),
+                  ),
+                ],
+              ],
+            ),
+          ),
+          const SizedBox(width: 16),
+          trailing,
+        ],
+      ),
+    );
+  }
+}
+
+// ── 1. 常规与学期 ─────────────────────────────────────────
+
+class _GeneralPane extends StatelessWidget {
+  const _GeneralPane();
+
+  Future<void> _pickSemesterStart(
+    BuildContext context,
+    ScheduleProvider provider,
+  ) async {
+    final date = await showDatePicker(
+      context: context,
+      initialDate: provider.semesterStart,
+      firstDate: DateTime(2020),
+      lastDate: DateTime(2035),
+    );
+    if (date == null || !context.mounted) return;
+    final normalized = normalizeSemesterStart(date);
+    await provider.setSemesterStart(normalized);
+    if (!context.mounted) return;
+    AppToast.show(
+      context,
+      normalized == date
+          ? '已更新开学日期为 ${normalized.year}年${normalized.month}月${normalized.day}日'
+          : '已自动对齐至周一：${normalized.year}年${normalized.month}月${normalized.day}日',
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final schedule = context.watch<ScheduleProvider>();
+    final settings = context.watch<SettingsProvider>();
+    final cs = Theme.of(context).colorScheme;
+    final start = schedule.semesterStart;
+    final week = schedule.actualTeachingWeek;
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        const _PaneHeader(
+          title: '常规与学期',
+          subtitle: '设置当前学期的开学起始日、周课表显示范围与提醒偏好。',
+        ),
+        _PrefGroup(
+          title: '当前学期（${schedule.activeSet?.name ?? '默认课表'}）',
+          children: [
+            _PrefRow(
+              title: '第一教学周周一',
+              subtitle: '以此为基准自动推算所有教学周和当前进度',
+              trailing: OutlinedButton.icon(
+                onPressed: () => _pickSemesterStart(context, schedule),
+                icon: const Icon(Icons.calendar_today_outlined, size: 14),
+                label: Text(
+                  '${start.year}-${start.month.toString().padLeft(2, '0')}-${start.day.toString().padLeft(2, '0')}',
+                  style: const TextStyle(fontFeatures: tabularFigureFeatures),
+                ),
+              ),
+            ),
+            _PrefRow(
+              title: '当前教学周',
+              subtitle: '根据今天与开学周一自动计算',
+              trailing: Container(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 10,
+                  vertical: 4,
+                ),
+                decoration: BoxDecoration(
+                  color: cs.primary.withValues(alpha: 0.1),
+                  borderRadius: BorderRadius.circular(6),
+                ),
+                child: Text(
+                  week == null ? '假期 / 学期外' : '第 $week 周',
+                  style: TextStyle(
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w600,
+                    color: cs.primary,
+                    fontFeatures: tabularFigureFeatures,
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 20),
+        _PrefGroup(
+          title: '视图与提醒',
+          children: [
+            _PrefRow(
+              title: '在周课表中显示周末',
+              subtitle: settings.showWeekends ? '当前显示周一至周日（7 列）' : '当前仅显示工作日（5 列）',
+              trailing: _DesktopToggleSwitch(
+                value: settings.showWeekends,
+                onChanged: settings.setShowWeekends,
+              ),
+            ),
+            _PrefRow(
+              title: '课前本地提醒（Android）',
+              subtitle: '每门课程可在课程编辑弹窗中单独设置提前 5–60 分钟通知',
+              trailing: Text(
+                '按课程独立配置',
+                style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant),
+              ),
+            ),
+          ],
+        ),
+      ],
+    );
+  }
+}
+
+// ── 2. 外观与主题（三张视觉预览卡 + 紧凑色点，绝非拉伸手机卡片） ──
+
+class _AppearancePane extends StatelessWidget {
+  const _AppearancePane();
+
+  void _pickCustomColor(BuildContext context, SettingsProvider settings) {
+    var picked = settings.seedColor;
+    showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('自定义主题色'),
+        content: SingleChildScrollView(
+          child: ColorPicker(
+            pickerColor: picked,
+            onColorChanged: (c) => picked = c,
+            enableAlpha: false,
+            labelTypes: const [],
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () {
+              settings.setSeedColor(picked);
+              Navigator.pop(ctx);
+            },
+            child: const Text('应用'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final settings = context.watch<SettingsProvider>();
+    final cs = Theme.of(context).colorScheme;
+    final ws = WorkspaceColors.of(context);
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        const _PaneHeader(
+          title: '外观与主题',
+          subtitle: '定制浅色暖纸、深色炭墨模式以及全局强调色。',
+        ),
+        Text(
+          '界面模式',
+          style: TextStyle(
+            fontSize: 12,
+            fontWeight: FontWeight.w600,
+            color: cs.onSurfaceVariant,
+          ),
+        ),
+        const SizedBox(height: 10),
+        Row(
+          children: [
+            Expanded(
+              child: _ThemePreviewTile(
+                label: '浅色暖纸',
+                selected: settings.themeMode == ThemeMode.light,
+                canvasColor: const Color(0xFFFAF9F6),
+                sidebarColor: const Color(0xFFF3F1EB),
+                accentColor: settings.seedColor,
+                onTap: () => settings.setThemeMode(ThemeMode.light),
+              ),
+            ),
+            const SizedBox(width: 12),
+            Expanded(
+              child: _ThemePreviewTile(
+                label: '深色炭墨',
+                selected: settings.themeMode == ThemeMode.dark,
+                canvasColor: const Color(0xFF141413),
+                sidebarColor: const Color(0xFF1E1E1C),
+                accentColor: settings.seedColor,
+                onTap: () => settings.setThemeMode(ThemeMode.dark),
+              ),
+            ),
+            const SizedBox(width: 12),
+            Expanded(
+              child: _ThemePreviewTile(
+                label: '跟随系统',
+                selected: settings.themeMode == ThemeMode.system,
+                canvasColor: const Color(0xFFFAF9F6),
+                sidebarColor: const Color(0xFF1E1E1C),
+                accentColor: settings.seedColor,
+                onTap: () => settings.setThemeMode(ThemeMode.system),
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 24),
+        Text(
+          '强调色',
+          style: TextStyle(
+            fontSize: 12,
+            fontWeight: FontWeight.w600,
+            color: cs.onSurfaceVariant,
+          ),
+        ),
+        const SizedBox(height: 10),
+        Container(
+          width: double.infinity,
+          padding: const EdgeInsets.all(14),
+          decoration: BoxDecoration(
+            color: ws.cardBg,
+            borderRadius: BorderRadius.circular(10),
+            border: Border.all(color: ws.subtleBorder, width: 0.75),
+          ),
+          child: Wrap(
+            spacing: 10,
+            runSpacing: 10,
+            children: [
+              // 简课表默认暖陶土色置首
+              for (final color in [
+                const Color(0xFFC6613F),
+                ...seedColors.where((c) => c.toARGB32() != 0xFFC6613F),
+              ])
+                InkWell(
+                  onTap: () => settings.setSeedColor(color),
+                  customBorder: const CircleBorder(),
+                  child: Container(
+                    width: 28,
+                    height: 28,
+                    decoration: BoxDecoration(
+                      color: color,
+                      shape: BoxShape.circle,
+                      border:
+                          settings.seedColor.toARGB32() == color.toARGB32()
+                          ? Border.all(color: cs.onSurface, width: 2)
+                          : null,
+                    ),
+                    child: settings.seedColor.toARGB32() == color.toARGB32()
+                        ? const Icon(Icons.check, size: 14, color: Colors.white)
+                        : null,
+                  ),
+                ),
+              Tooltip(
+                message: '自定义颜色',
+                child: InkWell(
+                  onTap: () => _pickCustomColor(context, settings),
+                  customBorder: const CircleBorder(),
+                  child: Container(
+                    width: 28,
+                    height: 28,
+                    decoration: BoxDecoration(
+                      shape: BoxShape.circle,
+                      border: Border.all(color: ws.subtleBorder, width: 1.2),
+                    ),
+                    child: Icon(
+                      Icons.colorize,
+                      size: 14,
+                      color: cs.onSurfaceVariant,
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+class _ThemePreviewTile extends StatelessWidget {
+  const _ThemePreviewTile({
+    required this.label,
+    required this.selected,
+    required this.canvasColor,
+    required this.sidebarColor,
+    required this.accentColor,
+    required this.onTap,
+  });
+
+  final String label;
+  final bool selected;
+  final Color canvasColor;
+  final Color sidebarColor;
+  final Color accentColor;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    final ws = WorkspaceColors.of(context);
+    return InkWell(
+      onTap: onTap,
+      borderRadius: BorderRadius.circular(10),
+      child: Container(
+        padding: const EdgeInsets.all(10),
+        decoration: BoxDecoration(
+          color: ws.cardBg,
+          borderRadius: BorderRadius.circular(10),
+          border: Border.all(
+            color: selected ? cs.primary : ws.subtleBorder,
+            width: selected ? 1.5 : 0.75,
+          ),
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            ClipRRect(
+              borderRadius: BorderRadius.circular(6),
+              child: Container(
+                height: 62,
+                decoration: BoxDecoration(
+                  color: canvasColor,
+                  border: Border.all(color: ws.subtleBorder, width: 0.5),
+                ),
+                child: Row(
+                  children: [
+                    Container(width: 32, color: sidebarColor),
+                    Expanded(
+                      child: Padding(
+                        padding: const EdgeInsets.all(8),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Container(
+                              width: 48,
+                              height: 6,
+                              decoration: BoxDecoration(
+                                color: accentColor,
+                                borderRadius: BorderRadius.circular(3),
+                              ),
+                            ),
+                            const SizedBox(height: 6),
+                            Container(
+                              width: 72,
+                              height: 5,
+                              decoration: BoxDecoration(
+                                color: Colors.grey.withValues(alpha: 0.35),
+                                borderRadius: BorderRadius.circular(2),
+                              ),
+                            ),
+                            const SizedBox(height: 4),
+                            Container(
+                              width: 56,
+                              height: 5,
+                              decoration: BoxDecoration(
+                                color: Colors.grey.withValues(alpha: 0.25),
+                                borderRadius: BorderRadius.circular(2),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            const SizedBox(height: 8),
+            Row(
+              children: [
+                Text(
+                  label,
+                  style: TextStyle(
+                    fontSize: 12.5,
+                    fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
+                    color: selected ? cs.primary : cs.onSurface,
+                  ),
+                ),
+                const Spacer(),
+                if (selected)
+                  Icon(Icons.check_circle, size: 15, color: cs.primary),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+// ── 3. 上课时间表（桌面内联编辑表，不再推整页） ────────────────
+
+class _TimetablePane extends StatefulWidget {
+  const _TimetablePane();
+
+  @override
+  State<_TimetablePane> createState() => _TimetablePaneState();
+}
+
+class _TimetablePaneState extends State<_TimetablePane> {
+  late List<TimeSlot> _slots;
+  bool _dirty = false;
+  bool _saving = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _syncFromProvider();
+  }
+
+  void _syncFromProvider() {
+    final provider = context.read<ScheduleProvider>();
+    _slots = provider.timeSlots
+        .map(
+          (s) => TimeSlot(
+            period: s.period,
+            startTime: s.startTime,
+            endTime: s.endTime,
+          ),
+        )
+        .toList();
+    _dirty = false;
+  }
+
+  Future<void> _pickTime(int index, bool isStart) async {
+    final raw = isStart ? _slots[index].startTime : _slots[index].endTime;
+    final parts = raw.split(':');
+    final initial = TimeOfDay(
+      hour: int.tryParse(parts[0]) ?? 8,
+      minute: int.tryParse(parts.length > 1 ? parts[1] : '0') ?? 0,
+    );
+    final picked = await showTimePicker(context: context, initialTime: initial);
+    if (picked == null) return;
+    final formatted =
+        '${picked.hour.toString().padLeft(2, '0')}:${picked.minute.toString().padLeft(2, '0')}';
+    setState(() {
+      if (isStart) {
+        _slots[index].startTime = formatted;
+      } else {
+        _slots[index].endTime = formatted;
+      }
+      _dirty = true;
+    });
+  }
+
+  void _addSlot() {
+    final nextPeriod = _slots.isEmpty ? 1 : _slots.last.period + 1;
+    var start = '08:00';
+    var end = '08:45';
+    if (_slots.isNotEmpty) {
+      final lastEnd = TimeUtils.parseMinutes(_slots.last.endTime);
+      final sMin = (lastEnd + 10).clamp(0, 23 * 60 + 10);
+      final eMin = (sMin + 45).clamp(0, 23 * 60 + 55);
+      start =
+          '${(sMin ~/ 60).toString().padLeft(2, '0')}:${(sMin % 60).toString().padLeft(2, '0')}';
+      end =
+          '${(eMin ~/ 60).toString().padLeft(2, '0')}:${(eMin % 60).toString().padLeft(2, '0')}';
+    }
+    setState(() {
+      _slots.add(TimeSlot(period: nextPeriod, startTime: start, endTime: end));
+      _dirty = true;
+    });
+  }
+
+  void _removeSlot(int index) {
+    if (_slots.length <= 1) return;
+    setState(() {
+      _slots.removeAt(index);
+      for (int i = 0; i < _slots.length; i++) {
+        _slots[i].period = i + 1;
+      }
+      _dirty = true;
+    });
+  }
+
+  Future<void> _save() async {
+    int? prevEnd;
+    for (final slot in _slots) {
+      final start = TimeUtils.parseMinutes(slot.startTime);
+      final end = TimeUtils.parseMinutes(slot.endTime);
+      if (end <= start) {
+        AppToast.show(context, '第 ${slot.period} 节下课时间必须晚于上课时间', isError: true);
+        return;
+      }
+      if (prevEnd != null && start < prevEnd) {
+        AppToast.show(context, '第 ${slot.period} 节与前一节时间重叠', isError: true);
+        return;
+      }
+      prevEnd = end;
+    }
+    setState(() => _saving = true);
+    try {
+      await context.read<ScheduleProvider>().saveTimeSlots(_slots);
+      if (!mounted) return;
+      setState(() => _dirty = false);
+      AppToast.show(context, '上课时间表已保存');
+    } finally {
+      if (mounted) setState(() => _saving = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    final ws = WorkspaceColors.of(context);
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Expanded(
+              child: _PaneHeader(
+                title: '上课时间表',
+                subtitle: '配置每节课的起止时间，周课表与实时进度横幅会自动同步。',
+              ),
+            ),
+            OutlinedButton.icon(
+              onPressed: _addSlot,
+              icon: const Icon(Icons.add, size: 15),
+              label: const Text('新增节次'),
+            ),
+            const SizedBox(width: 8),
+            FilledButton(
+              onPressed: (!_dirty || _saving) ? null : _save,
+              child: Text(_saving ? '保存中…' : '保存更改'),
+            ),
+          ],
+        ),
+        Container(
+          decoration: BoxDecoration(
+            color: ws.cardBg,
+            borderRadius: BorderRadius.circular(10),
+            border: Border.all(color: ws.subtleBorder, width: 0.75),
+          ),
+          child: Column(
+            children: [
+              for (int i = 0; i < _slots.length; i++) ...[
+                if (i > 0) Divider(color: ws.subtleBorder),
+                Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 14,
+                    vertical: 7,
+                  ),
+                  child: Row(
+                    children: [
+                      SizedBox(
+                        width: 68,
+                        child: Text(
+                          '第 ${_slots[i].period} 节',
+                          style: const TextStyle(
+                            fontSize: 13,
+                            fontWeight: FontWeight.w600,
+                            fontFeatures: tabularFigureFeatures,
+                          ),
+                        ),
+                      ),
+                      OutlinedButton(
+                        onPressed: () => _pickTime(i, true),
+                        style: OutlinedButton.styleFrom(
+                          minimumSize: const Size(76, 30),
+                          padding: const EdgeInsets.symmetric(horizontal: 10),
+                        ),
+                        child: Text(
+                          _slots[i].startTime,
+                          style: const TextStyle(
+                            fontSize: 12.5,
+                            fontFeatures: tabularFigureFeatures,
+                          ),
+                        ),
+                      ),
+                      Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: 8),
+                        child: Text(
+                          '—',
+                          style: TextStyle(color: cs.onSurfaceVariant),
+                        ),
+                      ),
+                      OutlinedButton(
+                        onPressed: () => _pickTime(i, false),
+                        style: OutlinedButton.styleFrom(
+                          minimumSize: const Size(76, 30),
+                          padding: const EdgeInsets.symmetric(horizontal: 10),
+                        ),
+                        child: Text(
+                          _slots[i].endTime,
+                          style: const TextStyle(
+                            fontSize: 12.5,
+                            fontFeatures: tabularFigureFeatures,
+                          ),
+                        ),
+                      ),
+                      const Spacer(),
+                      if (_slots.length > 1)
+                        IconButton(
+                          tooltip: '删除此节',
+                          visualDensity: VisualDensity.compact,
+                          iconSize: 16,
+                          color: cs.onSurfaceVariant,
+                          icon: const Icon(Icons.close),
+                          onPressed: () => _removeSlot(i),
+                        ),
+                    ],
+                  ),
+                ),
+              ],
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+// ── 4. 学期管理 ──────────────────────────────────────────
+
+class _SemestersPane extends StatelessWidget {
+  const _SemestersPane();
+
+  Future<void> _createSet(
+    BuildContext context,
+    ScheduleProvider provider,
+  ) async {
+    final ctrl = TextEditingController(
+      text: '新学期 ${provider.scheduleSets.length + 1}',
+    );
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('新建学期课表'),
+        content: SizedBox(
+          width: 340,
+          child: TextField(
+            controller: ctrl,
+            autofocus: true,
+            decoration: const InputDecoration(labelText: '学期名称'),
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('创建'),
+          ),
+        ],
+      ),
+    );
+    final name = ctrl.text.trim();
+    ctrl.dispose();
+    if (ok == true && name.isNotEmpty) {
+      final created = await provider.createSet(name);
+      await provider.switchSet(created.id);
+      if (context.mounted) AppToast.show(context, '已创建并切换到「$name」');
+    }
+  }
+
+  Future<void> _renameSet(
+    BuildContext context,
+    ScheduleProvider provider,
+    ScheduleSet set,
+  ) async {
+    final ctrl = TextEditingController(text: set.name);
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('重命名学期'),
+        content: SizedBox(
+          width: 340,
+          child: TextField(
+            controller: ctrl,
+            autofocus: true,
+            decoration: const InputDecoration(labelText: '学期名称'),
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('保存'),
+          ),
+        ],
+      ),
+    );
+    final name = ctrl.text.trim();
+    ctrl.dispose();
+    if (ok == true && name.isNotEmpty) {
+      await provider.renameSet(set.id, name);
+      if (context.mounted) AppToast.show(context, '已重命名为「$name」');
+    }
+  }
+
+  Future<void> _deleteSet(
+    BuildContext context,
+    ScheduleProvider provider,
+    ScheduleSet set,
+  ) async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('删除学期'),
+        content: Text('确定删除「${set.name}」及其所有排课数据吗？此操作不可恢复。'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('取消'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            style: TextButton.styleFrom(
+              foregroundColor: Theme.of(ctx).colorScheme.error,
+            ),
+            child: const Text('删除'),
+          ),
+        ],
+      ),
+    );
+    if (ok == true) {
+      await provider.deleteSet(set.id);
+      if (context.mounted) AppToast.show(context, '已删除「${set.name}」');
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final provider = context.watch<ScheduleProvider>();
+    final cs = Theme.of(context).colorScheme;
+    final sets = provider.scheduleSets;
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Expanded(
+              child: _PaneHeader(
+                title: '学期管理',
+                subtitle: '每个学期拥有独立的课程、速记、题库与开学起始日。',
+              ),
+            ),
+            FilledButton.icon(
+              onPressed: () => _createSet(context, provider),
+              icon: const Icon(Icons.add, size: 15),
+              label: const Text('新建学期'),
+            ),
+          ],
+        ),
+        _PrefGroup(
+          children: [
+            for (final set in sets)
+              _PrefRow(
+                title: set.name,
+                subtitle:
+                    '${set.semesterStart.year}年${set.semesterStart.month}月${set.semesterStart.day}日开始',
+                trailing: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    if (set.id == provider.activeSetId)
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 8,
+                          vertical: 3,
+                        ),
+                        decoration: BoxDecoration(
+                          color: cs.primary.withValues(alpha: 0.12),
+                          borderRadius: BorderRadius.circular(5),
+                        ),
+                        child: Text(
+                          '当前活跃',
+                          style: TextStyle(
+                            fontSize: 11.5,
+                            fontWeight: FontWeight.w600,
+                            color: cs.primary,
+                          ),
+                        ),
+                      )
+                    else
+                      OutlinedButton(
+                        onPressed: () {
+                          provider.switchSet(set.id);
+                          AppToast.show(context, '已切换到「${set.name}」');
+                        },
+                        child: const Text('切换'),
+                      ),
+                    const SizedBox(width: 6),
+                    IconButton(
+                      tooltip: '重命名',
+                      visualDensity: VisualDensity.compact,
+                      iconSize: 16,
+                      icon: const Icon(Icons.edit_outlined),
+                      onPressed: () => _renameSet(context, provider, set),
+                    ),
+                    if (sets.length > 1)
+                      IconButton(
+                        tooltip: '删除',
+                        visualDensity: VisualDensity.compact,
+                        iconSize: 16,
+                        color: cs.error,
+                        icon: const Icon(Icons.delete_outline),
+                        onPressed: () => _deleteSet(context, provider, set),
+                      ),
+                  ],
+                ),
+              ),
+          ],
+        ),
+      ],
+    );
+  }
+}
+
+// ── 5. 数据与备份 ────────────────────────────────────────
+
+class _DataPane extends StatelessWidget {
+  const _DataPane();
+
+  Future<void> _exportJson(
+    BuildContext context,
+    ScheduleProvider provider,
+  ) async {
+    try {
+      final jsonStr = await provider.exportJson();
+      if (!context.mounted) return;
+      final fileName =
+          'schedule_backup_${DateFormat('yyyyMMdd_HHmmss').format(DateTime.now())}.json';
+      final saved = await ScheduleBackupFileService.platform().saveJson(
+        jsonContent: jsonStr,
+        fileName: fileName,
+      );
+      if (saved && context.mounted) {
+        AppToast.show(context, '已导出：$fileName');
+      }
+    } catch (e) {
+      if (context.mounted) AppToast.show(context, '导出失败：$e', isError: true);
+    }
+  }
+
+  Future<void> _importJson(
+    BuildContext context,
+    ScheduleProvider provider,
+  ) async {
+    try {
+      final result = await FilePicker.platform.pickFiles(
+        type: FileType.custom,
+        allowedExtensions: ['json'],
+      );
+      final path = result?.files.first.path;
+      if (path == null || !context.mounted) return;
+      final content = await File(path).readAsString();
+      final decoded = jsonDecode(content) as Map<String, dynamic>;
+      final count = (decoded['courses'] as List?)?.length ?? 0;
+      if (!context.mounted) return;
+      final ok = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('确认覆盖导入？'),
+          content: Text('检测到备份包含 $count 条排课记录，继续将替换现有课表数据。'),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              child: const Text('确认导入'),
+            ),
+          ],
+        ),
+      );
+      if (ok != true || !context.mounted) return;
+      final res = await provider.importJson(content);
+      if (context.mounted) {
+        AppToast.show(
+          context,
+          '已导入 ${res['coursesCount'] ?? 0} 条排课、${res['setsCount'] ?? 0} 个学期',
+        );
+      }
+    } catch (e) {
+      if (context.mounted) AppToast.show(context, '导入失败：$e', isError: true);
+    }
+  }
+
+  Future<void> _clearCourses(
+    BuildContext context,
+    ScheduleProvider provider,
+  ) async {
+    final setName = provider.activeSet?.name ?? '当前学期';
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('清空当前学期排课？'),
+        content: Text('将删除「$setName」内的所有排课记录（不影响已归档的笔记与题库）。'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('取消'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            style: TextButton.styleFrom(
+              foregroundColor: Theme.of(ctx).colorScheme.error,
+            ),
+            child: const Text('确认清空'),
+          ),
+        ],
+      ),
+    );
+    if (ok == true) {
+      await provider.clearAllCourses();
+      if (context.mounted) AppToast.show(context, '已清空「$setName」的排课');
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final provider = context.read<ScheduleProvider>();
+    final cs = Theme.of(context).colorScheme;
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        const _PaneHeader(
+          title: '数据与备份',
+          subtitle: '支持 WakeUp 原生 .bin 导入与标准 JSON 本地备份恢复。',
+        ),
+        _PrefGroup(
+          title: '导入与迁移',
+          children: [
+            _PrefRow(
+              title: '导入 WakeUp 课表 (.bin)',
+              subtitle: '纯 Dart 本地解析，自动创建独立新学期且不覆盖现有数据',
+              trailing: FilledButton.tonalIcon(
+                onPressed: () => WakeupBinImportHelper.importFromWakeupBin(
+                  context,
+                  provider,
+                ),
+                icon: const Icon(Icons.file_open_outlined, size: 15),
+                label: const Text('选择文件'),
+              ),
+            ),
+            _PrefRow(
+              title: '导出本地备份 (JSON)',
+              subtitle: '导出所有学期、课程与上课时间表',
+              trailing: OutlinedButton(
+                onPressed: () => _exportJson(context, provider),
+                child: const Text('导出 JSON'),
+              ),
+            ),
+            _PrefRow(
+              title: '从 JSON 备份恢复',
+              subtitle: '覆盖恢复历史导出的 JSON 备份文件',
+              trailing: OutlinedButton(
+                onPressed: () => _importJson(context, provider),
+                child: const Text('选择备份'),
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 20),
+        _PrefGroup(
+          title: '危险操作',
+          children: [
+            _PrefRow(
+              title: '清空当前学期排课',
+              subtitle: '仅清除当前学期的周课表节次，保留其他学期与时间表',
+              destructive: true,
+              trailing: OutlinedButton(
+                style: OutlinedButton.styleFrom(
+                  foregroundColor: cs.error,
+                  side: BorderSide(color: cs.error.withValues(alpha: 0.4)),
+                ),
+                onPressed: () => _clearCourses(context, provider),
+                child: const Text('清空'),
+              ),
+            ),
+          ],
+        ),
+      ],
+    );
+  }
+}
+
+// ── 6. AI 与云同步（桌面端直接内联表单，告别弹窗填字段） ────────
+
+class _AiAndSyncPane extends StatefulWidget {
+  const _AiAndSyncPane();
+
+  @override
+  State<_AiAndSyncPane> createState() => _AiAndSyncPaneState();
+}
+
+class _AiAndSyncPaneState extends State<_AiAndSyncPane> {
+  late final TextEditingController _urlCtrl;
+  late final TextEditingController _keyCtrl;
+  late final TextEditingController _modelCtrl;
+  bool _obscureKey = true;
+
+  @override
+  void initState() {
+    super.initState();
+    final s = context.read<SettingsProvider>();
+    _urlCtrl = TextEditingController(text: s.ocrApiUrl);
+    _keyCtrl = TextEditingController(text: s.ocrApiKey);
+    _modelCtrl = TextEditingController(text: s.ocrModelName);
+  }
+
+  @override
+  void dispose() {
+    _urlCtrl.dispose();
+    _keyCtrl.dispose();
+    _modelCtrl.dispose();
+    super.dispose();
+  }
+
+  void _saveAiConfig() {
+    final s = context.read<SettingsProvider>();
+    s.setOcrApiUrl(_urlCtrl.text.trim());
+    s.setOcrApiKey(_keyCtrl.text.trim());
+    s.setOcrModelName(_modelCtrl.text.trim());
+    AppToast.show(context, 'AI 接口配置已保存');
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    final ws = WorkspaceColors.of(context);
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        const _PaneHeader(
+          title: 'AI 与云同步',
+          subtitle: '统一配置 DeepSeek / OpenAI 协议接口，驱动课表识图与提纲出题。',
+        ),
+        Container(
+          padding: const EdgeInsets.all(18),
+          decoration: BoxDecoration(
+            color: ws.cardBg,
+            borderRadius: BorderRadius.circular(10),
+            border: Border.all(color: ws.subtleBorder, width: 0.75),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              TextField(
+                controller: _urlCtrl,
+                decoration: const InputDecoration(
+                  labelText: 'API Base URL',
+                  hintText: 'https://api.deepseek.com/v1',
+                  isDense: true,
+                ),
+              ),
+              const SizedBox(height: 14),
+              TextField(
+                controller: _keyCtrl,
+                obscureText: _obscureKey,
+                decoration: InputDecoration(
+                  labelText: 'API Key（BYOK 自带密钥）',
+                  hintText: 'sk-...',
+                  isDense: true,
+                  suffixIcon: IconButton(
+                    icon: Icon(
+                      _obscureKey
+                          ? Icons.visibility_outlined
+                          : Icons.visibility_off_outlined,
+                      size: 18,
+                    ),
+                    onPressed: () => setState(() => _obscureKey = !_obscureKey),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 14),
+              TextField(
+                controller: _modelCtrl,
+                decoration: const InputDecoration(
+                  labelText: 'Model Name',
+                  hintText: 'deepseek-chat',
+                  isDense: true,
+                ),
+              ),
+              const SizedBox(height: 16),
+              Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      '支持 DeepSeek / 百炼 / OpenAI 兼容协议；账号上线后可切官方托管额度。',
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: cs.onSurfaceVariant,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 12),
+                  FilledButton(
+                    onPressed: _saveAiConfig,
+                    child: const Text('保存配置'),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 20),
+        _PrefGroup(
+          title: '账号与多端同步',
+          children: [
+            _PrefRow(
+              title: '云同步状态',
+              subtitle: '当前所有数据安全保存在本地 SQLite v5，已预留 Supabase 双向增量同步契约',
+              trailing: Container(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 10,
+                  vertical: 4,
+                ),
+                decoration: BoxDecoration(
+                  color: cs.onSurface.withValues(alpha: 0.06),
+                  borderRadius: BorderRadius.circular(6),
+                ),
+                child: Text(
+                  '本地模式',
+                  style: TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w500,
+                    color: cs.onSurfaceVariant,
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ),
+      ],
+    );
+  }
+}
+
+// ── 7. 关于 ──────────────────────────────────────────────
+
+class _AboutPane extends StatelessWidget {
+  const _AboutPane();
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        const _PaneHeader(
+          title: '关于简课表',
+          subtitle: '面向高校学生的 Android + Windows 个人学习工作台。',
+        ),
+        _PrefGroup(
+          children: [
+            _PrefRow(
+              title: '应用版本',
+              subtitle: 'Flutter 3.41+ · Local-First SQLite v5',
+              trailing: FutureBuilder<PackageInfo>(
+                future: PackageInfo.fromPlatform(),
+                builder: (context, snapshot) => Text(
+                  'v${snapshot.data?.version ?? '3.0.0'}',
+                  style: TextStyle(
+                    fontSize: 13,
+                    fontWeight: FontWeight.w600,
+                    color: cs.primary,
+                    fontFeatures: tabularFigureFeatures,
+                  ),
+                ),
+              ),
+            ),
+            const _PrefRow(
+              title: '架构理念',
+              subtitle: '以「学期 → 课程空间」为轴，串联周课表、DDL 考试倒计时、Markdown 速记与错题刷题。',
+              trailing: SizedBox.shrink(),
+            ),
+          ],
+        ),
+      ],
+    );
+  }
+}
+
+/// 桌面级紧凑开关（38×22px，替代 52×32px 移动端巨型 Material Switch）。
+class _DesktopToggleSwitch extends StatelessWidget {
+  const _DesktopToggleSwitch({required this.value, required this.onChanged});
+
+  final bool value;
+  final ValueChanged<bool> onChanged;
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    final ws = WorkspaceColors.of(context);
+    return MouseRegion(
+      cursor: SystemMouseCursors.click,
+      child: GestureDetector(
+        onTap: () => onChanged(!value),
+        child: AnimatedContainer(
+          duration: const Duration(milliseconds: 140),
+          curve: Curves.easeOutCubic,
+          width: 38,
+          height: 22,
+          padding: const EdgeInsets.all(2.5),
+          decoration: BoxDecoration(
+            color: value ? cs.primary : cs.onSurface.withValues(alpha: 0.16),
+            borderRadius: BorderRadius.circular(AppRadius.full),
+            border: Border.all(
+              color: value ? cs.primary : ws.subtleBorder,
+              width: 0.75,
+            ),
+          ),
+          child: AnimatedAlign(
+            duration: const Duration(milliseconds: 140),
+            curve: Curves.easeOutCubic,
+            alignment: value ? Alignment.centerRight : Alignment.centerLeft,
+            child: Container(
+              width: 15.5,
+              height: 15.5,
+              decoration: const BoxDecoration(
+                color: Colors.white,
+                shape: BoxShape.circle,
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
