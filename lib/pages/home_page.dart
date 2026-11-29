@@ -2,15 +2,18 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 
+import '../providers/cloud_sync_provider.dart';
 import '../providers/schedule_provider.dart';
 import '../providers/workspace_provider.dart';
 import '../services/wakeup_bin_import_helper.dart';
 import '../theme/app_theme.dart';
 import '../theme/responsive.dart';
 import '../utils/constants.dart';
+import '../widgets/app_toast.dart';
 import '../widgets/desktop_window_bar.dart';
 import 'desktop/desktop_settings_view.dart';
 import 'schedule_page.dart';
+import 'workspace/account_auth_dialog.dart';
 import 'workspace/subject_space_view.dart';
 import 'workspace/subjects_hub_page.dart';
 import 'workspace/today_workspace_page.dart';
@@ -193,6 +196,7 @@ class _HomePageState extends State<HomePage> {
                           _openSubjectFromAnywhere(id, isDesktop: true),
                       onCreateSubject: () => _showQuickCreateSubject(context),
                       onOpenSettings: () => _openDesktopSettings(),
+                      onOpenSettingsTab: (tab) => _openDesktopSettings(tab),
                     ),
                     VerticalDivider(
                       width: 1,
@@ -308,6 +312,7 @@ class _DesktopSidebar extends StatelessWidget {
     required this.onSelectSubject,
     required this.onCreateSubject,
     required this.onOpenSettings,
+    required this.onOpenSettingsTab,
   });
 
   final int currentIndex;
@@ -316,6 +321,7 @@ class _DesktopSidebar extends StatelessWidget {
   final ValueChanged<String> onSelectSubject;
   final VoidCallback onCreateSubject;
   final VoidCallback onOpenSettings;
+  final ValueChanged<DesktopSettingsTab> onOpenSettingsTab;
 
   @override
   Widget build(BuildContext context) {
@@ -323,6 +329,12 @@ class _DesktopSidebar extends StatelessWidget {
     final wsColors = WorkspaceColors.of(context);
     final schedule = context.watch<ScheduleProvider>();
     final workspace = context.watch<WorkspaceProvider>();
+    CloudSyncProvider? cloud;
+    try {
+      cloud = context.watch<CloudSyncProvider>();
+    } on ProviderNotFoundException {
+      cloud = null;
+    }
     final teachingWeek = schedule.actualTeachingWeek;
 
     return Container(
@@ -630,39 +642,198 @@ class _DesktopSidebar extends StatelessWidget {
                   onTap: onOpenSettings,
                 ),
                 const SizedBox(height: 6),
-                Padding(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 8,
-                    vertical: 4,
+                _SidebarSyncCapsule(
+                  cloud: cloud,
+                  onTapLogin: () => AccountAuthDialog.show(
+                    context,
+                    onOpenServerSettings: () =>
+                        onOpenSettingsTab(DesktopSettingsTab.ai),
                   ),
-                  child: Row(
-                    children: [
-                      Container(
-                        width: 6,
-                        height: 6,
-                        decoration: BoxDecoration(
-                          color: cs.onSurfaceVariant.withValues(alpha: 0.45),
-                          shape: BoxShape.circle,
-                        ),
-                      ),
-                      const SizedBox(width: 7),
-                      Expanded(
-                        child: Text(
-                          '本地模式 · 云同步筹备中',
-                          style: TextStyle(
-                            fontSize: 11,
-                            color: cs.onSurfaceVariant.withValues(alpha: 0.8),
-                          ),
-                          overflow: TextOverflow.ellipsis,
-                        ),
-                      ),
-                    ],
-                  ),
+                  onTapAccount: () => onOpenSettingsTab(DesktopSettingsTab.ai),
+                  onTapSyncNow: () async {
+                    if (cloud == null) return;
+                    try {
+                      final summary = await cloud.syncNow(
+                        onDataMerged: () {
+                          schedule.loadData();
+                          workspace.refresh();
+                        },
+                      );
+                      if (context.mounted) {
+                        AppToast.show(
+                          context,
+                          '云同步完成（上传 ${summary.pushedCount} 条，拉取 ${summary.pulledCount} 条）',
+                        );
+                      }
+                    } catch (e) {
+                      if (context.mounted) {
+                        AppToast.show(context, '同步失败：$e', isError: true);
+                      }
+                    }
+                  },
                 ),
               ],
             ),
           ),
         ],
+      ),
+    );
+  }
+}
+
+class _SidebarSyncCapsule extends StatelessWidget {
+  const _SidebarSyncCapsule({
+    required this.cloud,
+    required this.onTapLogin,
+    required this.onTapAccount,
+    required this.onTapSyncNow,
+  });
+
+  final CloudSyncProvider? cloud;
+  final VoidCallback onTapLogin;
+  final VoidCallback onTapAccount;
+  final VoidCallback onTapSyncNow;
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    final ws = WorkspaceColors.of(context);
+    final loggedIn = cloud?.isLoggedIn ?? false;
+
+    if (!loggedIn) {
+      return Material(
+        color: Colors.transparent,
+        borderRadius: BorderRadius.circular(6),
+        child: InkWell(
+          borderRadius: BorderRadius.circular(6),
+          onTap: onTapLogin,
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
+            child: Row(
+              children: [
+                Container(
+                  width: 6,
+                  height: 6,
+                  decoration: BoxDecoration(
+                    color: cs.onSurfaceVariant.withValues(alpha: 0.45),
+                    shape: BoxShape.circle,
+                  ),
+                ),
+                const SizedBox(width: 7),
+                Expanded(
+                  child: Text(
+                    '本地模式 · 登录云同步',
+                    style: TextStyle(
+                      fontSize: 11,
+                      color: cs.onSurfaceVariant.withValues(alpha: 0.85),
+                    ),
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
+                Icon(
+                  Icons.login_rounded,
+                  size: 13,
+                  color: cs.onSurfaceVariant.withValues(alpha: 0.7),
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+    }
+
+    final status = cloud!.status;
+    final dotColor = switch (status) {
+      CloudSyncStatus.syncing => cs.primary,
+      CloudSyncStatus.error => ws.urgent,
+      CloudSyncStatus.synced => ws.done,
+      _ => ws.done.withValues(alpha: 0.7),
+    };
+    final subtitle = switch (status) {
+      CloudSyncStatus.syncing => '同步中…',
+      CloudSyncStatus.error => '同步失败 · 点击重试',
+      _ =>
+        cloud!.pendingDirtyCount > 0
+            ? '待同步 ${cloud!.pendingDirtyCount} 条'
+            : '云端已同步',
+    };
+
+    return Material(
+      color: cs.onSurface.withValues(alpha: 0.04),
+      borderRadius: BorderRadius.circular(6),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(6),
+        onTap: onTapAccount,
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(8, 5, 4, 5),
+          child: Row(
+            children: [
+              Container(
+                width: 6,
+                height: 6,
+                decoration: BoxDecoration(
+                  color: dotColor,
+                  shape: BoxShape.circle,
+                ),
+              ),
+              const SizedBox(width: 7),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      cloud!.session?.email ?? '已登录',
+                      style: TextStyle(
+                        fontSize: 11,
+                        fontWeight: FontWeight.w600,
+                        color: cs.onSurface.withValues(alpha: 0.88),
+                      ),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                    Text(
+                      subtitle,
+                      style: TextStyle(
+                        fontSize: 10,
+                        color: status == CloudSyncStatus.error
+                            ? ws.urgent
+                            : cs.onSurfaceVariant,
+                      ),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ],
+                ),
+              ),
+              Tooltip(
+                message: '立即同步',
+                child: InkWell(
+                  borderRadius: BorderRadius.circular(4),
+                  onTap: status == CloudSyncStatus.syncing
+                      ? null
+                      : onTapSyncNow,
+                  child: Padding(
+                    padding: const EdgeInsets.all(4),
+                    child: status == CloudSyncStatus.syncing
+                        ? SizedBox(
+                            width: 12,
+                            height: 12,
+                            child: CircularProgressIndicator(
+                              strokeWidth: 1.6,
+                              color: cs.primary,
+                            ),
+                          )
+                        : Icon(
+                            Icons.sync_rounded,
+                            size: 14,
+                            color: cs.onSurfaceVariant,
+                          ),
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
       ),
     );
   }

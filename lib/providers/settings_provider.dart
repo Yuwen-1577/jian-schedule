@@ -1,16 +1,31 @@
 import 'package:flutter/material.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../services/ai_gateway_service.dart';
+import '../services/server_contracts.dart';
+
 class SettingsProvider extends ChangeNotifier {
   static const String defaultAiApiUrl =
       'https://api.deepseek.com/chat/completions';
   static const String defaultAiModelName = 'deepseek-chat';
 
+  /// 支持在正式打包时通过 `--dart-define=SUPABASE_URL=...` 与
+  /// `--dart-define=SUPABASE_ANON_KEY=...` 注入官方云端地址，不将真实密钥硬编码进仓库。
+  static const String envSupabaseUrl = String.fromEnvironment('SUPABASE_URL');
+  static const String envSupabaseAnonKey = String.fromEnvironment(
+    'SUPABASE_ANON_KEY',
+  );
+
   ThemeMode _themeMode = ThemeMode.light;
   bool _showWeekends = true;
+  AiRouteMode _aiRouteMode = envSupabaseUrl.isNotEmpty
+      ? AiRouteMode.serverManaged
+      : AiRouteMode.customApiKey;
   String _ocrApiUrl = defaultAiApiUrl;
   String _ocrApiKey = '';
   String _ocrModelName = defaultAiModelName;
+  String _supabaseUrl = envSupabaseUrl;
+  String _supabaseAnonKey = envSupabaseAnonKey;
   bool _initialized = false;
   // 克制的编辑感赤陶暖棕作为默认主强调色（用户可在设置里随时切换）
   Color _seedColor = const Color(0xFFC6613F);
@@ -18,20 +33,55 @@ class SettingsProvider extends ChangeNotifier {
 
   ThemeMode get themeMode => _themeMode;
   bool get showWeekends => _showWeekends;
+  AiRouteMode get aiRouteMode => _aiRouteMode;
   String get ocrApiUrl => _ocrApiUrl;
   String get ocrApiKey => _ocrApiKey;
   String get ocrModelName => _ocrModelName;
+  String get supabaseUrl => _supabaseUrl;
+  String get supabaseAnonKey => _supabaseAnonKey;
+  bool get hasCloudServerConfig =>
+      _supabaseUrl.trim().isNotEmpty && _supabaseAnonKey.trim().isNotEmpty;
   bool get initialized => _initialized;
   Color get seedColor => _seedColor;
+
+  AiGatewayConfig buildAiGatewayConfig({String? userAccessToken}) {
+    return AiGatewayConfig(
+      routeMode: _aiRouteMode,
+      apiUrl: _ocrApiUrl,
+      apiKey: _ocrApiKey,
+      modelName: _ocrModelName,
+      supabaseUrl: _supabaseUrl,
+      supabaseAnonKey: _supabaseAnonKey,
+      userAccessToken: userAccessToken,
+    );
+  }
 
   Future<void> init() async {
     _prefs = await SharedPreferences.getInstance();
     final themeIndex = _prefs!.getInt('themeMode') ?? 0;
-    _themeMode = ThemeMode.values[themeIndex];
+    _themeMode = ThemeMode.values[themeIndex.clamp(0, ThemeMode.values.length - 1)];
     _showWeekends = _prefs!.getBool('showWeekends') ?? true;
     _ocrApiUrl = _prefs!.getString('ocrApiUrl') ?? defaultAiApiUrl;
     _ocrApiKey = _prefs!.getString('ocrApiKey') ?? '';
     _ocrModelName = _prefs!.getString('ocrModelName') ?? defaultAiModelName;
+
+    final savedSupabaseUrl = _prefs!.getString('supabaseUrl') ?? '';
+    final savedSupabaseKey = _prefs!.getString('supabaseAnonKey') ?? '';
+    _supabaseUrl = savedSupabaseUrl.isNotEmpty ? savedSupabaseUrl : envSupabaseUrl;
+    _supabaseAnonKey =
+        savedSupabaseKey.isNotEmpty ? savedSupabaseKey : envSupabaseAnonKey;
+
+    final savedMode = _prefs!.getString('aiRouteMode');
+    if (savedMode == AiRouteMode.serverManaged.name) {
+      _aiRouteMode = AiRouteMode.serverManaged;
+    } else if (savedMode == AiRouteMode.customApiKey.name) {
+      _aiRouteMode = AiRouteMode.customApiKey;
+    } else {
+      _aiRouteMode = hasCloudServerConfig
+          ? AiRouteMode.serverManaged
+          : AiRouteMode.customApiKey;
+    }
+
     final seedColorValue = _prefs!.getInt('seedColor');
     if (seedColorValue != null) {
       _seedColor = Color(seedColorValue);
@@ -58,6 +108,12 @@ class SettingsProvider extends ChangeNotifier {
     notifyListeners();
   }
 
+  Future<void> setAiRouteMode(AiRouteMode mode) async {
+    _aiRouteMode = mode;
+    await _prefs?.setString('aiRouteMode', mode.name);
+    notifyListeners();
+  }
+
   Future<void> setOcrApiUrl(String url) async {
     _ocrApiUrl = url;
     await _prefs?.setString('ocrApiUrl', url);
@@ -73,6 +129,17 @@ class SettingsProvider extends ChangeNotifier {
   Future<void> setOcrModelName(String name) async {
     _ocrModelName = name;
     await _prefs?.setString('ocrModelName', name);
+    notifyListeners();
+  }
+
+  Future<void> setCloudServerConfig({
+    required String url,
+    required String anonKey,
+  }) async {
+    _supabaseUrl = url.trim().replaceAll(RegExp(r'/+$'), '');
+    _supabaseAnonKey = anonKey.trim();
+    await _prefs?.setString('supabaseUrl', _supabaseUrl);
+    await _prefs?.setString('supabaseAnonKey', _supabaseAnonKey);
     notifyListeners();
   }
 }

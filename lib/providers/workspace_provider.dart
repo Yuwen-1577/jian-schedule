@@ -270,6 +270,16 @@ class WorkspaceProvider extends ChangeNotifier {
     await refresh();
   }
 
+  Future<void> addQuizQuestions(
+    String subjectId,
+    List<QuizQuestion> questions,
+  ) async {
+    if (questions.isEmpty) return;
+    await _db.insertQuizQuestions(questions);
+    await loadSubjectDetail(subjectId, notify: false);
+    await refresh();
+  }
+
   /// 支持导入标准 JSON 数组或 `{"questions": [...]}`（兼容你之前 `history_quiz_app` 的题库格式！）。
   Future<int> importQuizJson({
     required String subjectId,

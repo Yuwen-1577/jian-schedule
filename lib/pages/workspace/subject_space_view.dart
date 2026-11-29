@@ -14,6 +14,7 @@ import '../../utils/constants.dart';
 import '../../widgets/app_toast.dart';
 import '../../widgets/desktop_window_bar.dart';
 import '../course_edit_page.dart';
+import 'ai_quiz_sheet.dart';
 import 'note_editor_page.dart';
 import 'quiz_session_page.dart';
 import 'task_event_sheet.dart';
@@ -502,7 +503,7 @@ class _SubjectSpaceViewState extends State<SubjectSpaceView> {
                   ),
                   1 => _buildTasksTab(context, subject, tasks),
                   2 => _buildNotesTab(context, subject, notes),
-                  _ => _buildQuizTab(context, subject, questions, summary),
+                  _ => _buildQuizTab(context, subject, notes, questions, summary),
                 },
               ),
             ),
@@ -797,6 +798,21 @@ class _SubjectSpaceViewState extends State<SubjectSpaceView> {
                             ),
                           ),
                           IconButton(
+                            tooltip: '用这篇速记 AI 出题',
+                            icon: Icon(
+                              Icons.auto_awesome_outlined,
+                              size: 17,
+                              color: cs.primary,
+                            ),
+                            onPressed: () => AiQuizGenerateSheet.show(
+                              context,
+                              subjectId: subject.id,
+                              subjectName: subject.name,
+                              notes: notes,
+                              initialNoteId: note.id,
+                            ),
+                          ),
+                          IconButton(
                             tooltip: '删除速记',
                             icon: Icon(
                               Icons.delete_outline,
@@ -834,6 +850,7 @@ class _SubjectSpaceViewState extends State<SubjectSpaceView> {
   Widget _buildQuizTab(
     BuildContext context,
     Subject subject,
+    List<CourseNote> notes,
     List<QuizQuestion> questions,
     SubjectSummary summary,
   ) {
@@ -911,6 +928,20 @@ class _SubjectSpaceViewState extends State<SubjectSpaceView> {
                         ),
                         label: Text('刷错题 (${summary.wrongQuizCount})'),
                       ),
+                    FilledButton.tonalIcon(
+                      onPressed: () => AiQuizGenerateSheet.show(
+                        context,
+                        subjectId: subject.id,
+                        subjectName: subject.name,
+                        notes: notes,
+                      ),
+                      icon: Icon(
+                        Icons.auto_awesome,
+                        size: 17,
+                        color: cs.primary,
+                      ),
+                      label: const Text('AI 提纲出题'),
+                    ),
                     OutlinedButton.icon(
                       onPressed: () => _showImportQuizDialog(subject),
                       icon: const Icon(Icons.upload_file_outlined, size: 18),

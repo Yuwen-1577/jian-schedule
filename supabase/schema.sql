@@ -154,3 +154,20 @@ begin
     );
   end loop;
 end $$;
+
+-- 9. 官方托管 AI 调用配额审计表（仅服务端 Edge Function 使用 service_role 写入，客户端只读本人记录）
+create table if not exists public.ai_usage_logs (
+  id uuid primary key default gen_random_uuid(),
+  owner_id uuid not null references auth.users(id) on delete cascade,
+  kind text not null default 'text',
+  model text not null default '',
+  created_at timestamptz not null default now()
+);
+
+create index if not exists idx_ai_usage_owner_day
+  on public.ai_usage_logs (owner_id, created_at desc);
+
+alter table public.ai_usage_logs enable row level security;
+drop policy if exists "owner_read_ai_usage" on public.ai_usage_logs;
+create policy "owner_read_ai_usage" on public.ai_usage_logs
+  for select using (auth.uid() = owner_id);

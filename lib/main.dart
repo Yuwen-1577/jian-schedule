@@ -4,6 +4,7 @@ import 'package:home_widget/home_widget.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'dart:io';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
+import 'providers/cloud_sync_provider.dart';
 import 'providers/schedule_provider.dart';
 import 'providers/settings_provider.dart';
 import 'providers/workspace_provider.dart';
@@ -31,6 +32,11 @@ Future<void> main() async {
 
   final settings = SettingsProvider();
   await settings.init();
+  final cloudSync = CloudSyncProvider();
+  await cloudSync.init(
+    supabaseUrl: settings.supabaseUrl,
+    supabaseAnonKey: settings.supabaseAnonKey,
+  );
   runApp(
     MultiProvider(
       providers: [
@@ -46,6 +52,17 @@ Future<void> main() async {
           },
         ),
         ChangeNotifierProvider.value(value: settings),
+        ChangeNotifierProxyProvider<SettingsProvider, CloudSyncProvider>(
+          create: (_) => cloudSync,
+          update: (_, s, cloud) {
+            final c = cloud ?? cloudSync;
+            c.updateServerConfig(
+              supabaseUrl: s.supabaseUrl,
+              supabaseAnonKey: s.supabaseAnonKey,
+            );
+            return c;
+          },
+        ),
       ],
       child: const ScheduleApp(),
     ),

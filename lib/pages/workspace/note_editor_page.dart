@@ -1,10 +1,14 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:provider/provider.dart';
 
 import '../../models/workspace/course_note.dart';
+import '../../providers/workspace_provider.dart';
 import '../../theme/app_theme.dart';
 import '../../theme/responsive.dart';
+import '../../widgets/app_toast.dart';
 import '../../widgets/desktop_window_bar.dart';
+import 'ai_quiz_sheet.dart';
 
 /// 轻量课程 Markdown 速记编辑器与阅读视图（纯 Flutter 零重依赖）。
 class NoteEditorPage extends StatefulWidget {
@@ -77,6 +81,34 @@ class _NoteEditorPageState extends State<NoteEditorPage> {
     Navigator.of(context).pop(note);
   }
 
+  Future<void> _openAiQuizFromDraft() async {
+    final title = _titleController.text.trim();
+    final body = _bodyController.text.trim();
+    final combined = [
+      if (title.isNotEmpty) '# $title',
+      if (body.isNotEmpty) body,
+    ].join('\n\n');
+    if (combined.length < 15) {
+      AppToast.show(context, '请先写一些速记或提纲内容，再使用 AI 出题', isError: true);
+      return;
+    }
+    List<CourseNote> notes = const [];
+    try {
+      notes = context.read<WorkspaceProvider>().notesForSubject(
+        widget.subjectId,
+      );
+    } on ProviderNotFoundException {
+      notes = const [];
+    }
+    await AiQuizGenerateSheet.show(
+      context,
+      subjectId: widget.subjectId,
+      subjectName: widget.subjectName,
+      notes: notes,
+      initialMarkdown: combined,
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
@@ -118,6 +150,19 @@ class _NoteEditorPageState extends State<NoteEditorPage> {
                   ),
                 ],
                 trailing: [
+                  SizedBox(
+                    height: 28,
+                    child: OutlinedButton.icon(
+                      onPressed: _openAiQuizFromDraft,
+                      icon: Icon(
+                        Icons.auto_awesome,
+                        size: 14,
+                        color: cs.primary,
+                      ),
+                      label: const Text('AI 出题'),
+                    ),
+                  ),
+                  const SizedBox(width: Gap.xs),
                   IconButton(
                     tooltip: _isPinned ? '取消置顶' : '置顶到课程顶部',
                     visualDensity: VisualDensity.compact,
@@ -249,6 +294,11 @@ class _NoteEditorPageState extends State<NoteEditorPage> {
           ],
         ),
         actions: [
+          IconButton(
+            tooltip: '用当前速记 AI 出题',
+            icon: Icon(Icons.auto_awesome_outlined, color: cs.primary),
+            onPressed: _openAiQuizFromDraft,
+          ),
           IconButton(
             tooltip: _isPinned ? '取消置顶' : '置顶到课程顶部',
             icon: Icon(

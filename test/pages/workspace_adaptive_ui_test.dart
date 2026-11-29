@@ -153,7 +153,7 @@ void main() {
 
         // 窄屏显示底部 NavigationBar，不显示桌面侧边栏
         expect(find.byType(NavigationBar), findsOneWidget);
-        expect(find.text('本地模式 · 云同步筹备中'), findsNothing);
+        expect(find.text('本地模式 · 登录云同步'), findsNothing);
 
         // 切换到「今日」能看到 DDL/考试倒计时
         await tester.tap(find.text('今日'));
@@ -220,7 +220,7 @@ void main() {
 
         // 宽屏显示左侧固定边栏，无手机底栏
         expect(find.byType(NavigationBar), findsNothing);
-        expect(find.text('本地模式 · 云同步筹备中'), findsOneWidget);
+        expect(find.text('本地模式 · 登录云同步'), findsOneWidget);
         expect(find.text('今日总览'), findsOneWidget);
 
         // 点击边栏课程直接切进 Master-Detail 双栏课程空间

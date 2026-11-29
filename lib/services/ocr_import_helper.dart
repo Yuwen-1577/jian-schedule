@@ -1,8 +1,13 @@
-import 'package:flutter/material.dart';
 import 'package:file_picker/file_picker.dart';
-import 'ocr_import_service.dart';
+import 'package:flutter/material.dart';
+import 'package:provider/provider.dart';
+
+import '../providers/cloud_sync_provider.dart';
 import '../providers/schedule_provider.dart';
 import '../providers/settings_provider.dart';
+import '../widgets/app_toast.dart';
+import 'ai_gateway_service.dart';
+import 'ocr_import_service.dart';
 
 class OcrImportHelper {
   static Future<void> importFromOcr(
@@ -13,8 +18,24 @@ class OcrImportHelper {
     final rootNavigator = Navigator.of(context, rootNavigator: true);
     var loadingOpen = false;
     try {
-      if (settings.ocrApiKey.isEmpty) {
-        _showError(context, '请先配置 OCR 大模型 API Key');
+      CloudSyncProvider? cloud;
+      try {
+        cloud = context.read<CloudSyncProvider>();
+      } on ProviderNotFoundException {
+        cloud = null;
+      }
+
+      final gatewayConfig = settings.buildAiGatewayConfig(
+        userAccessToken: cloud?.session?.accessToken,
+      );
+      if (!gatewayConfig.isReady) {
+        AppToast.show(
+          context,
+          settings.aiRouteMode.name == 'serverManaged'
+              ? '请先登录云端账号使用官方 AI 额度，或在设置中切换为自备 API Key'
+              : '请先在「设置 → AI 与云同步」配置 DeepSeek / OpenAI API Key',
+          isError: true,
+        );
         return;
       }
 
@@ -22,31 +43,31 @@ class OcrImportHelper {
       if (result == null || result.files.isEmpty) return;
 
       final filePath = result.files.first.path;
-      if (filePath == null) return;
+      if (filePath == null || !context.mounted) return;
 
-      if (!context.mounted) return;
-
-      showDialog(
+      showDialog<void>(
         context: context,
         useRootNavigator: true,
         barrierDismissible: false,
         builder: (_) => const AlertDialog(
           content: Row(
             children: [
-              CircularProgressIndicator(),
+              SizedBox(
+                width: 22,
+                height: 22,
+                child: CircularProgressIndicator(strokeWidth: 2.2),
+              ),
               SizedBox(width: 16),
-              Expanded(child: Text("正在调用视觉大模型分析课表结构...")),
+              Expanded(child: Text('正在调用视觉大模型解析课表截图…')),
             ],
           ),
         ),
       );
       loadingOpen = true;
 
-      final courses = await OcrImportService.parseImage(
-        filePath,
-        settings.ocrApiUrl,
-        settings.ocrApiKey,
-        settings.ocrModelName,
+      final courses = await OcrImportService.parseImageWithGateway(
+        imagePath: filePath,
+        gateway: UnifiedAiGateway(config: gatewayConfig),
       );
 
       if (loadingOpen && rootNavigator.mounted) {
@@ -56,23 +77,49 @@ class OcrImportHelper {
       if (!context.mounted) return;
 
       if (courses.isEmpty) {
-        _showError(context, '未识别到任何课程');
+        AppToast.show(context, '未从截图中识别到任何课程', isError: true);
         return;
       }
 
       final confirmed = await showDialog<bool>(
         context: context,
         builder: (ctx) => AlertDialog(
-          title: const Text('导入截图课表'),
-          content: Text('AI 成功识别到 ${courses.length} 门课程，是否追加到当前课表集？'),
+          title: Text('识别到 ${courses.length} 条排课'),
+          content: SizedBox(
+            width: 400,
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxHeight: 320),
+              child: ListView.separated(
+                shrinkWrap: true,
+                itemCount: courses.length,
+                separatorBuilder: (_, _) => const Divider(height: 1),
+                itemBuilder: (_, index) {
+                  final c = courses[index];
+                  return ListTile(
+                    dense: true,
+                    contentPadding: EdgeInsets.zero,
+                    title: Text(
+                      c.name,
+                      style: const TextStyle(fontWeight: FontWeight.w600),
+                    ),
+                    subtitle: Text(
+                      '周${c.day} 第${c.startPeriod}–${c.endPeriod}节'
+                      '${c.room.isNotEmpty ? ' · ${c.room}' : ''}'
+                      '${c.teacher.isNotEmpty ? ' · ${c.teacher}' : ''}',
+                    ),
+                  );
+                },
+              ),
+            ),
+          ),
           actions: [
             TextButton(
               onPressed: () => Navigator.pop(ctx, false),
               child: const Text('取消'),
             ),
-            TextButton(
+            FilledButton(
               onPressed: () => Navigator.pop(ctx, true),
-              child: const Text('导入'),
+              child: const Text('导入到当前学期'),
             ),
           ],
         ),
@@ -81,14 +128,11 @@ class OcrImportHelper {
       if (confirmed == true) {
         final importedCount = await provider.importCoursesToActiveSet(courses);
         if (context.mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(
-              content: Text(
-                importedCount == 0
-                    ? '没有发现新课程，已跳过重复数据'
-                    : '成功导入 $importedCount 门课程',
-              ),
-            ),
+          AppToast.show(
+            context,
+            importedCount == 0
+                ? '没有发现新课程，已自动跳过重复排课'
+                : '已成功导入 $importedCount 条排课记录',
           );
         }
       }
@@ -97,12 +141,9 @@ class OcrImportHelper {
         rootNavigator.pop();
         loadingOpen = false;
       }
-      if (context.mounted) _showError(context, '识别失败: $e');
+      if (context.mounted) {
+        AppToast.show(context, '识图导入失败：$e', isError: true);
+      }
     }
-  }
-
-  static void _showError(BuildContext context, String msg) {
-    if (!context.mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
   }
 }

@@ -10,15 +10,20 @@ import 'package:provider/provider.dart';
 
 import '../../models/schedule_set.dart';
 import '../../models/time_slot.dart';
+import '../../providers/cloud_sync_provider.dart';
 import '../../providers/schedule_provider.dart';
 import '../../providers/settings_provider.dart';
+import '../../providers/workspace_provider.dart';
+import '../../services/ai_gateway_service.dart';
 import '../../services/schedule_backup_file_service.dart';
+import '../../services/server_contracts.dart';
 import '../../services/wakeup_bin_import_helper.dart';
 import '../../theme/app_theme.dart';
 import '../../utils/constants.dart';
 import '../../utils/time_utils.dart';
 import '../../widgets/app_toast.dart';
 import '../../widgets/desktop_window_bar.dart';
+import '../workspace/account_auth_dialog.dart';
 
 /// 桌面端设置分类（Claude Desktop / Linear 两栏偏好设置逻辑，与手机设置页完全解耦）。
 enum DesktopSettingsTab {
@@ -1343,7 +1348,7 @@ class _DataPane extends StatelessWidget {
   }
 }
 
-// ── 6. AI 与云同步（桌面端直接内联表单，告别弹窗填字段） ────────
+// ── 6. AI 与云同步（双模统一 AI 引擎 + Supabase 账号双向增量同步） ──
 
 class _AiAndSyncPane extends StatefulWidget {
   const _AiAndSyncPane();
@@ -1356,7 +1361,12 @@ class _AiAndSyncPaneState extends State<_AiAndSyncPane> {
   late final TextEditingController _urlCtrl;
   late final TextEditingController _keyCtrl;
   late final TextEditingController _modelCtrl;
+  late final TextEditingController _supaUrlCtrl;
+  late final TextEditingController _supaKeyCtrl;
   bool _obscureKey = true;
+  bool _obscureSupaKey = true;
+  bool _showServerConfig = false;
+  bool _testingAi = false;
 
   @override
   void initState() {
@@ -1365,6 +1375,8 @@ class _AiAndSyncPaneState extends State<_AiAndSyncPane> {
     _urlCtrl = TextEditingController(text: s.ocrApiUrl);
     _keyCtrl = TextEditingController(text: s.ocrApiKey);
     _modelCtrl = TextEditingController(text: s.ocrModelName);
+    _supaUrlCtrl = TextEditingController(text: s.supabaseUrl);
+    _supaKeyCtrl = TextEditingController(text: s.supabaseAnonKey);
   }
 
   @override
@@ -1372,29 +1384,273 @@ class _AiAndSyncPaneState extends State<_AiAndSyncPane> {
     _urlCtrl.dispose();
     _keyCtrl.dispose();
     _modelCtrl.dispose();
+    _supaUrlCtrl.dispose();
+    _supaKeyCtrl.dispose();
     super.dispose();
   }
 
-  void _saveAiConfig() {
+  Future<void> _saveAiConfig() async {
     final s = context.read<SettingsProvider>();
-    s.setOcrApiUrl(_urlCtrl.text.trim());
-    s.setOcrApiKey(_keyCtrl.text.trim());
-    s.setOcrModelName(_modelCtrl.text.trim());
-    AppToast.show(context, 'AI 接口配置已保存');
+    await s.setOcrApiUrl(_urlCtrl.text.trim());
+    await s.setOcrApiKey(_keyCtrl.text.trim());
+    await s.setOcrModelName(_modelCtrl.text.trim());
+    if (mounted) AppToast.show(context, 'AI 接口配置已保存');
+  }
+
+  Future<void> _saveServerConfig() async {
+    final s = context.read<SettingsProvider>();
+    await s.setCloudServerConfig(
+      url: _supaUrlCtrl.text.trim(),
+      anonKey: _supaKeyCtrl.text.trim(),
+    );
+    if (mounted) AppToast.show(context, '云端服务地址已保存');
+  }
+
+  Future<void> _testAiConnection() async {
+    final s = context.read<SettingsProvider>();
+    if (s.aiRouteMode == AiRouteMode.customApiKey) {
+      await s.setOcrApiUrl(_urlCtrl.text.trim());
+      await s.setOcrApiKey(_keyCtrl.text.trim());
+      await s.setOcrModelName(_modelCtrl.text.trim());
+    }
+    if (!mounted) return;
+
+    CloudSyncProvider? cloud;
+    try {
+      cloud = context.read<CloudSyncProvider>();
+    } on ProviderNotFoundException {
+      cloud = null;
+    }
+
+    final config = s.buildAiGatewayConfig(
+      userAccessToken: cloud?.session?.accessToken,
+    );
+    setState(() => _testingAi = true);
+    try {
+      final reply = await UnifiedAiGateway(config: config).ping();
+      if (!mounted) return;
+      AppToast.show(
+        context,
+        'AI 连接正常（回复：${reply.length > 20 ? '${reply.substring(0, 20)}…' : reply}）',
+      );
+    } catch (e) {
+      if (!mounted) return;
+      AppToast.show(context, '连接测试失败：$e', isError: true);
+    } finally {
+      if (mounted) setState(() => _testingAi = false);
+    }
+  }
+
+  Future<void> _syncNow(CloudSyncProvider cloud) async {
+    final schedule = context.read<ScheduleProvider>();
+    final workspace = context.read<WorkspaceProvider>();
+    try {
+      final summary = await cloud.syncNow(
+        onDataMerged: () {
+          schedule.loadData();
+          workspace.refresh();
+        },
+      );
+      if (mounted) {
+        AppToast.show(
+          context,
+          '云同步完成（上传 ${summary.pushedCount} 条，拉取 ${summary.pulledCount} 条）',
+        );
+      }
+    } catch (e) {
+      if (mounted) AppToast.show(context, '同步失败：$e', isError: true);
+    }
+  }
+
+  Future<void> _confirmSignOut(CloudSyncProvider cloud) async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('退出云端账号？'),
+        content: const Text('退出后仅停止云端同步，当前设备上的课表、DDL、笔记与题库会全部保留。'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('确认退出'),
+          ),
+        ],
+      ),
+    );
+    if (ok == true) {
+      await cloud.signOut();
+      if (mounted) AppToast.show(context, '已退出登录，当前为本地离线模式');
+    }
   }
 
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
     final ws = WorkspaceColors.of(context);
+    final settings = context.watch<SettingsProvider>();
+    CloudSyncProvider? cloud;
+    try {
+      cloud = context.watch<CloudSyncProvider>();
+    } on ProviderNotFoundException {
+      cloud = null;
+    }
+
+    final loggedIn = cloud?.isLoggedIn ?? false;
+    final isSyncing = cloud?.status == CloudSyncStatus.syncing;
+    final isServerMode = settings.aiRouteMode == AiRouteMode.serverManaged;
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         const _PaneHeader(
           title: 'AI 与云同步',
-          subtitle: '统一配置 DeepSeek / OpenAI 协议接口，驱动课表识图与提纲出题。',
+          subtitle: '管理账号双向增量云同步，以及驱动「课表识图」与「提纲出题」的统一 AI 引擎。',
         ),
+
+        // ── 1. 账号与多端云同步 ──
+        _PrefGroup(
+          title: '账号与多端同步（Supabase / PostgreSQL）',
+          children: [
+            if (loggedIn && cloud != null)
+              _PrefRow(
+                title: cloud.session!.email,
+                subtitle: [
+                  if (cloud.lastSyncedAt != null)
+                    '上次同步：${DateFormat('M/d HH:mm').format(cloud.lastSyncedAt!)}'
+                  else
+                    '已登录云端账号',
+                  if (cloud.pendingDirtyCount > 0)
+                    '待同步 ${cloud.pendingDirtyCount} 条变更'
+                  else
+                    '本机与云端一致',
+                ].join(' · '),
+                trailing: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    FilledButton.tonalIcon(
+                      onPressed: isSyncing ? null : () => _syncNow(cloud!),
+                      icon: isSyncing
+                          ? const SizedBox(
+                              width: 13,
+                              height: 13,
+                              child: CircularProgressIndicator(strokeWidth: 2),
+                            )
+                          : const Icon(Icons.sync_rounded, size: 15),
+                      label: Text(isSyncing ? '同步中…' : '立即同步'),
+                    ),
+                    const SizedBox(width: 8),
+                    OutlinedButton(
+                      onPressed: isSyncing
+                          ? null
+                          : () => _confirmSignOut(cloud!),
+                      child: const Text('退出'),
+                    ),
+                  ],
+                ),
+              )
+            else
+              _PrefRow(
+                title: '本地离线模式',
+                subtitle:
+                    '所有数据默认保存在本地 SQLite v5；登录后自动合并离线数据并支持 Android / Windows 双向同步',
+                trailing: FilledButton.icon(
+                  onPressed: () => AccountAuthDialog.show(
+                    context,
+                    onOpenServerSettings: () =>
+                        setState(() => _showServerConfig = true),
+                  ),
+                  icon: const Icon(Icons.login_rounded, size: 15),
+                  label: const Text('登录 / 注册'),
+                ),
+              ),
+            if (cloud?.lastError != null)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
+                child: Text(
+                  '最近同步提示：${cloud!.lastError}',
+                  style: TextStyle(fontSize: 12, color: ws.urgent),
+                ),
+              ),
+            Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                _PrefRow(
+                  title: '云端服务地址',
+                  subtitle: settings.hasCloudServerConfig
+                      ? settings.supabaseUrl
+                      : '正式发行包自动内置；自建 Supabase 后端可在此手动填写',
+                  trailing: TextButton(
+                    onPressed: () =>
+                        setState(() => _showServerConfig = !_showServerConfig),
+                    child: Text(_showServerConfig ? '收起' : '配置服务'),
+                  ),
+                ),
+                if (_showServerConfig)
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(16, 2, 16, 16),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        TextField(
+                          controller: _supaUrlCtrl,
+                          decoration: const InputDecoration(
+                            labelText: 'Supabase Project URL',
+                            hintText: 'https://xxxx.supabase.co',
+                            isDense: true,
+                          ),
+                        ),
+                        const SizedBox(height: 12),
+                        TextField(
+                          controller: _supaKeyCtrl,
+                          obscureText: _obscureSupaKey,
+                          decoration: InputDecoration(
+                            labelText: 'Supabase Anon Key',
+                            hintText: 'eyJhbGciOi...',
+                            isDense: true,
+                            suffixIcon: IconButton(
+                              icon: Icon(
+                                _obscureSupaKey
+                                    ? Icons.visibility_outlined
+                                    : Icons.visibility_off_outlined,
+                                size: 18,
+                              ),
+                              onPressed: () => setState(
+                                () => _obscureSupaKey = !_obscureSupaKey,
+                              ),
+                            ),
+                          ),
+                        ),
+                        const SizedBox(height: 12),
+                        Align(
+                          alignment: Alignment.centerRight,
+                          child: FilledButton.tonal(
+                            onPressed: _saveServerConfig,
+                            child: const Text('保存服务地址'),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+              ],
+            ),
+          ],
+        ),
+
+        const SizedBox(height: 24),
+
+        // ── 2. 统一 AI 引擎 ──
+        Text(
+          '统一 AI 引擎（课表识图 & 提纲出题）',
+          style: TextStyle(
+            fontSize: 12,
+            fontWeight: FontWeight.w600,
+            color: cs.onSurfaceVariant,
+          ),
+        ),
+        const SizedBox(height: 8),
         Container(
           padding: const EdgeInsets.all(18),
           decoration: BoxDecoration(
@@ -1405,91 +1661,162 @@ class _AiAndSyncPaneState extends State<_AiAndSyncPane> {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              TextField(
-                controller: _urlCtrl,
-                decoration: const InputDecoration(
-                  labelText: 'API Base URL',
-                  hintText: 'https://api.deepseek.com/v1',
-                  isDense: true,
-                ),
-              ),
-              const SizedBox(height: 14),
-              TextField(
-                controller: _keyCtrl,
-                obscureText: _obscureKey,
-                decoration: InputDecoration(
-                  labelText: 'API Key（BYOK 自带密钥）',
-                  hintText: 'sk-...',
-                  isDense: true,
-                  suffixIcon: IconButton(
-                    icon: Icon(
-                      _obscureKey
-                          ? Icons.visibility_outlined
-                          : Icons.visibility_off_outlined,
-                      size: 18,
+              Row(
+                children: [
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        const Text(
+                          '推理路由模式',
+                          style: TextStyle(
+                            fontSize: 13.5,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                        const SizedBox(height: 2),
+                        Text(
+                          isServerMode
+                              ? '经由服务端 Edge Function 代理调用 DeepSeek，客户端零密钥暴露'
+                              : '直连你自己的 DeepSeek / 百炼 / OpenAI 兼容接口（BYOK）',
+                          style: TextStyle(
+                            fontSize: 12,
+                            color: cs.onSurfaceVariant,
+                          ),
+                        ),
+                      ],
                     ),
-                    onPressed: () => setState(() => _obscureKey = !_obscureKey),
+                  ),
+                  const SizedBox(width: 12),
+                  SegmentedButton<AiRouteMode>(
+                    showSelectedIcon: false,
+                    segments: const [
+                      ButtonSegment(
+                        value: AiRouteMode.serverManaged,
+                        label: Text('官方托管'),
+                      ),
+                      ButtonSegment(
+                        value: AiRouteMode.customApiKey,
+                        label: Text('自备 Key'),
+                      ),
+                    ],
+                    selected: {settings.aiRouteMode},
+                    onSelectionChanged: (v) => settings.setAiRouteMode(v.first),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 16),
+              if (isServerMode)
+                Container(
+                  padding: const EdgeInsets.all(14),
+                  decoration: BoxDecoration(
+                    color: ws.sidebarBg.withValues(alpha: 0.65),
+                    borderRadius: BorderRadius.circular(8),
+                    border: Border.all(color: ws.subtleBorder, width: 0.75),
+                  ),
+                  child: Row(
+                    children: [
+                      Icon(
+                        loggedIn && settings.hasCloudServerConfig
+                            ? Icons.verified_outlined
+                            : Icons.lock_outline,
+                        size: 18,
+                        color: loggedIn && settings.hasCloudServerConfig
+                            ? ws.done
+                            : cs.primary,
+                      ),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: Text(
+                          loggedIn && settings.hasCloudServerConfig
+                              ? '已就绪：使用当前云端账号 JWT 鉴权，享每日免费 AI 识图与出题配额。'
+                              : !settings.hasCloudServerConfig
+                              ? '需先在上方配置云端服务地址并登录账号，或切换至「自备 Key」直连 DeepSeek。'
+                              : '请先在上方登录账号以激活官方托管免费额度，或切换至「自备 Key」。',
+                          style: TextStyle(
+                            fontSize: 12.5,
+                            color: cs.onSurfaceVariant,
+                            height: 1.45,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                )
+              else ...[
+                TextField(
+                  controller: _urlCtrl,
+                  decoration: const InputDecoration(
+                    labelText: 'API Base URL',
+                    hintText: 'https://api.deepseek.com/chat/completions',
+                    isDense: true,
                   ),
                 ),
-              ),
-              const SizedBox(height: 14),
-              TextField(
-                controller: _modelCtrl,
-                decoration: const InputDecoration(
-                  labelText: 'Model Name',
-                  hintText: 'deepseek-chat',
-                  isDense: true,
+                const SizedBox(height: 14),
+                TextField(
+                  controller: _keyCtrl,
+                  obscureText: _obscureKey,
+                  decoration: InputDecoration(
+                    labelText: 'API Key（BYOK 自带密钥）',
+                    hintText: 'sk-...',
+                    isDense: true,
+                    suffixIcon: IconButton(
+                      icon: Icon(
+                        _obscureKey
+                            ? Icons.visibility_outlined
+                            : Icons.visibility_off_outlined,
+                        size: 18,
+                      ),
+                      onPressed: () =>
+                          setState(() => _obscureKey = !_obscureKey),
+                    ),
+                  ),
                 ),
-              ),
+                const SizedBox(height: 14),
+                TextField(
+                  controller: _modelCtrl,
+                  decoration: const InputDecoration(
+                    labelText: 'Model Name',
+                    hintText: 'deepseek-chat',
+                    isDense: true,
+                  ),
+                ),
+              ],
               const SizedBox(height: 16),
               Row(
                 children: [
                   Expanded(
                     child: Text(
-                      '支持 DeepSeek / 百炼 / OpenAI 兼容协议；账号上线后可切官方托管额度。',
+                      '支持自动补全 /chat/completions；识图导课需模型支持 Vision。',
                       style: TextStyle(
                         fontSize: 12,
                         color: cs.onSurfaceVariant,
                       ),
                     ),
                   ),
-                  const SizedBox(width: 12),
-                  FilledButton(
-                    onPressed: _saveAiConfig,
-                    child: const Text('保存配置'),
+                  const SizedBox(width: 10),
+                  OutlinedButton.icon(
+                    onPressed: _testingAi ? null : _testAiConnection,
+                    icon: _testingAi
+                        ? const SizedBox(
+                            width: 13,
+                            height: 13,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          )
+                        : const Icon(Icons.network_check_outlined, size: 15),
+                    label: Text(_testingAi ? '测试中…' : '测试连通性'),
                   ),
+                  if (!isServerMode) ...[
+                    const SizedBox(width: 8),
+                    FilledButton(
+                      onPressed: _saveAiConfig,
+                      child: const Text('保存配置'),
+                    ),
+                  ],
                 ],
               ),
             ],
           ),
-        ),
-        const SizedBox(height: 20),
-        _PrefGroup(
-          title: '账号与多端同步',
-          children: [
-            _PrefRow(
-              title: '云同步状态',
-              subtitle: '当前所有数据安全保存在本地 SQLite v5，已预留 Supabase 双向增量同步契约',
-              trailing: Container(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 10,
-                  vertical: 4,
-                ),
-                decoration: BoxDecoration(
-                  color: cs.onSurface.withValues(alpha: 0.06),
-                  borderRadius: BorderRadius.circular(6),
-                ),
-                child: Text(
-                  '本地模式',
-                  style: TextStyle(
-                    fontSize: 12,
-                    fontWeight: FontWeight.w500,
-                    color: cs.onSurfaceVariant,
-                  ),
-                ),
-              ),
-            ),
-          ],
         ),
       ],
     );

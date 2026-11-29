@@ -1,69 +1,182 @@
 import 'package:flutter/material.dart';
+import 'package:intl/intl.dart';
 import 'package:provider/provider.dart';
+
+import '../../providers/cloud_sync_provider.dart';
+import '../../providers/schedule_provider.dart';
 import '../../providers/settings_provider.dart';
+import '../../providers/workspace_provider.dart';
+import '../../services/ai_gateway_service.dart';
+import '../../services/server_contracts.dart';
+import '../../widgets/app_toast.dart';
+import '../workspace/account_auth_dialog.dart';
 import 'settings_widgets.dart';
 
-class OcrConfigSection extends StatelessWidget {
+/// 手机端设置页的「账号云同步 + 统一 AI 引擎」配置区（与桌面两栏设置共享同一套状态与服务）。
+class OcrConfigSection extends StatefulWidget {
   const OcrConfigSection({super.key});
 
-  void _editOcrConfig(
+  @override
+  State<OcrConfigSection> createState() => _OcrConfigSectionState();
+}
+
+class _OcrConfigSectionState extends State<OcrConfigSection> {
+  bool _testingAi = false;
+
+  void _editTextField(
     BuildContext context,
     String title,
     String initialValue,
-    Function(String) onSave, {
+    Future<void> Function(String) onSave, {
     bool isPassword = false,
+    String? hint,
   }) {
     final controller = TextEditingController(text: initialValue);
-    showDialog(
+    showDialog<void>(
       context: context,
       builder: (ctx) => AlertDialog(
         title: Text('修改 $title'),
         content: TextField(
           controller: controller,
           obscureText: isPassword,
-          decoration: InputDecoration(hintText: '请输入 $title'),
+          decoration: InputDecoration(hintText: hint ?? '请输入 $title'),
         ),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(ctx),
             child: const Text('取消'),
           ),
-          TextButton(
-            onPressed: () {
-              onSave(controller.text.trim());
-              Navigator.pop(ctx);
+          FilledButton(
+            onPressed: () async {
+              await onSave(controller.text.trim());
+              if (ctx.mounted) Navigator.pop(ctx);
             },
             child: const Text('保存'),
           ),
         ],
       ),
+    ).whenComplete(controller.dispose);
+  }
+
+  void _editServerConfig(BuildContext context, SettingsProvider settings) {
+    final urlCtrl = TextEditingController(text: settings.supabaseUrl);
+    final keyCtrl = TextEditingController(text: settings.supabaseAnonKey);
+    showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('配置云端服务 (Supabase)'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            TextField(
+              controller: urlCtrl,
+              decoration: const InputDecoration(
+                labelText: 'Supabase Project URL',
+                hintText: 'https://xxxx.supabase.co',
+              ),
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              controller: keyCtrl,
+              obscureText: true,
+              decoration: const InputDecoration(
+                labelText: 'Supabase Anon Key',
+                hintText: 'eyJhbGciOi...',
+              ),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () async {
+              await settings.setCloudServerConfig(
+                url: urlCtrl.text.trim(),
+                anonKey: keyCtrl.text.trim(),
+              );
+              if (ctx.mounted) Navigator.pop(ctx);
+              if (context.mounted) AppToast.show(context, '云端服务地址已保存');
+            },
+            child: const Text('保存'),
+          ),
+        ],
+      ),
+    ).whenComplete(() {
+      urlCtrl.dispose();
+      keyCtrl.dispose();
+    });
+  }
+
+  Future<void> _testAiConnection() async {
+    final settings = context.read<SettingsProvider>();
+    CloudSyncProvider? cloud;
+    try {
+      cloud = context.read<CloudSyncProvider>();
+    } on ProviderNotFoundException {
+      cloud = null;
+    }
+    final config = settings.buildAiGatewayConfig(
+      userAccessToken: cloud?.session?.accessToken,
     );
+    setState(() => _testingAi = true);
+    try {
+      final reply = await UnifiedAiGateway(config: config).ping();
+      if (!mounted) return;
+      AppToast.show(
+        context,
+        'AI 连接正常（回复：${reply.length > 18 ? '${reply.substring(0, 18)}…' : reply}）',
+      );
+    } catch (e) {
+      if (!mounted) return;
+      AppToast.show(context, '连接测试失败：$e', isError: true);
+    } finally {
+      if (mounted) setState(() => _testingAi = false);
+    }
+  }
+
+  Future<void> _syncNow(CloudSyncProvider cloud) async {
+    final schedule = context.read<ScheduleProvider>();
+    final workspace = context.read<WorkspaceProvider>();
+    try {
+      final summary = await cloud.syncNow(
+        onDataMerged: () {
+          schedule.loadData();
+          workspace.refresh();
+        },
+      );
+      if (mounted) {
+        AppToast.show(
+          context,
+          '云同步完成（上传 ${summary.pushedCount} 条，拉取 ${summary.pulledCount} 条）',
+        );
+      }
+    } catch (e) {
+      if (mounted) AppToast.show(context, '同步失败：$e', isError: true);
+    }
   }
 
   void _showApiTutorial(BuildContext context) {
-    showDialog(
+    showDialog<void>(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: const Text('获取 API Key 教程'),
+        title: const Text('AI 模式说明'),
         content: const SingleChildScrollView(
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               Text(
-                '默认已预设 DeepSeek 接口（支持视觉识图与提纲出题），也兼容阿里云百炼、OpenAI 等任意 OpenAI 协议接口。后续上线账号服务后将支持免配置官方免费额度。',
+                '统一支持「官方托管额度」与「自备 API Key (BYOK)」双模式，同时驱动课表识图与 Markdown 提纲出题。',
                 style: TextStyle(fontWeight: FontWeight.bold),
               ),
               SizedBox(height: 12),
-              Text('1. 访问 platform.deepseek.com（或任意兼容平台）并登录。'),
+              Text('• 官方托管：登录简课表账号后即享每日免费额度，无需配置任何密钥。'),
               SizedBox(height: 4),
-              Text('2. 在控制台创建 API Key（通常以 sk- 开头）并复制。'),
+              Text('• 自备 Key：支持 DeepSeek、阿里云百炼、OpenAI 等任意兼容协议接口。'),
               SizedBox(height: 4),
-              Text('3. 将其粘贴到下方「API Key」设置项即可使用。'),
-              SizedBox(height: 12),
-              Text(
-                '注：如需使用其他模型服务商，对应修改 API Base URL 和 Model Name 即可。',
-                style: TextStyle(color: Colors.grey, fontSize: 12),
-              ),
+              Text('• 如在 platform.deepseek.com 申请 Key，填入即可无限量使用。'),
             ],
           ),
         ),
@@ -79,63 +192,188 @@ class OcrConfigSection extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
     final settings = context.watch<SettingsProvider>();
+    CloudSyncProvider? cloud;
+    try {
+      cloud = context.watch<CloudSyncProvider>();
+    } on ProviderNotFoundException {
+      cloud = null;
+    }
+
+    final loggedIn = cloud?.isLoggedIn ?? false;
+    final isSyncing = cloud?.status == CloudSyncStatus.syncing;
+    final isServerMode = settings.aiRouteMode == AiRouteMode.serverManaged;
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        const SectionTitle(title: 'AI 模型配置（自带 Key）'),
+        const SectionTitle(title: '账号与云同步'),
         Card(
           child: Column(
             children: [
-              ListTile(
-                leading: const Icon(Icons.help_outline, color: Colors.blue),
-                title: const Text(
-                  '如何获取免费的 API Key？',
-                  style: TextStyle(color: Colors.blue),
+              if (loggedIn && cloud != null) ...[
+                ListTile(
+                  leading: Icon(Icons.cloud_done_outlined, color: cs.primary),
+                  title: Text(cloud.session!.email),
+                  subtitle: Text(
+                    cloud.lastSyncedAt != null
+                        ? '上次同步：${DateFormat('M/d HH:mm').format(cloud.lastSyncedAt!)}'
+                        : '已连接多端云同步',
+                  ),
+                  trailing: FilledButton.tonal(
+                    onPressed: isSyncing ? null : () => _syncNow(cloud!),
+                    child: Text(isSyncing ? '同步中' : '同步'),
+                  ),
                 ),
+                const Divider(height: 1),
+                ListTile(
+                  leading: Icon(Icons.logout_rounded, color: cs.error),
+                  title: Text('退出账号', style: TextStyle(color: cs.error)),
+                  subtitle: const Text('仅断开同步凭证，不删除本机数据'),
+                  onTap: isSyncing
+                      ? null
+                      : () async {
+                          await cloud!.signOut();
+                          if (context.mounted) {
+                            AppToast.show(context, '已退出登录');
+                          }
+                        },
+                ),
+              ] else
+                ListTile(
+                  leading: Icon(Icons.cloud_sync_outlined, color: cs.primary),
+                  title: const Text('登录 / 注册云同步账号'),
+                  subtitle: const Text('Android 与 Windows 双向增量同步'),
+                  trailing: const Icon(Icons.chevron_right),
+                  onTap: () => AccountAuthDialog.show(
+                    context,
+                    onOpenServerSettings: () =>
+                        _editServerConfig(context, settings),
+                  ),
+                ),
+              const Divider(height: 1),
+              ListTile(
+                leading: const Icon(Icons.dns_outlined),
+                title: const Text('云端服务地址 (Supabase)'),
+                subtitle: Text(
+                  settings.hasCloudServerConfig
+                      ? settings.supabaseUrl
+                      : '未配置（自建后端可点击填写）',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+                trailing: const Icon(Icons.edit, size: 18),
+                onTap: () => _editServerConfig(context, settings),
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 20),
+
+        const SectionTitle(title: '统一 AI 引擎（识图 & 提纲出题）'),
+        Card(
+          child: Column(
+            children: [
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 12, 16, 8),
+                child: Row(
+                  children: [
+                    const Expanded(
+                      child: Text(
+                        '路由模式',
+                        style: TextStyle(
+                          fontSize: 14,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ),
+                    SegmentedButton<AiRouteMode>(
+                      showSelectedIcon: false,
+                      segments: const [
+                        ButtonSegment(
+                          value: AiRouteMode.serverManaged,
+                          label: Text('官方托管'),
+                        ),
+                        ButtonSegment(
+                          value: AiRouteMode.customApiKey,
+                          label: Text('自备 Key'),
+                        ),
+                      ],
+                      selected: {settings.aiRouteMode},
+                      onSelectionChanged: (v) =>
+                          settings.setAiRouteMode(v.first),
+                    ),
+                  ],
+                ),
+              ),
+              const Divider(height: 1),
+              ListTile(
+                leading: Icon(Icons.help_outline, color: cs.primary),
+                title: Text('查看模式说明', style: TextStyle(color: cs.primary)),
                 onTap: () => _showApiTutorial(context),
               ),
+              if (!isServerMode) ...[
+                const Divider(height: 1),
+                ListTile(
+                  title: const Text('API Base URL'),
+                  subtitle: Text(
+                    settings.ocrApiUrl.isEmpty ? '未设置' : settings.ocrApiUrl,
+                  ),
+                  trailing: const Icon(Icons.edit, size: 18),
+                  onTap: () => _editTextField(
+                    context,
+                    'API Base URL',
+                    settings.ocrApiUrl,
+                    settings.setOcrApiUrl,
+                    hint: 'https://api.deepseek.com/chat/completions',
+                  ),
+                ),
+                const Divider(height: 1),
+                ListTile(
+                  title: const Text('API Key'),
+                  subtitle: Text(
+                    settings.ocrApiKey.isEmpty ? '未设置' : '••••••••',
+                  ),
+                  trailing: const Icon(Icons.edit, size: 18),
+                  onTap: () => _editTextField(
+                    context,
+                    'API Key',
+                    settings.ocrApiKey,
+                    settings.setOcrApiKey,
+                    isPassword: true,
+                    hint: 'sk-...',
+                  ),
+                ),
+                const Divider(height: 1),
+                ListTile(
+                  title: const Text('Model Name'),
+                  subtitle: Text(
+                    settings.ocrModelName.isEmpty
+                        ? '未设置'
+                        : settings.ocrModelName,
+                  ),
+                  trailing: const Icon(Icons.edit, size: 18),
+                  onTap: () => _editTextField(
+                    context,
+                    'Model Name',
+                    settings.ocrModelName,
+                    settings.setOcrModelName,
+                    hint: 'deepseek-chat',
+                  ),
+                ),
+              ],
               const Divider(height: 1),
               ListTile(
-                title: const Text('API Base URL'),
-                subtitle: Text(
-                  settings.ocrApiUrl.isEmpty ? '未设置' : settings.ocrApiUrl,
-                ),
-                trailing: const Icon(Icons.edit, size: 18),
-                onTap: () => _editOcrConfig(
-                  context,
-                  'API Base URL',
-                  settings.ocrApiUrl,
-                  settings.setOcrApiUrl,
-                ),
-              ),
-              const Divider(height: 1),
-              ListTile(
-                title: const Text('API Key'),
-                subtitle: Text(settings.ocrApiKey.isEmpty ? '未设置' : '••••••••'),
-                trailing: const Icon(Icons.edit, size: 18),
-                onTap: () => _editOcrConfig(
-                  context,
-                  'API Key',
-                  settings.ocrApiKey,
-                  settings.setOcrApiKey,
-                  isPassword: true,
-                ),
-              ),
-              const Divider(height: 1),
-              ListTile(
-                title: const Text('Model Name'),
-                subtitle: Text(
-                  settings.ocrModelName.isEmpty ? '未设置' : settings.ocrModelName,
-                ),
-                trailing: const Icon(Icons.edit, size: 18),
-                onTap: () => _editOcrConfig(
-                  context,
-                  'Model Name',
-                  settings.ocrModelName,
-                  settings.setOcrModelName,
-                ),
+                leading: _testingAi
+                    ? const SizedBox(
+                        width: 18,
+                        height: 18,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      )
+                    : const Icon(Icons.network_check_outlined),
+                title: Text(_testingAi ? '正在测试连通性…' : '测试 AI 连通性'),
+                onTap: _testingAi ? null : _testAiConnection,
               ),
             ],
           ),
