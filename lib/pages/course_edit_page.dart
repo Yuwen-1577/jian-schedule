@@ -1,8 +1,11 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_colorpicker/flutter_colorpicker.dart';
 import 'package:provider/provider.dart';
 import 'package:uuid/uuid.dart';
 import '../models/course.dart';
 import '../providers/schedule_provider.dart';
+import '../providers/workspace_provider.dart';
 import '../theme/app_theme.dart';
 import '../theme/responsive.dart';
 import '../utils/constants.dart';
@@ -44,7 +47,7 @@ class CourseEditBottomSheet extends StatefulWidget {
         builder: (_) => Dialog(
           clipBehavior: Clip.antiAlias,
           child: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 520, maxHeight: 680),
+            constraints: const BoxConstraints(maxWidth: 540, maxHeight: 700),
             child: editor,
           ),
         ),
@@ -103,7 +106,7 @@ class _CourseEditBottomSheetState extends State<CourseEditBottomSheet> {
     _duration = course?.duration ?? widget.initialDuration ?? 2;
     _activeWeeks = List.from(course?.activeWeeks ?? []);
     if (_activeWeeks.isEmpty && course == null) {
-      _activeWeeks = List.generate(maxWeekCount, (i) => i + 1);
+      _activeWeeks = List.generate(16, (i) => i + 1);
     }
     _colorValue = course?.colorValue ?? presetColors[0];
     final reminder = course?.reminderMinutesBefore ?? 15;
@@ -272,103 +275,122 @@ class _CourseEditBottomSheetState extends State<CourseEditBottomSheet> {
                 textAlign: TextAlign.center,
               ),
               content: SizedBox(
-                width: double.maxFinite,
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Flexible(
-                      child: GridView.builder(
-                        shrinkWrap: true,
-                        itemCount: maxWeekCount,
-                        gridDelegate:
-                            const SliverGridDelegateWithFixedCrossAxisCount(
-                              crossAxisCount: 5,
-                              mainAxisSpacing: 8,
-                              crossAxisSpacing: 8,
-                            ),
-                        itemBuilder: (context, index) {
-                          final week = index + 1;
-                          final isSelected = tempWeeks.contains(week);
-                          return InkWell(
-                            onTap: () {
-                              setDialogState(() {
-                                if (isSelected) {
-                                  tempWeeks.remove(week);
-                                } else {
-                                  tempWeeks.add(week);
-                                }
-                              });
-                            },
-                            child: Container(
-                              alignment: Alignment.center,
-                              decoration: BoxDecoration(
-                                shape: BoxShape.circle,
-                                color: isSelected
-                                    ? cs.primary
-                                    : cs.surfaceContainerHigh,
+                width: 320,
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(maxHeight: 380),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Flexible(
+                        child: GridView.builder(
+                          shrinkWrap: true,
+                          itemCount: maxWeekCount,
+                          gridDelegate:
+                              const SliverGridDelegateWithFixedCrossAxisCount(
+                                crossAxisCount: 5,
+                                mainAxisSpacing: 8,
+                                crossAxisSpacing: 8,
                               ),
-                              child: Text(
-                                '$week',
-                                style: TextStyle(
+                          itemBuilder: (context, index) {
+                            final week = index + 1;
+                            final isSelected = tempWeeks.contains(week);
+                            return InkWell(
+                              customBorder: const CircleBorder(),
+                              onTap: () {
+                                setDialogState(() {
+                                  if (isSelected) {
+                                    tempWeeks.remove(week);
+                                  } else {
+                                    tempWeeks.add(week);
+                                  }
+                                });
+                              },
+                              child: Container(
+                                alignment: Alignment.center,
+                                decoration: BoxDecoration(
+                                  shape: BoxShape.circle,
                                   color: isSelected
-                                      ? cs.onPrimary
-                                      : cs.onSurface,
-                                  fontWeight: isSelected
-                                      ? FontWeight.bold
-                                      : FontWeight.normal,
+                                      ? cs.primary
+                                      : cs.surfaceContainerHigh,
+                                ),
+                                child: Text(
+                                  '$week',
+                                  style: TextStyle(
+                                    color: isSelected
+                                        ? cs.onPrimary
+                                        : cs.onSurface,
+                                    fontWeight: isSelected
+                                        ? FontWeight.bold
+                                        : FontWeight.normal,
+                                    fontFeatures: tabularFigureFeatures,
+                                  ),
                                 ),
                               ),
-                            ),
-                          );
-                        },
+                            );
+                          },
+                        ),
                       ),
-                    ),
-                    const SizedBox(height: 16),
-                    Row(
-                      mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-                      children: [
-                        TextButton(
-                          onPressed: () {
-                            setDialogState(() {
-                              tempWeeks.clear();
-                              tempWeeks.addAll(
-                                List.generate(maxWeekCount, (i) => i + 1),
-                              );
-                            });
-                          },
-                          child: const Text('全周'),
-                        ),
-                        TextButton(
-                          onPressed: () {
-                            setDialogState(() {
-                              tempWeeks.clear();
-                              tempWeeks.addAll(
-                                List.generate(
-                                  maxWeekCount,
-                                  (i) => i + 1,
-                                ).where((w) => w % 2 == 1),
-                              );
-                            });
-                          },
-                          child: const Text('单周'),
-                        ),
-                        TextButton(
-                          onPressed: () {
-                            setDialogState(() {
-                              tempWeeks.clear();
-                              tempWeeks.addAll(
-                                List.generate(
-                                  maxWeekCount,
-                                  (i) => i + 1,
-                                ).where((w) => w % 2 == 0),
-                              );
-                            });
-                          },
-                          child: const Text('双周'),
-                        ),
-                      ],
-                    ),
-                  ],
+                      const SizedBox(height: 12),
+                      Wrap(
+                        spacing: 4,
+                        alignment: WrapAlignment.center,
+                        children: [
+                          TextButton(
+                            onPressed: () {
+                              setDialogState(() {
+                                tempWeeks
+                                  ..clear()
+                                  ..addAll(List.generate(16, (i) => i + 1));
+                              });
+                            },
+                            child: const Text('1–16周'),
+                          ),
+                          TextButton(
+                            onPressed: () {
+                              setDialogState(() {
+                                tempWeeks
+                                  ..clear()
+                                  ..addAll(
+                                    List.generate(maxWeekCount, (i) => i + 1),
+                                  );
+                              });
+                            },
+                            child: const Text('全周'),
+                          ),
+                          TextButton(
+                            onPressed: () {
+                              setDialogState(() {
+                                tempWeeks
+                                  ..clear()
+                                  ..addAll(
+                                    List.generate(
+                                      maxWeekCount,
+                                      (i) => i + 1,
+                                    ).where((w) => w % 2 == 1),
+                                  );
+                              });
+                            },
+                            child: const Text('单周'),
+                          ),
+                          TextButton(
+                            onPressed: () {
+                              setDialogState(() {
+                                tempWeeks
+                                  ..clear()
+                                  ..addAll(
+                                    List.generate(
+                                      maxWeekCount,
+                                      (i) => i + 1,
+                                    ).where((w) => w % 2 == 0),
+                                  );
+                              });
+                            },
+                            child: const Text('双周'),
+                          ),
+                        ],
+                      ),
+                    ],
+                  ),
                 ),
               ),
               actions: [
@@ -529,114 +551,678 @@ class _CourseEditBottomSheetState extends State<CourseEditBottomSheet> {
     }
   }
 
+  bool _sameWeeks(List<int> a, List<int> b) {
+    if (a.length != b.length) return false;
+    final sa = List<int>.from(a)..sort();
+    final sb = List<int>.from(b)..sort();
+    for (int i = 0; i < sa.length; i++) {
+      if (sa[i] != sb[i]) return false;
+    }
+    return true;
+  }
+
+  void _pickDesktopCustomColor() {
+    var pickerColor = intToColor(_colorValue);
+    showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('自定义课程颜色'),
+        content: SingleChildScrollView(
+          child: ColorPicker(
+            pickerColor: pickerColor,
+            onColorChanged: (c) => pickerColor = c,
+            enableAlpha: false,
+            labelTypes: const [],
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () {
+              setState(() => _colorValue = pickerColor.toARGB32());
+              Navigator.pop(ctx);
+            },
+            child: const Text('确定'),
+          ),
+        ],
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
     final isEditing = widget.initialCourse != null;
-
     final wide = isDesktopLayout(MediaQuery.sizeOf(context).width);
     final wsColors = WorkspaceColors.of(context);
+
     return PopScope(
       canPop: _allowPop,
       onPopInvokedWithResult: (didPop, result) {
         if (!didPop) _attemptClose();
       },
+      child: wide
+          ? _buildDesktopDialog(context, cs, wsColors, isEditing)
+          : _buildMobileSheet(context, cs, isEditing),
+    );
+  }
+
+  Widget _buildDesktopDialog(
+    BuildContext context,
+    ColorScheme cs,
+    WorkspaceColors wsColors,
+    bool isEditing,
+  ) {
+    final slotsCount = context.watch<ScheduleProvider>().timeSlots.length;
+    final maxPeriods = slotsCount > 0 ? slotsCount : 12;
+    final safeStart = _startPeriod.clamp(1, maxPeriods);
+    final maxDur = (maxPeriods - safeStart + 1).clamp(1, maxPeriods);
+    final safeDur = _duration.clamp(1, maxDur);
+
+    WorkspaceProvider? ws;
+    try {
+      ws = context.read<WorkspaceProvider>();
+    } on ProviderNotFoundException {
+      ws = null;
+    }
+    final subjects = (!isEditing && ws != null)
+        ? ws.subjects
+        : const <SubjectSummary>[];
+
+    final weeks1to16 = List.generate(16, (i) => i + 1);
+    final weeksAll = List.generate(maxWeekCount, (i) => i + 1);
+    final weeksOdd = weeks1to16.where((w) => w % 2 == 1).toList();
+    final weeksEven = weeks1to16.where((w) => w % 2 == 0).toList();
+
+    return CallbackShortcuts(
+      bindings: {
+        const SingleActivator(LogicalKeyboardKey.escape): () {
+          if (!_submitting) _attemptClose();
+        },
+      },
       child: Container(
-        padding: EdgeInsets.all(wide ? Gap.lg : Gap.xl),
-        decoration: BoxDecoration(
-          color: wide ? wsColors.cardBg : cs.surfaceContainerLow,
-          borderRadius: wide
-              ? BorderRadius.circular(AppRadius.md)
-              : const BorderRadius.vertical(top: Radius.circular(AppRadius.lg)),
-        ),
+        color: wsColors.cardBg,
         child: Form(
           key: _formKey,
-          child: SingleChildScrollView(
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              // 顶部标题栏：左标题 + 右侧删除/关闭（与其他桌面弹窗一致）
+              Padding(
+                padding: const EdgeInsets.fromLTRB(
+                  Gap.lg,
+                  Gap.md,
+                  Gap.sm,
+                  Gap.sm,
+                ),
+                child: Row(
                   children: [
-                    IconButton(
-                      icon: const Icon(Icons.close),
-                      tooltip: '关闭',
-                      onPressed: _submitting ? null : _attemptClose,
+                    Icon(
+                      isEditing
+                          ? Icons.edit_calendar_outlined
+                          : Icons.calendar_month_outlined,
+                      size: 18,
+                      color: cs.primary,
                     ),
+                    const SizedBox(width: 8),
                     Expanded(
                       child: Text(
-                        isEditing ? '编辑课程' : '添加课程',
-                        style: TextStyle(
-                          fontSize: 20,
-                          fontWeight: FontWeight.bold,
-                          color: cs.onSurface,
+                        isEditing ? '编辑排课' : '新建课程',
+                        style: const TextStyle(
+                          fontSize: 16.5,
+                          fontWeight: FontWeight.w700,
                         ),
-                        textAlign: TextAlign.center,
                       ),
                     ),
                     if (isEditing)
                       IconButton(
-                        icon: const Icon(
-                          Icons.delete_outline,
-                          color: Colors.red,
-                        ),
                         tooltip: '删除课程',
+                        visualDensity: VisualDensity.compact,
+                        icon: Icon(
+                          Icons.delete_outline,
+                          size: 18,
+                          color: cs.error,
+                        ),
                         onPressed: _submitting ? null : _delete,
-                      )
-                    else
-                      const SizedBox(width: 48),
-                  ],
-                ),
-                const SizedBox(height: Gap.xl),
-                TextFormField(
-                  controller: _nameCtrl,
-                  decoration: const InputDecoration(labelText: '课程名称'),
-                  validator: (v) =>
-                      (v == null || v.trim().isEmpty) ? '请输入名称' : null,
-                ),
-                const SizedBox(height: Gap.md),
-                Row(
-                  children: [
-                    Expanded(
-                      child: TextFormField(
-                        controller: _roomCtrl,
-                        decoration: const InputDecoration(labelText: '教室'),
                       ),
-                    ),
-                    const SizedBox(width: Gap.md),
-                    Expanded(
-                      child: TextFormField(
-                        controller: _teacherCtrl,
-                        decoration: const InputDecoration(labelText: '教师'),
-                      ),
+                    IconButton(
+                      tooltip: '关闭',
+                      visualDensity: VisualDensity.compact,
+                      icon: const Icon(Icons.close, size: 18),
+                      onPressed: _submitting ? null : _attemptClose,
                     ),
                   ],
                 ),
-                const SizedBox(height: Gap.lg),
+              ),
+              Divider(color: wsColors.subtleBorder),
 
-                Material(
-                  color: cs.surfaceContainer,
-                  borderRadius: BorderRadius.circular(AppRadius.sm),
-                  child: InkWell(
-                    onTap: _editTime,
-                    borderRadius: BorderRadius.circular(AppRadius.sm),
-                    child: Padding(
-                      padding: const EdgeInsets.all(Gap.md),
-                      child: Row(
-                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              // 表单内容区
+              Flexible(
+                child: SingleChildScrollView(
+                  padding: const EdgeInsets.all(Gap.lg),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      if (subjects.isNotEmpty) ...[
+                        Text(
+                          '快速复用本学期已有课程',
+                          style: TextStyle(
+                            fontSize: 11.5,
+                            fontWeight: FontWeight.w600,
+                            color: cs.onSurfaceVariant,
+                          ),
+                        ),
+                        const SizedBox(height: 6),
+                        Wrap(
+                          spacing: 6,
+                          runSpacing: 6,
+                          children: [
+                            for (final s in subjects.take(8))
+                              ActionChip(
+                                visualDensity: VisualDensity.compact,
+                                avatar: Container(
+                                  width: 8,
+                                  height: 8,
+                                  decoration: BoxDecoration(
+                                    color: intToColor(s.subject.colorValue),
+                                    shape: BoxShape.circle,
+                                  ),
+                                ),
+                                label: Text(
+                                  s.subject.name,
+                                  style: const TextStyle(fontSize: 12),
+                                ),
+                                onPressed: () {
+                                  setState(() {
+                                    _nameCtrl.text = s.subject.name;
+                                    _teacherCtrl.text = s.subject.teacher;
+                                    _colorValue = s.subject.colorValue;
+                                  });
+                                },
+                              ),
+                          ],
+                        ),
+                        const SizedBox(height: Gap.md),
+                      ],
+
+                      TextFormField(
+                        controller: _nameCtrl,
+                        autofocus: !isEditing,
+                        style: const TextStyle(fontSize: 14),
+                        decoration: const InputDecoration(
+                          labelText: '课程名称 *',
+                          hintText: '例如：高等数学',
+                          isDense: true,
+                        ),
+                        validator: (v) =>
+                            (v == null || v.trim().isEmpty) ? '请输入名称' : null,
+                      ),
+                      const SizedBox(height: Gap.md),
+                      Row(
+                        children: [
+                          Expanded(
+                            child: TextFormField(
+                              controller: _roomCtrl,
+                              style: const TextStyle(fontSize: 14),
+                              decoration: const InputDecoration(
+                                labelText: '教室',
+                                hintText: '如 致知楼 A301',
+                                isDense: true,
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: Gap.md),
+                          Expanded(
+                            child: TextFormField(
+                              controller: _teacherCtrl,
+                              style: const TextStyle(fontSize: 14),
+                              decoration: const InputDecoration(
+                                labelText: '教师',
+                                hintText: '授课教师',
+                                isDense: true,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: Gap.md),
+
+                      // 桌面内联三列排课时间（免去嵌套二级弹窗）
+                      Row(
+                        children: [
+                          Expanded(
+                            child: DropdownButtonFormField<int>(
+                              initialValue: _day.clamp(1, 7),
+                              isDense: true,
+                              decoration: const InputDecoration(
+                                labelText: '星期',
+                                isDense: true,
+                              ),
+                              items: List.generate(
+                                7,
+                                (i) => DropdownMenuItem(
+                                  value: i + 1,
+                                  child: Text(weekdayNames[i]),
+                                ),
+                              ),
+                              onChanged: (v) {
+                                if (v != null) setState(() => _day = v);
+                              },
+                            ),
+                          ),
+                          const SizedBox(width: Gap.sm),
+                          Expanded(
+                            child: DropdownButtonFormField<int>(
+                              initialValue: safeStart,
+                              isDense: true,
+                              decoration: const InputDecoration(
+                                labelText: '开始节次',
+                                isDense: true,
+                              ),
+                              items: List.generate(
+                                maxPeriods,
+                                (i) => DropdownMenuItem(
+                                  value: i + 1,
+                                  child: Text('第 ${i + 1} 节'),
+                                ),
+                              ),
+                              onChanged: (v) {
+                                if (v == null) return;
+                                setState(() {
+                                  _startPeriod = v;
+                                  final remain = maxPeriods - _startPeriod + 1;
+                                  if (_duration > remain) {
+                                    _duration = remain.clamp(1, maxPeriods);
+                                  }
+                                });
+                              },
+                            ),
+                          ),
+                          const SizedBox(width: Gap.sm),
+                          Expanded(
+                            child: DropdownButtonFormField<int>(
+                              initialValue: safeDur,
+                              isDense: true,
+                              decoration: const InputDecoration(
+                                labelText: '持续节次',
+                                isDense: true,
+                              ),
+                              items: List.generate(
+                                maxDur,
+                                (i) => DropdownMenuItem(
+                                  value: i + 1,
+                                  child: Text('${i + 1} 节'),
+                                ),
+                              ),
+                              onChanged: (v) {
+                                if (v != null) setState(() => _duration = v);
+                              },
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: Gap.md),
+
+                      // 上课周数快捷预设 + 自定义
+                      Row(
                         children: [
                           Text(
-                            '上课时间',
-                            style: TextStyle(color: cs.onSurfaceVariant),
+                            '上课周数',
+                            style: TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w600,
+                              color: cs.onSurfaceVariant,
+                            ),
                           ),
-                          Row(
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Text(
+                              _weeksError ?? _formatActiveWeeks(),
+                              style: TextStyle(
+                                fontSize: 12,
+                                fontWeight: FontWeight.w600,
+                                color: _weeksError != null
+                                    ? cs.error
+                                    : cs.primary,
+                                fontFeatures: tabularFigureFeatures,
+                              ),
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 6),
+                      Wrap(
+                        spacing: 6,
+                        runSpacing: 6,
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        children: [
+                          for (final preset in [
+                            ('1–16周', weeks1to16),
+                            ('全周', weeksAll),
+                            ('单周', weeksOdd),
+                            ('双周', weeksEven),
+                          ])
+                            ChoiceChip(
+                              label: Text(
+                                preset.$1,
+                                style: const TextStyle(fontSize: 12),
+                              ),
+                              visualDensity: VisualDensity.compact,
+                              selected: _sameWeeks(_activeWeeks, preset.$2),
+                              onSelected: (_) {
+                                setState(() {
+                                  _activeWeeks = List<int>.from(preset.$2);
+                                  _weeksError = null;
+                                });
+                              },
+                            ),
+                          OutlinedButton.icon(
+                            onPressed: _editWeeks,
+                            style: OutlinedButton.styleFrom(
+                              minimumSize: const Size(0, 30),
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 10,
+                              ),
+                            ),
+                            icon: const Icon(
+                              Icons.date_range_outlined,
+                              size: 14,
+                            ),
+                            label: const Text(
+                              '自定义…',
+                              style: TextStyle(fontSize: 12),
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: Gap.md),
+
+                      // 紧凑单行课程配色
+                      Text(
+                        '课程颜色',
+                        style: TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w600,
+                          color: cs.onSurfaceVariant,
+                        ),
+                      ),
+                      const SizedBox(height: 8),
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 8,
+                        children: [
+                          for (final c in presetColors)
+                            InkWell(
+                              onTap: () => setState(() => _colorValue = c),
+                              customBorder: const CircleBorder(),
+                              child: Container(
+                                width: 24,
+                                height: 24,
+                                decoration: BoxDecoration(
+                                  color: intToColor(c),
+                                  shape: BoxShape.circle,
+                                  border: _colorValue == c
+                                      ? Border.all(
+                                          color: cs.onSurface,
+                                          width: 2,
+                                        )
+                                      : Border.all(
+                                          color: wsColors.subtleBorder,
+                                          width: 0.75,
+                                        ),
+                                ),
+                                child: _colorValue == c
+                                    ? Icon(
+                                        Icons.check,
+                                        size: 13,
+                                        color: isDarkColor(c)
+                                            ? Colors.white
+                                            : Colors.black87,
+                                      )
+                                    : null,
+                              ),
+                            ),
+                          Tooltip(
+                            message: '自定义颜色',
+                            child: InkWell(
+                              onTap: _pickDesktopCustomColor,
+                              customBorder: const CircleBorder(),
+                              child: Container(
+                                width: 24,
+                                height: 24,
+                                decoration: BoxDecoration(
+                                  color: !presetColors.contains(_colorValue)
+                                      ? intToColor(_colorValue)
+                                      : null,
+                                  shape: BoxShape.circle,
+                                  border: Border.all(
+                                    color: !presetColors.contains(_colorValue)
+                                        ? cs.onSurface
+                                        : wsColors.subtleBorder,
+                                    width: !presetColors.contains(_colorValue)
+                                        ? 2
+                                        : 1,
+                                  ),
+                                ),
+                                child: !presetColors.contains(_colorValue)
+                                    ? Icon(
+                                        Icons.check,
+                                        size: 13,
+                                        color: isDarkColor(_colorValue)
+                                            ? Colors.white
+                                            : Colors.black87,
+                                      )
+                                    : Icon(
+                                        Icons.palette_outlined,
+                                        size: 13,
+                                        color: cs.onSurfaceVariant,
+                                      ),
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+
+              // 底部桌面标准操作栏
+              Divider(color: wsColors.subtleBorder),
+              Padding(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: Gap.lg,
+                  vertical: Gap.md,
+                ),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        '提示：也可在课表空白格双击新建或拖拽卡片调课',
+                        style: TextStyle(
+                          fontSize: 11.5,
+                          color: cs.onSurfaceVariant,
+                        ),
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                    const SizedBox(width: Gap.sm),
+                    OutlinedButton(
+                      onPressed: _submitting ? null : _attemptClose,
+                      child: const Text('取消'),
+                    ),
+                    const SizedBox(width: Gap.sm),
+                    FilledButton(
+                      onPressed: _submitting ? null : _save,
+                      child: _submitting
+                          ? const SizedBox(
+                              width: 15,
+                              height: 15,
+                              child: CircularProgressIndicator(
+                                strokeWidth: 2,
+                                color: Colors.white,
+                              ),
+                            )
+                          : const Text('保存'),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildMobileSheet(
+    BuildContext context,
+    ColorScheme cs,
+    bool isEditing,
+  ) {
+    return Container(
+      padding: const EdgeInsets.all(Gap.xl),
+      decoration: BoxDecoration(
+        color: cs.surfaceContainerLow,
+        borderRadius: const BorderRadius.vertical(
+          top: Radius.circular(AppRadius.lg),
+        ),
+      ),
+      child: Form(
+        key: _formKey,
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  IconButton(
+                    icon: const Icon(Icons.close),
+                    tooltip: '关闭',
+                    onPressed: _submitting ? null : _attemptClose,
+                  ),
+                  Expanded(
+                    child: Text(
+                      isEditing ? '编辑课程' : '添加课程',
+                      style: TextStyle(
+                        fontSize: 20,
+                        fontWeight: FontWeight.bold,
+                        color: cs.onSurface,
+                      ),
+                      textAlign: TextAlign.center,
+                    ),
+                  ),
+                  if (isEditing)
+                    IconButton(
+                      icon: const Icon(Icons.delete_outline, color: Colors.red),
+                      tooltip: '删除课程',
+                      onPressed: _submitting ? null : _delete,
+                    )
+                  else
+                    const SizedBox(width: 48),
+                ],
+              ),
+              const SizedBox(height: Gap.xl),
+              TextFormField(
+                controller: _nameCtrl,
+                decoration: const InputDecoration(labelText: '课程名称'),
+                validator: (v) =>
+                    (v == null || v.trim().isEmpty) ? '请输入名称' : null,
+              ),
+              const SizedBox(height: Gap.md),
+              Row(
+                children: [
+                  Expanded(
+                    child: TextFormField(
+                      controller: _roomCtrl,
+                      decoration: const InputDecoration(labelText: '教室'),
+                    ),
+                  ),
+                  const SizedBox(width: Gap.md),
+                  Expanded(
+                    child: TextFormField(
+                      controller: _teacherCtrl,
+                      decoration: const InputDecoration(labelText: '教师'),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: Gap.lg),
+
+              Material(
+                color: cs.surfaceContainer,
+                borderRadius: BorderRadius.circular(AppRadius.sm),
+                child: InkWell(
+                  onTap: _editTime,
+                  borderRadius: BorderRadius.circular(AppRadius.sm),
+                  child: Padding(
+                    padding: const EdgeInsets.all(Gap.md),
+                    child: Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      children: [
+                        Text(
+                          '上课时间',
+                          style: TextStyle(color: cs.onSurfaceVariant),
+                        ),
+                        Row(
+                          children: [
+                            Text(
+                              '${weekdayNames[_day - 1]} 第$_startPeriod-${_startPeriod + _duration - 1}节',
+                              style: TextStyle(
+                                fontWeight: FontWeight.w600,
+                                color: cs.onSurface,
+                              ),
+                            ),
+                            const SizedBox(width: Gap.sm),
+                            Icon(
+                              Icons.edit_outlined,
+                              size: 16,
+                              color: cs.onSurfaceVariant,
+                            ),
+                          ],
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+              const SizedBox(height: Gap.md),
+              Material(
+                color: cs.surfaceContainer,
+                borderRadius: BorderRadius.circular(AppRadius.sm),
+                child: InkWell(
+                  onTap: _editWeeks,
+                  borderRadius: BorderRadius.circular(AppRadius.sm),
+                  child: Padding(
+                    padding: const EdgeInsets.all(Gap.md),
+                    child: Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      children: [
+                        Text(
+                          '上课周数',
+                          style: TextStyle(color: cs.onSurfaceVariant),
+                        ),
+                        Expanded(
+                          child: Row(
+                            mainAxisAlignment: MainAxisAlignment.end,
                             children: [
-                              Text(
-                                '${weekdayNames[_day - 1]} 第$_startPeriod-${_startPeriod + _duration - 1}节',
-                                style: TextStyle(
-                                  fontWeight: FontWeight.w600,
-                                  color: cs.onSurface,
+                              Flexible(
+                                child: Text(
+                                  _formatActiveWeeks(),
+                                  style: TextStyle(
+                                    fontWeight: FontWeight.w600,
+                                    color: cs.onSurface,
+                                  ),
+                                  overflow: TextOverflow.ellipsis,
+                                  textAlign: TextAlign.right,
                                 ),
                               ),
                               const SizedBox(width: Gap.sm),
@@ -647,173 +1233,128 @@ class _CourseEditBottomSheetState extends State<CourseEditBottomSheet> {
                               ),
                             ],
                           ),
-                        ],
-                      ),
-                    ),
-                  ),
-                ),
-                const SizedBox(height: Gap.md),
-                Material(
-                  color: cs.surfaceContainer,
-                  borderRadius: BorderRadius.circular(AppRadius.sm),
-                  child: InkWell(
-                    onTap: _editWeeks,
-                    borderRadius: BorderRadius.circular(AppRadius.sm),
-                    child: Padding(
-                      padding: const EdgeInsets.all(Gap.md),
-                      child: Row(
-                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                        children: [
-                          Text(
-                            '上课周数',
-                            style: TextStyle(color: cs.onSurfaceVariant),
-                          ),
-                          Expanded(
-                            child: Row(
-                              mainAxisAlignment: MainAxisAlignment.end,
-                              children: [
-                                Flexible(
-                                  child: Text(
-                                    _formatActiveWeeks(),
-                                    style: TextStyle(
-                                      fontWeight: FontWeight.w600,
-                                      color: cs.onSurface,
-                                    ),
-                                    overflow: TextOverflow.ellipsis,
-                                    textAlign: TextAlign.right,
-                                  ),
-                                ),
-                                const SizedBox(width: Gap.sm),
-                                Icon(
-                                  Icons.edit_outlined,
-                                  size: 16,
-                                  color: cs.onSurfaceVariant,
-                                ),
-                              ],
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ),
-                ),
-                if (_weeksError != null) ...[
-                  const SizedBox(height: Gap.xs),
-                  Text(
-                    _weeksError!,
-                    style: TextStyle(fontSize: 12, color: cs.error),
-                  ),
-                ],
-
-                const SizedBox(height: Gap.md),
-                Material(
-                  color: cs.surfaceContainer,
-                  borderRadius: BorderRadius.circular(AppRadius.sm),
-                  child: Padding(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: Gap.md,
-                      vertical: Gap.sm,
-                    ),
-                    child: Row(
-                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                      children: [
-                        Text(
-                          '上课提醒',
-                          style: TextStyle(color: cs.onSurfaceVariant),
-                        ),
-                        DropdownButton<int>(
-                          value: _reminderDropdownValue,
-                          hint: Text(
-                            '保留 ${_formatReminder(_reminderMinutesBefore)}',
-                          ),
-                          underline: const SizedBox(),
-                          items: _reminderOptions
-                              .map(
-                                (minutes) => DropdownMenuItem<int>(
-                                  value: minutes,
-                                  child: Text(_formatReminder(minutes)),
-                                ),
-                              )
-                              .toList(),
-                          onChanged: (value) {
-                            if (value == null) return;
-                            setState(() {
-                              _reminderDropdownValue = value;
-                              _reminderMinutesBefore = value;
-                            });
-                          },
                         ),
                       ],
                     ),
                   ),
                 ),
-
-                const SizedBox(height: Gap.lg),
-                Semantics(
-                  button: true,
-                  expanded: _showAdvanced,
-                  child: InkWell(
-                    onTap: _submitting
-                        ? null
-                        : () => setState(() => _showAdvanced = !_showAdvanced),
-                    borderRadius: BorderRadius.circular(AppRadius.sm),
-                    child: SizedBox(
-                      height: 48,
-                      child: Row(
-                        mainAxisAlignment: MainAxisAlignment.center,
-                        children: [
-                          Text(
-                            '高级选项（颜色）',
-                            style: TextStyle(color: cs.primary, fontSize: 13),
-                          ),
-                          Icon(
-                            _showAdvanced
-                                ? Icons.keyboard_arrow_up
-                                : Icons.keyboard_arrow_down,
-                            color: cs.primary,
-                            size: 18,
-                          ),
-                        ],
-                      ),
-                    ),
-                  ),
-                ),
-
-                if (_showAdvanced) ...[
-                  const SizedBox(height: Gap.lg),
-                  CourseColorPicker(
-                    selectedColor: _colorValue,
-                    onColorSelected: (c) => setState(() => _colorValue = c),
-                  ),
-                ],
-
-                const SizedBox(height: Gap.xl),
-                ElevatedButton(
-                  onPressed: _submitting ? null : _save,
-                  style: ElevatedButton.styleFrom(
-                    backgroundColor: cs.primary,
-                    foregroundColor: cs.onPrimary,
-                    padding: const EdgeInsets.symmetric(vertical: 16),
-                    shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(AppRadius.md),
-                    ),
-                  ),
-                  child: _submitting
-                      ? const SizedBox(
-                          width: 22,
-                          height: 22,
-                          child: CircularProgressIndicator(strokeWidth: 2),
-                        )
-                      : const Text(
-                          '保存',
-                          style: TextStyle(
-                            fontSize: 16,
-                            fontWeight: FontWeight.bold,
-                          ),
-                        ),
+              ),
+              if (_weeksError != null) ...[
+                const SizedBox(height: Gap.xs),
+                Text(
+                  _weeksError!,
+                  style: TextStyle(fontSize: 12, color: cs.error),
                 ),
               ],
-            ),
+
+              const SizedBox(height: Gap.md),
+              Material(
+                color: cs.surfaceContainer,
+                borderRadius: BorderRadius.circular(AppRadius.sm),
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: Gap.md,
+                    vertical: Gap.sm,
+                  ),
+                  child: Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [
+                      Text(
+                        '上课提醒',
+                        style: TextStyle(color: cs.onSurfaceVariant),
+                      ),
+                      DropdownButton<int>(
+                        value: _reminderDropdownValue,
+                        hint: Text(
+                          '保留 ${_formatReminder(_reminderMinutesBefore)}',
+                        ),
+                        underline: const SizedBox(),
+                        items: _reminderOptions
+                            .map(
+                              (minutes) => DropdownMenuItem<int>(
+                                value: minutes,
+                                child: Text(_formatReminder(minutes)),
+                              ),
+                            )
+                            .toList(),
+                        onChanged: (value) {
+                          if (value == null) return;
+                          setState(() {
+                            _reminderDropdownValue = value;
+                            _reminderMinutesBefore = value;
+                          });
+                        },
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+
+              const SizedBox(height: Gap.lg),
+              Semantics(
+                button: true,
+                expanded: _showAdvanced,
+                child: InkWell(
+                  onTap: _submitting
+                      ? null
+                      : () => setState(() => _showAdvanced = !_showAdvanced),
+                  borderRadius: BorderRadius.circular(AppRadius.sm),
+                  child: SizedBox(
+                    height: 48,
+                    child: Row(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        Text(
+                          '高级选项（颜色）',
+                          style: TextStyle(color: cs.primary, fontSize: 13),
+                        ),
+                        Icon(
+                          _showAdvanced
+                              ? Icons.keyboard_arrow_up
+                              : Icons.keyboard_arrow_down,
+                          color: cs.primary,
+                          size: 18,
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+
+              if (_showAdvanced) ...[
+                const SizedBox(height: Gap.lg),
+                CourseColorPicker(
+                  selectedColor: _colorValue,
+                  onColorSelected: (c) => setState(() => _colorValue = c),
+                ),
+              ],
+
+              const SizedBox(height: Gap.xl),
+              ElevatedButton(
+                onPressed: _submitting ? null : _save,
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: cs.primary,
+                  foregroundColor: cs.onPrimary,
+                  padding: const EdgeInsets.symmetric(vertical: 16),
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(AppRadius.md),
+                  ),
+                ),
+                child: _submitting
+                    ? const SizedBox(
+                        width: 22,
+                        height: 22,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      )
+                    : const Text(
+                        '保存',
+                        style: TextStyle(
+                          fontSize: 16,
+                          fontWeight: FontWeight.bold,
+                        ),
+                      ),
+              ),
+            ],
           ),
         ),
       ),

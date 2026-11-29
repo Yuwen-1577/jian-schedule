@@ -669,6 +669,20 @@ class DatabaseService {
     return rows.map(CourseNote.fromMap).toList();
   }
 
+  Future<List<CourseNote>> getNotesBySemester(String semesterId) async {
+    final db = await database;
+    final rows = await db.rawQuery(
+      '''
+      SELECT n.* FROM course_notes n
+      INNER JOIN subjects s ON n.subject_id = s.id
+      WHERE s.semester_id = ? AND n.deleted_at IS NULL AND s.deleted_at IS NULL
+      ORDER BY n.is_pinned DESC, n.updated_at DESC
+      ''',
+      [semesterId],
+    );
+    return rows.map(CourseNote.fromMap).toList();
+  }
+
   Future<void> upsertCourseNote(CourseNote note) async {
     final db = await database;
     final ownerId = note.sync.ownerId ?? await getCurrentOwnerId();

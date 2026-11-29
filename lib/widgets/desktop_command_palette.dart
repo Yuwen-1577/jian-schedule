@@ -7,6 +7,7 @@ import '../models/workspace/workspace_models.dart';
 import '../pages/course_edit_page.dart';
 import '../pages/desktop/desktop_settings_view.dart';
 import '../pages/workspace/account_auth_dialog.dart';
+import '../pages/workspace/note_editor_page.dart';
 import '../pages/workspace/task_event_sheet.dart';
 import '../providers/cloud_sync_provider.dart';
 import '../providers/schedule_provider.dart';
@@ -355,6 +356,45 @@ class _DesktopCommandPaletteState extends State<DesktopCommandPalette> {
               await workspace.saveTaskEvent(updated);
               if (rootContext.mounted) {
                 AppToast.show(rootContext, '已更新「${updated.title}」');
+              }
+            }
+          },
+        ),
+      );
+    }
+
+    // 4. Markdown 速记与复习提纲
+    for (final note in workspace.semesterNotes) {
+      final subj = workspace.findSummaryById(note.subjectId)?.subject;
+      actions.add(
+        _PaletteAction(
+          group: 'Markdown 速记',
+          title: note.title,
+          subtitle: [
+            if (subj != null) subj.name,
+            if (note.isPinned) '已置顶',
+            '${note.markdown.trim().length} 字',
+          ].join(' · '),
+          icon: note.isPinned
+              ? Icons.push_pin_outlined
+              : Icons.description_outlined,
+          accentColor: subj != null ? intToColor(subj.colorValue) : null,
+          keywords: '${subj?.name ?? ''} note markdown suji',
+          onRun: () async {
+            nav.pop();
+            final saved = await Navigator.of(rootContext).push<CourseNote>(
+              MaterialPageRoute(
+                builder: (_) => NoteEditorPage(
+                  subjectId: note.subjectId,
+                  subjectName: subj?.name ?? '课程速记',
+                  existing: note,
+                ),
+              ),
+            );
+            if (saved != null && rootContext.mounted) {
+              await workspace.saveNote(saved);
+              if (rootContext.mounted) {
+                AppToast.show(rootContext, '已保存速记「${saved.title}」');
               }
             }
           },

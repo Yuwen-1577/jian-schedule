@@ -10,6 +10,7 @@ import '../../models/workspace/workspace_models.dart';
 import '../../providers/schedule_provider.dart';
 import '../../providers/workspace_provider.dart';
 import '../../theme/app_theme.dart';
+import '../../theme/responsive.dart';
 import '../../utils/constants.dart';
 import '../../widgets/app_toast.dart';
 import '../../widgets/desktop_window_bar.dart';
@@ -17,6 +18,7 @@ import '../course_edit_page.dart';
 import 'ai_quiz_sheet.dart';
 import 'note_editor_page.dart';
 import 'quiz_session_page.dart';
+import 'subject_edit_dialog.dart';
 import 'task_event_sheet.dart';
 
 /// 手机端独立推入的「课程专属空间」页面壳。
@@ -31,7 +33,44 @@ class SubjectSpacePage extends StatelessWidget {
       subjectId,
     );
     return Scaffold(
-      appBar: AppBar(title: Text(summary?.subject.name ?? '课程空间')),
+      appBar: AppBar(
+        title: Text(summary?.subject.name ?? '课程空间'),
+        actions: [
+          if (summary != null)
+            PopupMenuButton<String>(
+              tooltip: '课程操作',
+              onSelected: (action) async {
+                if (action == 'edit') {
+                  await SubjectEditDialog.show(
+                    context,
+                    subject: summary.subject,
+                  );
+                } else if (action == 'delete') {
+                  final deleted = await SubjectEditDialog.confirmDelete(
+                    context,
+                    summary.subject,
+                  );
+                  if (deleted && context.mounted) {
+                    Navigator.of(context).pop();
+                  }
+                }
+              },
+              itemBuilder: (ctx) => [
+                const PopupMenuItem(
+                  value: 'edit',
+                  child: Text('编辑课程信息'),
+                ),
+                PopupMenuItem(
+                  value: 'delete',
+                  child: Text(
+                    '删除课程空间',
+                    style: TextStyle(color: Theme.of(ctx).colorScheme.error),
+                  ),
+                ),
+              ],
+            ),
+        ],
+      ),
       body: SubjectSpaceView(subjectId: subjectId, showHeaderTitle: false),
     );
   }
@@ -365,6 +404,62 @@ class _SubjectSpaceViewState extends State<SubjectSpaceView> {
                         color: cs.onSurfaceVariant,
                         fontFeatures: tabularFigureFeatures,
                       ),
+                    ),
+                    const SizedBox(width: Gap.xs),
+                    PopupMenuButton<String>(
+                      tooltip: '课程操作',
+                      icon: Icon(
+                        Icons.more_horiz,
+                        size: 18,
+                        color: cs.onSurfaceVariant,
+                      ),
+                      onSelected: (action) async {
+                        if (action == 'edit') {
+                          await SubjectEditDialog.show(
+                            context,
+                            subject: subject,
+                          );
+                        } else if (action == 'delete') {
+                          await SubjectEditDialog.confirmDelete(
+                            context,
+                            subject,
+                          );
+                        }
+                      },
+                      itemBuilder: (ctx) => [
+                        const PopupMenuItem(
+                          value: 'edit',
+                          height: 36,
+                          child: Row(
+                            children: [
+                              Icon(Icons.edit_outlined, size: 16),
+                              SizedBox(width: 8),
+                              Text('编辑课程信息', style: TextStyle(fontSize: 13)),
+                            ],
+                          ),
+                        ),
+                        PopupMenuItem(
+                          value: 'delete',
+                          height: 36,
+                          child: Row(
+                            children: [
+                              Icon(
+                                Icons.delete_outline,
+                                size: 16,
+                                color: Theme.of(ctx).colorScheme.error,
+                              ),
+                              const SizedBox(width: 8),
+                              Text(
+                                '删除课程空间',
+                                style: TextStyle(
+                                  fontSize: 13,
+                                  color: Theme.of(ctx).colorScheme.error,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ],
                     ),
                   ],
                 )
@@ -718,7 +813,7 @@ class _SubjectSpaceViewState extends State<SubjectSpaceView> {
               event: task,
               onToggleDone: () => ws.toggleTaskDone(task),
               onTap: () => _addOrEditTask(subject, existing: task),
-              onDelete: () => ws.deleteTaskEvent(task.id),
+              onDelete: () => deleteTaskEventWithUndo(context, ws, task),
             ),
             const SizedBox(height: Gap.sm),
           ],
@@ -997,8 +1092,25 @@ class _SubjectSpaceViewState extends State<SubjectSpaceView> {
   }
 }
 
+/// 删除 DDL / 考试后提供 4 秒「撤销」浮层，防止桌面误触丢失任务。
+Future<void> deleteTaskEventWithUndo(
+  BuildContext context,
+  WorkspaceProvider ws,
+  TaskEvent task,
+) async {
+  await ws.deleteTaskEvent(task.id);
+  if (!context.mounted) return;
+  AppToast.show(
+    context,
+    '已删除「${task.title}」',
+    actionLabel: '撤销',
+    onAction: () => ws.saveTaskEvent(task),
+    duration: const Duration(milliseconds: 4000),
+  );
+}
+
 /// 复用的 DDL / 考试倒计时行卡片（课程空间与「今日总览」共用同一套语义视觉）。
-class TaskEventRowCard extends StatelessWidget {
+class TaskEventRowCard extends StatefulWidget {
   const TaskEventRowCard({
     super.key,
     required this.event,
@@ -1019,9 +1131,19 @@ class TaskEventRowCard extends StatelessWidget {
   final bool compact;
 
   @override
+  State<TaskEventRowCard> createState() => _TaskEventRowCardState();
+}
+
+class _TaskEventRowCardState extends State<TaskEventRowCard> {
+  bool _hovered = false;
+
+  @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
     final ws = WorkspaceColors.of(context);
+    final desktop = isDesktopLayout(MediaQuery.sizeOf(context).width);
+    final event = widget.event;
+    final compact = widget.compact;
     final now = DateTime.now();
     final diff = event.dueAt.difference(now);
     final isOverdue = !event.isDone && diff.isNegative;
@@ -1051,173 +1173,202 @@ class TaskEventRowCard extends StatelessWidget {
         ? ws.urgentBg
         : (isExam ? ws.examBg : cs.surfaceContainerLow);
 
-    return Card(
-      child: InkWell(
-        borderRadius: BorderRadius.circular(AppRadius.md),
-        onTap: onTap,
-        child: Padding(
-          padding: const EdgeInsets.symmetric(
-            horizontal: Gap.md,
-            vertical: Gap.md,
-          ),
-          child: Row(
-            children: [
-              Checkbox(
-                value: event.isDone,
-                onChanged: (_) => onToggleDone(),
-                shape: const CircleBorder(),
-              ),
-              const SizedBox(width: Gap.xs),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Row(
-                      children: [
-                        if (isExam) ...[
-                          Container(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 6,
-                              vertical: 2,
+    return MouseRegion(
+      onEnter: (_) => setState(() => _hovered = true),
+      onExit: (_) => setState(() => _hovered = false),
+      child: Card(
+        child: InkWell(
+          borderRadius: BorderRadius.circular(AppRadius.md),
+          onTap: widget.onTap,
+          child: Padding(
+            padding: const EdgeInsets.symmetric(
+              horizontal: Gap.md,
+              vertical: Gap.md,
+            ),
+            child: Row(
+              children: [
+                Checkbox(
+                  value: event.isDone,
+                  onChanged: (_) => widget.onToggleDone(),
+                  shape: const CircleBorder(),
+                ),
+                const SizedBox(width: Gap.xs),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        children: [
+                          if (isExam) ...[
+                            Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 6,
+                                vertical: 2,
+                              ),
+                              decoration: BoxDecoration(
+                                color: ws.examBg,
+                                borderRadius: BorderRadius.circular(4),
+                              ),
+                              child: Text(
+                                '考试',
+                                style: TextStyle(
+                                  fontSize: 11,
+                                  fontWeight: FontWeight.w700,
+                                  color: ws.exam,
+                                ),
+                              ),
                             ),
-                            decoration: BoxDecoration(
-                              color: ws.examBg,
-                              borderRadius: BorderRadius.circular(4),
-                            ),
+                            const SizedBox(width: 6),
+                          ],
+                          Expanded(
                             child: Text(
-                              '考试',
+                              event.title,
                               style: TextStyle(
-                                fontSize: 11,
-                                fontWeight: FontWeight.w700,
-                                color: ws.exam,
+                                fontSize: 14.5,
+                                fontWeight: FontWeight.w600,
+                                decoration: event.isDone
+                                    ? TextDecoration.lineThrough
+                                    : null,
+                                color: event.isDone
+                                    ? cs.onSurfaceVariant
+                                    : cs.onSurface,
                               ),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
                             ),
                           ),
-                          const SizedBox(width: 6),
                         ],
-                        Expanded(
-                          child: Text(
-                            event.title,
-                            style: TextStyle(
-                              fontSize: 14.5,
-                              fontWeight: FontWeight.w600,
-                              decoration: event.isDone
-                                  ? TextDecoration.lineThrough
-                                  : null,
-                              color: event.isDone
-                                  ? cs.onSurfaceVariant
-                                  : cs.onSurface,
-                            ),
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                          ),
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 3),
-                    Wrap(
-                      spacing: Gap.sm,
-                      crossAxisAlignment: WrapCrossAlignment.center,
-                      children: [
-                        Text(
-                          DateFormat('M/d HH:mm').format(event.dueAt),
-                          style: TextStyle(
-                            fontSize: 12,
-                            color: cs.onSurfaceVariant,
-                            fontFeatures: tabularFigureFeatures,
-                          ),
-                        ),
-                        if (subjectName != null && subjectName!.isNotEmpty)
-                          Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              Container(
-                                width: 6,
-                                height: 6,
-                                decoration: BoxDecoration(
-                                  color: subjectColor ?? cs.primary,
-                                  shape: BoxShape.circle,
-                                ),
-                              ),
-                              const SizedBox(width: 4),
-                              Flexible(
-                                child: Text(
-                                  subjectName!,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: TextStyle(
-                                    fontSize: 12,
-                                    color: cs.onSurfaceVariant,
-                                  ),
-                                ),
-                              ),
-                            ],
-                          ),
-                        if (event.location.isNotEmpty)
+                      ),
+                      const SizedBox(height: 3),
+                      Wrap(
+                        spacing: Gap.sm,
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        children: [
                           Text(
-                            '@${event.location}',
+                            DateFormat('M/d HH:mm').format(event.dueAt),
                             style: TextStyle(
                               fontSize: 12,
                               color: cs.onSurfaceVariant,
+                              fontFeatures: tabularFigureFeatures,
                             ),
                           ),
-                        if (compact)
-                          Container(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 6,
-                              vertical: 1.5,
+                          if (widget.subjectName != null &&
+                              widget.subjectName!.isNotEmpty)
+                            Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Container(
+                                  width: 6,
+                                  height: 6,
+                                  decoration: BoxDecoration(
+                                    color: widget.subjectColor ?? cs.primary,
+                                    shape: BoxShape.circle,
+                                  ),
+                                ),
+                                const SizedBox(width: 4),
+                                Flexible(
+                                  child: Text(
+                                    widget.subjectName!,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      fontSize: 12,
+                                      color: cs.onSurfaceVariant,
+                                    ),
+                                  ),
+                                ),
+                              ],
                             ),
-                            decoration: BoxDecoration(
-                              color: badgeBg,
-                              borderRadius: BorderRadius.circular(4),
-                            ),
-                            child: Text(
-                              countdown,
+                          if (event.location.isNotEmpty)
+                            Text(
+                              '@${event.location}',
                               style: TextStyle(
-                                fontSize: 10.5,
-                                fontWeight: FontWeight.w600,
-                                color: badgeColor,
-                                fontFeatures: tabularFigureFeatures,
+                                fontSize: 12,
+                                color: cs.onSurfaceVariant,
                               ),
                             ),
+                          if (compact)
+                            Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 6,
+                                vertical: 1.5,
+                              ),
+                              decoration: BoxDecoration(
+                                color: badgeBg,
+                                borderRadius: BorderRadius.circular(4),
+                              ),
+                              child: Text(
+                                countdown,
+                                style: TextStyle(
+                                  fontSize: 10.5,
+                                  fontWeight: FontWeight.w600,
+                                  color: badgeColor,
+                                  fontFeatures: tabularFigureFeatures,
+                                ),
+                              ),
+                            ),
+                        ],
+                      ),
+                    ],
+                  ),
+                ),
+                if (!compact) ...[
+                  const SizedBox(width: Gap.sm),
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 8,
+                      vertical: 4,
+                    ),
+                    decoration: BoxDecoration(
+                      color: badgeBg,
+                      borderRadius: BorderRadius.circular(AppRadius.sm),
+                    ),
+                    child: Text(
+                      countdown,
+                      style: TextStyle(
+                        fontSize: 11.5,
+                        fontWeight: FontWeight.w600,
+                        color: badgeColor,
+                        fontFeatures: tabularFigureFeatures,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 4),
+                  if (desktop)
+                    AnimatedOpacity(
+                      opacity: _hovered ? 1.0 : 0.0,
+                      duration: const Duration(milliseconds: 120),
+                      child: IgnorePointer(
+                        ignoring: !_hovered,
+                        child: IconButton(
+                          tooltip: '删除',
+                          constraints: const BoxConstraints.tightFor(
+                            width: 28,
+                            height: 28,
                           ),
-                      ],
+                          padding: EdgeInsets.zero,
+                          icon: Icon(
+                            Icons.close,
+                            size: 16,
+                            color: cs.onSurfaceVariant.withValues(alpha: 0.75),
+                          ),
+                          onPressed: widget.onDelete,
+                        ),
+                      ),
+                    )
+                  else
+                    IconButton(
+                      tooltip: '删除',
+                      icon: Icon(
+                        Icons.close,
+                        size: 16,
+                        color: cs.onSurfaceVariant.withValues(alpha: 0.7),
+                      ),
+                      onPressed: widget.onDelete,
                     ),
-                  ],
-                ),
-              ),
-              if (!compact) ...[
-                const SizedBox(width: Gap.sm),
-                Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 8,
-                    vertical: 4,
-                  ),
-                  decoration: BoxDecoration(
-                    color: badgeBg,
-                    borderRadius: BorderRadius.circular(AppRadius.sm),
-                  ),
-                  child: Text(
-                    countdown,
-                    style: TextStyle(
-                      fontSize: 11.5,
-                      fontWeight: FontWeight.w600,
-                      color: badgeColor,
-                      fontFeatures: tabularFigureFeatures,
-                    ),
-                  ),
-                ),
-                IconButton(
-                  tooltip: '删除',
-                  icon: Icon(
-                    Icons.close,
-                    size: 16,
-                    color: cs.onSurfaceVariant.withValues(alpha: 0.7),
-                  ),
-                  onPressed: onDelete,
-                ),
+                ],
               ],
-            ],
+            ),
           ),
         ),
       ),

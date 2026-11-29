@@ -4,6 +4,7 @@ import 'package:provider/provider.dart';
 import 'package:uuid/uuid.dart';
 
 import '../models/course.dart';
+import '../models/workspace/workspace_models.dart';
 import '../providers/schedule_provider.dart';
 import '../providers/settings_provider.dart';
 import '../providers/workspace_provider.dart';
@@ -21,6 +22,7 @@ import 'desktop/desktop_settings_view.dart';
 import 'schedule_set_manage_page.dart';
 import 'settings_page.dart';
 import 'time_setting_page.dart';
+import 'workspace/quiz_session_page.dart';
 import 'workspace/subject_space_view.dart';
 import 'workspace/task_event_sheet.dart';
 
@@ -319,8 +321,11 @@ class _SchedulePageState extends State<SchedulePage> {
                         color: wsColors.subtleBorder,
                       ),
                       _ToolbarSegmentBtn(
-                        tooltip: '回到当前教学周',
-                        onTap: actualTeachingWeek != null
+                        tooltip: actualTeachingWeek == viewedWeek
+                            ? '当前已是本周'
+                            : '回到当前教学周',
+                        onTap: (actualTeachingWeek != null &&
+                                actualTeachingWeek != viewedWeek)
                             ? () => _goToWeek(provider, actualTeachingWeek)
                             : null,
                         padding: const EdgeInsets.symmetric(horizontal: 10),
@@ -923,7 +928,8 @@ class _DesktopScheduleInspector extends StatelessWidget {
                               await ws.saveTaskEvent(res);
                             }
                           },
-                          onDelete: () => ws!.deleteTaskEvent(task.id),
+                          onDelete: () =>
+                              deleteTaskEventWithUndo(context, ws!, task),
                         );
                       },
                     ),
@@ -934,14 +940,23 @@ class _DesktopScheduleInspector extends StatelessWidget {
     }
 
     final c = course!;
+    final activeWs = ws;
     final summary =
-        ws?.findSummaryById(c.subjectId) ?? ws?.findSummaryByName(c.name);
+        activeWs?.findSummaryById(c.subjectId) ??
+        activeWs?.findSummaryByName(c.name);
     final timeSlots = provider.timeSlots;
     var timeRange = '';
     if (c.startPeriod >= 1 && c.endPeriod <= timeSlots.length) {
       timeRange =
           '${timeSlots[c.startPeriod - 1].startTime} – ${timeSlots[c.endPeriod - 1].endTime}';
     }
+    final subjectPendingTasks = (activeWs != null && summary != null)
+        ? activeWs
+              .tasksForSubject(summary.subject.id)
+              .where((t) => !t.isDone)
+              .take(3)
+              .toList()
+        : const <TaskEvent>[];
 
     return Container(
       color: wsColors.sidebarBg.withValues(alpha: 0.5),
@@ -986,6 +1001,9 @@ class _DesktopScheduleInspector extends StatelessWidget {
                       name: '${c.name}（副本）',
                     );
                     await provider.addCourse(copy);
+                    if (context.mounted) {
+                      AppToast.show(context, '已复制排课「${c.name}」');
+                    }
                   },
                 ),
                 IconButton(
@@ -1018,6 +1036,9 @@ class _DesktopScheduleInspector extends StatelessWidget {
                     if (ok == true) {
                       onClearSelection();
                       await provider.deleteCourse(c.id);
+                      if (context.mounted) {
+                        AppToast.show(context, '已删除排课「${c.name}」');
+                      }
                     }
                   },
                 ),
@@ -1152,9 +1173,121 @@ class _DesktopScheduleInspector extends StatelessWidget {
                           ),
                           label: const Text('打开课程专属空间'),
                         ),
+                        const SizedBox(height: Gap.sm),
+                        Row(
+                          children: [
+                            Expanded(
+                              child: OutlinedButton.icon(
+                                onPressed: activeWs == null
+                                    ? null
+                                    : () async {
+                                        final res =
+                                            await TaskEventEditorSheet.show(
+                                              context,
+                                              semesterId: provider.activeSetId,
+                                              subjects: activeWs.subjects
+                                                  .map((s) => s.subject)
+                                                  .toList(),
+                                              initialSubjectId:
+                                                  summary.subject.id,
+                                            );
+                                        if (res != null && context.mounted) {
+                                          await activeWs.saveTaskEvent(res);
+                                          if (context.mounted) {
+                                            AppToast.show(
+                                              context,
+                                              '已添加「${res.title}」',
+                                            );
+                                          }
+                                        }
+                                      },
+                                style: OutlinedButton.styleFrom(
+                                  minimumSize: const Size(0, 30),
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 8,
+                                  ),
+                                ),
+                                icon: const Icon(
+                                  Icons.add_task_outlined,
+                                  size: 14,
+                                ),
+                                label: const Text(
+                                  '记 DDL',
+                                  style: TextStyle(fontSize: 12),
+                                ),
+                              ),
+                            ),
+                            if (summary.wrongQuizCount > 0) ...[
+                              const SizedBox(width: Gap.xs),
+                              Expanded(
+                                child: OutlinedButton.icon(
+                                  onPressed: () => Navigator.of(context).push(
+                                    MaterialPageRoute(
+                                      builder: (_) => QuizSessionPage(
+                                        subjectId: summary.subject.id,
+                                        subjectName: summary.subject.name,
+                                        wrongOnly: true,
+                                      ),
+                                    ),
+                                  ),
+                                  style: OutlinedButton.styleFrom(
+                                    minimumSize: const Size(0, 30),
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 8,
+                                    ),
+                                  ),
+                                  icon: Icon(
+                                    Icons.bolt_outlined,
+                                    size: 14,
+                                    color: wsColors.urgent,
+                                  ),
+                                  label: Text(
+                                    '刷错题 (${summary.wrongQuizCount})',
+                                    style: const TextStyle(fontSize: 12),
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ],
+                        ),
                       ],
                     ),
                   ),
+                ],
+                if (subjectPendingTasks.isNotEmpty && activeWs != null) ...[
+                  const SizedBox(height: Gap.lg),
+                  Text(
+                    '本课程待办',
+                    style: TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w600,
+                      color: cs.onSurfaceVariant,
+                    ),
+                  ),
+                  const SizedBox(height: Gap.xs),
+                  for (final task in subjectPendingTasks) ...[
+                    TaskEventRowCard(
+                      event: task,
+                      compact: true,
+                      onToggleDone: () => activeWs.toggleTaskDone(task),
+                      onTap: () async {
+                        final res = await TaskEventEditorSheet.show(
+                          context,
+                          semesterId: provider.activeSetId,
+                          subjects: activeWs.subjects
+                              .map((s) => s.subject)
+                              .toList(),
+                          existing: task,
+                        );
+                        if (res != null && context.mounted) {
+                          await activeWs.saveTaskEvent(res);
+                        }
+                      },
+                      onDelete: () =>
+                          deleteTaskEventWithUndo(context, activeWs, task),
+                    ),
+                    const SizedBox(height: Gap.xs),
+                  ],
                 ],
               ],
             ),

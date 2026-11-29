@@ -7,6 +7,7 @@ import '../../theme/app_theme.dart';
 import '../../theme/responsive.dart';
 import '../../utils/constants.dart';
 import '../../widgets/desktop_window_bar.dart';
+import 'subject_edit_dialog.dart';
 import 'subject_space_view.dart';
 
 /// 「课程空间」：
@@ -167,6 +168,7 @@ class _SubjectsHubPageState extends State<SubjectsHubPage> {
                 height: 28,
                 child: TextField(
                   controller: _searchController,
+                  textAlignVertical: TextAlignVertical.center,
                   style: const TextStyle(fontSize: 12.5),
                   onChanged: (v) =>
                       setState(() => _query = v.trim().toLowerCase()),
@@ -178,11 +180,11 @@ class _SubjectsHubPageState extends State<SubjectsHubPage> {
                       color: cs.onSurfaceVariant,
                     ),
                     prefixIcon: const Icon(Icons.search, size: 15),
-                    prefixIconConstraints: const BoxConstraints(minWidth: 30),
-                    contentPadding: const EdgeInsets.symmetric(
-                      horizontal: 8,
-                      vertical: 5,
+                    prefixIconConstraints: const BoxConstraints(
+                      minWidth: 30,
+                      maxHeight: 28,
                     ),
+                    contentPadding: const EdgeInsets.symmetric(horizontal: 8),
                     suffixIcon: _query.isNotEmpty
                         ? IconButton(
                             padding: EdgeInsets.zero,
@@ -238,7 +240,7 @@ class _SubjectsHubPageState extends State<SubjectsHubPage> {
                           crossAxisCount: cols,
                           crossAxisSpacing: Gap.md,
                           mainAxisSpacing: Gap.md,
-                          mainAxisExtent: 108,
+                          mainAxisExtent: 92,
                         ),
                         itemCount: filtered.length,
                         itemBuilder: (context, index) {
@@ -371,7 +373,7 @@ class _SubjectsHubPageState extends State<SubjectsHubPage> {
   }
 }
 
-class _SubjectSummaryCard extends StatelessWidget {
+class _SubjectSummaryCard extends StatefulWidget {
   const _SubjectSummaryCard({
     required this.summary,
     required this.selected,
@@ -383,92 +385,213 @@ class _SubjectSummaryCard extends StatelessWidget {
   final VoidCallback onTap;
 
   @override
+  State<_SubjectSummaryCard> createState() => _SubjectSummaryCardState();
+}
+
+class _SubjectSummaryCardState extends State<_SubjectSummaryCard> {
+  bool _hovered = false;
+
+  @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
     final ws = WorkspaceColors.of(context);
+    final desktop = isDesktopLayout(MediaQuery.sizeOf(context).width);
+    final summary = widget.summary;
     final accent = intToColor(summary.subject.colorValue);
 
-    return Material(
-      color: selected ? cs.primary.withValues(alpha: 0.08) : ws.cardBg,
-      borderRadius: BorderRadius.circular(10),
-      child: InkWell(
-        onTap: onTap,
+    final bgColor = widget.selected
+        ? cs.primary.withValues(alpha: 0.08)
+        : (_hovered
+              ? Color.alphaBlend(
+                  cs.onSurface.withValues(alpha: 0.025),
+                  ws.cardBg,
+                )
+              : ws.cardBg);
+    final borderColor = widget.selected
+        ? cs.primary
+        : (_hovered ? accent.withValues(alpha: 0.65) : ws.subtleBorder);
+
+    return MouseRegion(
+      onEnter: (_) => setState(() => _hovered = true),
+      onExit: (_) => setState(() => _hovered = false),
+      child: Material(
+        color: bgColor,
         borderRadius: BorderRadius.circular(10),
-        child: Container(
-          padding: const EdgeInsets.all(Gap.md),
-          decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(10),
-            border: Border.all(
-              color: selected ? cs.primary : ws.subtleBorder,
-              width: selected ? 1.2 : 0.75,
+        child: InkWell(
+          onTap: widget.onTap,
+          borderRadius: BorderRadius.circular(10),
+          child: Container(
+            padding: const EdgeInsets.symmetric(
+              horizontal: Gap.md,
+              vertical: 11,
             ),
-          ),
-          child: Row(
-            children: [
-              Container(
-                width: 3.5,
-                height: 44,
-                decoration: BoxDecoration(
-                  color: accent,
-                  borderRadius: BorderRadius.circular(AppRadius.full),
-                ),
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(
+                color: borderColor,
+                width: widget.selected ? 1.2 : 0.75,
               ),
-              const SizedBox(width: Gap.md),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  children: [
-                    Text(
-                      summary.subject.name,
-                      style: const TextStyle(
-                        fontSize: 14.5,
-                        fontWeight: FontWeight.w600,
-                      ),
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                    const SizedBox(height: 4),
-                    Text(
-                      [
-                        if (summary.subject.teacher.isNotEmpty)
-                          summary.subject.teacher,
-                        '${summary.slotCount} 节排课',
-                        '${summary.noteCount} 笔记',
-                        '${summary.quizCount} 题',
-                      ].join(' · '),
-                      style: TextStyle(
-                        fontSize: 12,
-                        color: cs.onSurfaceVariant,
-                        fontFeatures: tabularFigureFeatures,
-                      ),
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                  ],
-                ),
-              ),
-              if (summary.pendingTaskCount > 0)
+            ),
+            child: Row(
+              children: [
                 Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 8,
-                    vertical: 3,
-                  ),
+                  width: 3.5,
+                  height: 44,
                   decoration: BoxDecoration(
-                    color: ws.urgentBg,
-                    borderRadius: BorderRadius.circular(6),
-                  ),
-                  child: Text(
-                    '${summary.pendingTaskCount} 待办',
-                    style: TextStyle(
-                      fontSize: 11,
-                      fontWeight: FontWeight.w600,
-                      color: ws.urgent,
-                      fontFeatures: tabularFigureFeatures,
-                    ),
+                    color: accent,
+                    borderRadius: BorderRadius.circular(AppRadius.full),
                   ),
                 ),
-            ],
+                const SizedBox(width: Gap.md),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: [
+                      Row(
+                        children: [
+                          Expanded(
+                            child: Text(
+                              summary.subject.name,
+                              style: const TextStyle(
+                                fontSize: 14.5,
+                                fontWeight: FontWeight.w600,
+                              ),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ),
+                          if (desktop)
+                            AnimatedOpacity(
+                              opacity: _hovered ? 1.0 : 0.0,
+                              duration: const Duration(milliseconds: 120),
+                              child: IgnorePointer(
+                                ignoring: !_hovered,
+                                child: SizedBox(
+                                  width: 24,
+                                  height: 24,
+                                  child: PopupMenuButton<String>(
+                                    tooltip: '课程操作',
+                                    padding: EdgeInsets.zero,
+                                    icon: Icon(
+                                      Icons.more_horiz,
+                                      size: 16,
+                                      color: cs.onSurfaceVariant,
+                                    ),
+                                    onSelected: (action) async {
+                                      if (action == 'edit') {
+                                        await SubjectEditDialog.show(
+                                          context,
+                                          subject: summary.subject,
+                                        );
+                                      } else if (action == 'delete') {
+                                        await SubjectEditDialog.confirmDelete(
+                                          context,
+                                          summary.subject,
+                                        );
+                                      }
+                                    },
+                                    itemBuilder: (ctx) => [
+                                      const PopupMenuItem(
+                                        value: 'edit',
+                                        height: 36,
+                                        child: Text(
+                                          '编辑课程信息',
+                                          style: TextStyle(fontSize: 13),
+                                        ),
+                                      ),
+                                      PopupMenuItem(
+                                        value: 'delete',
+                                        height: 36,
+                                        child: Text(
+                                          '删除课程空间',
+                                          style: TextStyle(
+                                            fontSize: 13,
+                                            color: Theme.of(
+                                              ctx,
+                                            ).colorScheme.error,
+                                          ),
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              ),
+                            ),
+                        ],
+                      ),
+                      const SizedBox(height: 5),
+                      Row(
+                        children: [
+                          Expanded(
+                            child: Text(
+                              [
+                                if (summary.subject.teacher.isNotEmpty)
+                                  summary.subject.teacher,
+                                '${summary.slotCount} 节排课',
+                                '${summary.noteCount} 速记',
+                                '${summary.quizCount} 题',
+                              ].join(' · '),
+                              style: TextStyle(
+                                fontSize: 12,
+                                color: cs.onSurfaceVariant,
+                                fontFeatures: tabularFigureFeatures,
+                              ),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ),
+                          if (summary.wrongQuizCount > 0) ...[
+                            const SizedBox(width: 6),
+                            Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 6,
+                                vertical: 2,
+                              ),
+                              decoration: BoxDecoration(
+                                color: ws.examBg,
+                                borderRadius: BorderRadius.circular(5),
+                              ),
+                              child: Text(
+                                '${summary.wrongQuizCount} 错题',
+                                style: TextStyle(
+                                  fontSize: 10.5,
+                                  fontWeight: FontWeight.w600,
+                                  color: ws.exam,
+                                  fontFeatures: tabularFigureFeatures,
+                                ),
+                              ),
+                            ),
+                          ],
+                          if (summary.pendingTaskCount > 0) ...[
+                            const SizedBox(width: 6),
+                            Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 6,
+                                vertical: 2,
+                              ),
+                              decoration: BoxDecoration(
+                                color: ws.urgentBg,
+                                borderRadius: BorderRadius.circular(5),
+                              ),
+                              child: Text(
+                                '${summary.pendingTaskCount} 待办',
+                                style: TextStyle(
+                                  fontSize: 10.5,
+                                  fontWeight: FontWeight.w600,
+                                  color: ws.urgent,
+                                  fontFeatures: tabularFigureFeatures,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ],
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
           ),
         ),
       ),

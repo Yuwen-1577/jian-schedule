@@ -49,6 +49,7 @@ class WorkspaceProvider extends ChangeNotifier {
 
   List<SubjectSummary> _subjects = const [];
   List<TaskEvent> _tasks = const [];
+  List<CourseNote> _semesterNotes = const [];
 
   // 按需缓存当前打开课程的详细数据，避免切换时重复查询
   final Map<String, List<ScheduleSlot>> _slotsCache = {};
@@ -61,6 +62,7 @@ class WorkspaceProvider extends ChangeNotifier {
   String? get selectedSubjectId => _selectedSubjectId;
   List<SubjectSummary> get subjects => List.unmodifiable(_subjects);
   List<TaskEvent> get tasks => List.unmodifiable(_tasks);
+  List<CourseNote> get semesterNotes => List.unmodifiable(_semesterNotes);
 
   List<TaskEvent> get pendingTasks =>
       _tasks.where((t) => !t.isDone).toList(growable: false);
@@ -141,6 +143,8 @@ class WorkspaceProvider extends ChangeNotifier {
       if (_disposed) return;
       final tasks = await _db.getTaskEvents(semesterId: _semesterId);
       if (_disposed) return;
+      final semesterNotes = await _db.getNotesBySemester(_semesterId);
+      if (_disposed) return;
 
       _subjects = rawSubjects.map((subject) {
         final stats = statsMap[subject.id] ?? const <String, int>{};
@@ -154,6 +158,7 @@ class WorkspaceProvider extends ChangeNotifier {
         );
       }).toList();
       _tasks = tasks;
+      _semesterNotes = semesterNotes;
 
       if (_selectedSubjectId != null &&
           !_subjects.any((s) => s.subject.id == _selectedSubjectId)) {
@@ -222,8 +227,31 @@ class WorkspaceProvider extends ChangeNotifier {
   }
 
   Future<void> updateSubject(Subject subject) async {
+    final prevSelected = _selectedSubjectId;
     await _db.upsertSubject(subject);
     await refresh();
+    if (prevSelected == null && _selectedSubjectId != null) {
+      _selectedSubjectId = null;
+      _safeNotify();
+    }
+  }
+
+  Future<void> deleteSubject(String subjectId) async {
+    await _db.softDeleteSubject(subjectId);
+    _slotsCache.remove(subjectId);
+    _notesCache.remove(subjectId);
+    _quizCache.remove(subjectId);
+    _wrongQuizCache.remove(subjectId);
+    final shouldReturnToHub =
+        _selectedSubjectId == null || _selectedSubjectId == subjectId;
+    if (_selectedSubjectId == subjectId) {
+      _selectedSubjectId = null;
+    }
+    await refresh();
+    if (shouldReturnToHub && _selectedSubjectId != null) {
+      _selectedSubjectId = null;
+      _safeNotify();
+    }
   }
 
   // ============ DDL & 考试 ============

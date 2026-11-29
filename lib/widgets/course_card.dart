@@ -39,7 +39,7 @@ class _CourseCardState extends State<CourseCard> {
     final baseColor = intToColor(widget.course.colorValue);
     // 桌面日历风格（Notion Calendar / Fantastical）：高辨识左侧色条 + 极克制低饱和底色
     final tintAlpha = widget.selected
-        ? (isDark ? 0.34 : 0.32)
+        ? (isDark ? 0.38 : 0.32)
         : (_hovered ? (isDark ? 0.28 : 0.25) : (isDark ? 0.22 : 0.18));
     final bgColor = Color.alphaBlend(
       baseColor.withValues(alpha: tintAlpha),
@@ -133,6 +133,8 @@ class _CourseCardState extends State<CourseCard> {
   }) {
     final cs = Theme.of(context).colorScheme;
     final course = widget.course;
+    final tightDesktop = !compactPhone && widget.width < 114;
+    final isEightCharTight = tightDesktop && course.name.runes.length == 8;
 
     return Container(
       width: widget.width,
@@ -150,8 +152,16 @@ class _CourseCardState extends State<CourseCard> {
             borderRadius: BorderRadius.circular(ScheduleDim.courseCardRadius),
             border: Border.all(
               color: borderColor,
-              width: widget.selected ? 1.25 : 0.75,
+              width: widget.selected ? 1.5 : 0.75,
             ),
+            boxShadow: widget.selected
+                ? [
+                    BoxShadow(
+                      color: accentColor.withValues(alpha: 0.18),
+                      blurRadius: 8,
+                    ),
+                  ]
+                : null,
           ),
           child: Stack(
             children: [
@@ -166,9 +176,9 @@ class _CourseCardState extends State<CourseCard> {
               Positioned.fill(
                 child: Padding(
                   padding: EdgeInsets.fromLTRB(
-                    compactPhone ? 4.5 : 8.5,
-                    compactPhone ? 4 : 6,
-                    compactPhone ? 3 : 7,
+                    compactPhone ? 4.5 : (tightDesktop ? 6.5 : 8.5),
+                    compactPhone ? 4 : (tightDesktop ? 5.5 : 6),
+                    compactPhone ? 3 : (tightDesktop ? 4.5 : 7),
                     4,
                   ),
                   child: SingleChildScrollView(
@@ -181,11 +191,17 @@ class _CourseCardState extends State<CourseCard> {
                         Text(
                           course.name,
                           style: TextStyle(
-                            fontSize: compactPhone ? 11.5 : 12.5,
+                            fontSize: compactPhone
+                                ? 11.5
+                                : (isEightCharTight
+                                      ? 10.6
+                                      : (tightDesktop ? 12.0 : 12.5)),
                             fontWeight: FontWeight.w600,
                             color: cs.onSurface,
                             height: 1.25,
-                            letterSpacing: -0.1,
+                            letterSpacing: isEightCharTight
+                                ? -0.35
+                                : (tightDesktop ? -0.25 : -0.1),
                           ),
                           textAlign: compactPhone
                               ? TextAlign.center
@@ -200,7 +216,9 @@ class _CourseCardState extends State<CourseCard> {
                                 ? '@${_compactRoomLabel(course.room)}'
                                 : _compactRoomLabel(course.room),
                             style: TextStyle(
-                              fontSize: compactPhone ? 10.5 : 11.5,
+                              fontSize: compactPhone
+                                  ? 10.5
+                                  : (tightDesktop ? 11.0 : 11.5),
                               fontWeight: FontWeight.w500,
                               color: accentColor,
                               height: 1.2,

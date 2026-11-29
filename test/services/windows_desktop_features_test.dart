@@ -8,6 +8,7 @@ import 'package:provider/provider.dart';
 import 'package:simple_schedule/models/course.dart';
 import 'package:simple_schedule/models/workspace/workspace_models.dart';
 import 'package:simple_schedule/pages/home_page.dart';
+import 'package:simple_schedule/pages/workspace/note_editor_page.dart';
 import 'package:simple_schedule/pages/workspace/quiz_session_page.dart';
 import 'package:simple_schedule/providers/schedule_provider.dart';
 import 'package:simple_schedule/providers/settings_provider.dart';
@@ -97,6 +98,25 @@ void main() {
         teacher: '周教授',
       );
       await service.upsertSubject(subject);
+      await service.upsertCourseNote(
+        CourseNote(
+          id: 'note-net-1',
+          subjectId: subject.id,
+          title: '拥塞控制与 AIMD 速记',
+          markdown: '# 慢启动与拥塞避免\n- 线性增长乘性减半',
+          isPinned: true,
+        ),
+      );
+      await service.upsertTaskEvent(
+        TaskEvent(
+          id: 'task-net-1',
+          semesterId: semId,
+          subjectId: subject.id,
+          kind: TaskEventKind.ddl,
+          title: 'Wireshark 实验提交',
+          dueAt: DateTime(2026, 12, 10, 23, 59),
+        ),
+      );
       await service.insertQuizQuestions([
         QuizQuestion(
           id: 'q-net-1',
@@ -221,6 +241,129 @@ void main() {
         );
         await tester.runAsync(db.close);
       }
+    });
+
+    testWidgets('Command Palette indexes Markdown notes and opens NoteEditorPage', (tester) async {
+      final seeded = await tester.runAsync(() async {
+        final (db, service, semId, subjectId) = await createDb();
+        final ws = WorkspaceProvider(db: service);
+        await ws.syncSemester(semId);
+        return (db, semId, subjectId, ws);
+      });
+      final (db, semId, _, ws) = seeded!;
+      final schedule = _TestScheduleProvider(semesterId: semId, seed: const []);
+      final settings = SettingsProvider();
+
+      tester.view.physicalSize = const Size(1280, 800);
+      tester.view.devicePixelRatio = 1.0;
+
+      try {
+        await tester.pumpWidget(
+          MultiProvider(
+            providers: [
+              ChangeNotifierProvider<ScheduleProvider>.value(value: schedule),
+              ChangeNotifierProvider<WorkspaceProvider>.value(value: ws),
+              ChangeNotifierProvider<SettingsProvider>.value(value: settings),
+            ],
+            child: MaterialApp(
+              theme: buildLightTheme(settings.seedColor),
+              home: const HomePage(),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.text('搜索或跳转…'));
+        await tester.pumpAndSettle();
+
+        await tester.enterText(find.byType(TextField), '拥塞控制');
+        await tester.pumpAndSettle();
+
+        expect(find.text('Markdown 速记'), findsOneWidget);
+        expect(find.text('拥塞控制与 AIMD 速记'), findsOneWidget);
+
+        await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+        await tester.pumpAndSettle();
+
+        expect(find.text('Markdown 速记工作台'), findsOneWidget);
+      } finally {
+        tester.view.resetPhysicalSize();
+        ws.dispose();
+        schedule.dispose();
+        settings.dispose();
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 50)),
+        );
+        await tester.runAsync(db.close);
+      }
+    });
+
+    testWidgets('NoteEditorPage renders bold nested inline code cleanly without literal backticks', (tester) async {
+      tester.view.physicalSize = const Size(1280, 800);
+      tester.view.devicePixelRatio = 1.0;
+
+      try {
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: buildLightTheme(const Color(0xFFC6613F)),
+            home: NoteEditorPage(
+              subjectId: 'subj-ds',
+              subjectName: '数据结构',
+              existing: CourseNote(
+                subjectId: 'subj-ds',
+                title: '排序复杂度',
+                markdown: '- 建堆复杂度为 **`O(n)`** 而非 `O(n log n)`。',
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        expect(find.text('O(n)'), findsOneWidget);
+        expect(find.text('O(n log n)'), findsOneWidget);
+        expect(
+          find.descendant(
+            of: find.byType(SelectionArea),
+            matching: find.textContaining('`O(n)`'),
+          ),
+          findsNothing,
+        );
+      } finally {
+        tester.view.resetPhysicalSize();
+      }
+    });
+
+    test('DatabaseService getNotesBySemester, Task undo restore & WorkspaceProvider deleteSubject cascade', () async {
+      final (db, service, semId, subjectId) = await createDb();
+      addTearDown(db.close);
+
+      final ws = WorkspaceProvider(db: service);
+      addTearDown(ws.dispose);
+      await ws.syncSemester(semId);
+
+      // 验证学期速记聚合查询
+      final semNotes = await service.getNotesBySemester(semId);
+      expect(semNotes.length, 1);
+      expect(semNotes.first.title, '拥塞控制与 AIMD 速记');
+      expect(ws.semesterNotes.length, 1);
+
+      // 验证 DDL 删除 + 撤销恢复保留 deleted_at IS NULL
+      final task = ws.tasks.single;
+      await ws.deleteTaskEvent(task.id);
+      expect(ws.tasks, isEmpty);
+      await ws.saveTaskEvent(task);
+      expect(ws.tasks.length, 1);
+      expect(ws.tasks.first.title, 'Wireshark 实验提交');
+
+      // 验证课程删除级联清理（排课、速记、题库软删除 + 刷新状态）
+      await ws.deleteSubject(subjectId);
+      expect(ws.subjects, isEmpty);
+      expect(ws.semesterNotes, isEmpty);
+      expect(ws.questionsForSubject(subjectId), isEmpty);
+      // 关联的 DDL 按设计保留为通用事项（subject_id 置空）
+      final tasksAfter = await service.getTaskEvents(semesterId: semId);
+      expect(tasksAfter.length, 1);
+      expect(tasksAfter.first.subjectId, isNull);
     });
   });
 }

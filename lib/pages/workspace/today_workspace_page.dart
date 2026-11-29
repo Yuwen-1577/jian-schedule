@@ -15,6 +15,8 @@ import '../../widgets/app_toast.dart';
 import '../../widgets/desktop_window_bar.dart';
 import '../course_detail_sheet.dart';
 import '../settings_page.dart';
+import 'note_editor_page.dart';
+import 'quiz_session_page.dart';
 import 'subject_space_view.dart';
 import 'task_event_sheet.dart';
 
@@ -292,17 +294,15 @@ class _TodayWorkspacePageState extends State<TodayWorkspacePage> {
                 selectedDate.add(const Duration(days: 7)),
               ),
             ),
-            if (!isToday) ...[
-              const SizedBox(width: 4),
-              OutlinedButton(
-                onPressed: () => schedule.setSelectedDate(today),
-                style: OutlinedButton.styleFrom(
-                  minimumSize: const Size(0, 26),
-                  padding: const EdgeInsets.symmetric(horizontal: 9),
-                ),
-                child: const Text('今天', style: TextStyle(fontSize: 11.5)),
+            const SizedBox(width: 4),
+            OutlinedButton(
+              onPressed: isToday ? null : () => schedule.setSelectedDate(today),
+              style: OutlinedButton.styleFrom(
+                minimumSize: const Size(52, 26),
+                padding: const EdgeInsets.symmetric(horizontal: 9),
               ),
-            ],
+              child: const Text('今天', style: TextStyle(fontSize: 11.5)),
+            ),
           ],
         ),
 
@@ -311,7 +311,7 @@ class _TodayWorkspacePageState extends State<TodayWorkspacePage> {
           child: Row(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              // 左栏：今日课程时间线
+              // 左栏：今日课程时间线 + 今日复习聚焦
               Expanded(
                 flex: 54,
                 child: ListView(
@@ -327,32 +327,38 @@ class _TodayWorkspacePageState extends State<TodayWorkspacePage> {
                       ),
                       const SizedBox(height: 18),
                     ],
-                    Row(
-                      children: [
-                        Text(
-                          isToday ? '今日日程' : '${DateFormat('M月d日').format(selectedDate)}日程',
-                          style: const TextStyle(
-                            fontSize: 14,
-                            fontWeight: FontWeight.w600,
+                    SizedBox(
+                      height: 30,
+                      child: Row(
+                        crossAxisAlignment: CrossAxisAlignment.center,
+                        children: [
+                          Text(
+                            isToday
+                                ? '今日日程'
+                                : '${DateFormat('M月d日').format(selectedDate)}日程',
+                            style: const TextStyle(
+                              fontSize: 14,
+                              fontWeight: FontWeight.w600,
+                            ),
                           ),
-                        ),
-                        const SizedBox(width: 8),
-                        Text(
-                          '${dayCourses.length} 节',
-                          style: TextStyle(
-                            fontSize: 12,
-                            color: cs.onSurfaceVariant,
-                            fontFeatures: tabularFigureFeatures,
+                          const SizedBox(width: 8),
+                          Text(
+                            '${dayCourses.length} 节',
+                            style: TextStyle(
+                              fontSize: 12,
+                              color: cs.onSurfaceVariant,
+                              fontFeatures: tabularFigureFeatures,
+                            ),
                           ),
-                        ),
-                      ],
+                        ],
+                      ),
                     ),
                     const SizedBox(height: 12),
                     if (dayCourses.isEmpty)
                       Container(
                         padding: const EdgeInsets.symmetric(
                           horizontal: 24,
-                          vertical: 40,
+                          vertical: 34,
                         ),
                         decoration: BoxDecoration(
                           color: wsColors.cardBg,
@@ -379,7 +385,7 @@ class _TodayWorkspacePageState extends State<TodayWorkspacePage> {
                             ),
                             const SizedBox(height: 4),
                             Text(
-                              '适合整理课程速记、清一清右侧 DDL，或点左侧课程刷几道错题。',
+                              '适合整理课程速记、清一清右侧 DDL，或点下方复习聚焦刷几道错题。',
                               style: TextStyle(
                                 fontSize: 12.5,
                                 color: cs.onSurfaceVariant,
@@ -416,6 +422,10 @@ class _TodayWorkspacePageState extends State<TodayWorkspacePage> {
                         ),
                         const SizedBox(height: 8),
                       ],
+                    _DesktopStudyFocusSection(
+                      ws: ws,
+                      subjectMap: subjectMap,
+                    ),
                   ],
                 ),
               ),
@@ -430,34 +440,46 @@ class _TodayWorkspacePageState extends State<TodayWorkspacePage> {
                   child: ListView(
                     padding: const EdgeInsets.fromLTRB(24, 22, 24, 32),
                     children: [
-                      Row(
-                        children: [
-                          const Text(
-                            'DDL 与考试倒计时',
-                            style: TextStyle(
-                              fontSize: 14,
-                              fontWeight: FontWeight.w600,
+                      SizedBox(
+                        height: 30,
+                        child: Row(
+                          crossAxisAlignment: CrossAxisAlignment.center,
+                          children: [
+                            const Text(
+                              'DDL 与考试倒计时',
+                              style: TextStyle(
+                                fontSize: 14,
+                                fontWeight: FontWeight.w600,
+                              ),
                             ),
-                          ),
-                          const SizedBox(width: 8),
-                          Text(
-                            '${pendingTasks.length} 待办',
-                            style: TextStyle(
-                              fontSize: 12,
-                              color: pendingTasks.isNotEmpty
-                                  ? wsColors.urgent
-                                  : cs.onSurfaceVariant,
-                              fontWeight: FontWeight.w600,
-                              fontFeatures: tabularFigureFeatures,
+                            const SizedBox(width: 8),
+                            Text(
+                              '${pendingTasks.length} 待办',
+                              style: TextStyle(
+                                fontSize: 12,
+                                color: pendingTasks.isNotEmpty
+                                    ? wsColors.urgent
+                                    : cs.onSurfaceVariant,
+                                fontWeight: FontWeight.w600,
+                                fontFeatures: tabularFigureFeatures,
+                              ),
                             ),
-                          ),
-                          const Spacer(),
-                          TextButton.icon(
-                            onPressed: () => _createTask(context),
-                            icon: const Icon(Icons.tune, size: 14),
-                            label: const Text('完整新建'),
-                          ),
-                        ],
+                            const Spacer(),
+                            TextButton.icon(
+                              onPressed: () => _createTask(context),
+                              style: TextButton.styleFrom(
+                                minimumSize: const Size(0, 28),
+                                tapTargetSize:
+                                    MaterialTapTargetSize.shrinkWrap,
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 8,
+                                ),
+                              ),
+                              icon: const Icon(Icons.tune, size: 14),
+                              label: const Text('完整新建'),
+                            ),
+                          ],
+                        ),
                       ),
                       const SizedBox(height: 10),
 
@@ -567,7 +589,8 @@ class _TodayWorkspacePageState extends State<TodayWorkspacePage> {
                                 : null,
                             onToggleDone: () => _toggleTask(context, task),
                             onTap: () => _editTask(context, task),
-                            onDelete: () => ws.deleteTaskEvent(task.id),
+                            onDelete: () =>
+                                deleteTaskEventWithUndo(context, ws, task),
                           ),
                           const SizedBox(height: 8),
                         ],
@@ -616,7 +639,8 @@ class _TodayWorkspacePageState extends State<TodayWorkspacePage> {
                                     : null,
                                 onToggleDone: () => _toggleTask(context, task),
                                 onTap: () => _editTask(context, task),
-                                onDelete: () => ws.deleteTaskEvent(task.id),
+                                onDelete: () =>
+                                deleteTaskEventWithUndo(context, ws, task),
                               ),
                               const SizedBox(height: 6),
                             ],
@@ -738,7 +762,7 @@ class _TodayWorkspacePageState extends State<TodayWorkspacePage> {
                   subjects: ws.subjects,
                   onToggle: (t) => _toggleTask(context, t),
                   onEdit: (t) => _editTask(context, t),
-                  onDelete: (t) => ws.deleteTaskEvent(t.id),
+                  onDelete: (t) => deleteTaskEventWithUndo(context, ws, t),
                   onCreate: () => _createTask(context),
                 ),
               ],
@@ -1369,6 +1393,265 @@ class _UpcomingTasksPanel extends StatelessWidget {
             ],
           ],
         ],
+      ],
+    );
+  }
+}
+
+/// 桌面今日总览左栏下方「今日复习聚焦」：错题一键开刷 + 置顶/近期速记直达，消除少课日大片留白。
+class _DesktopStudyFocusSection extends StatelessWidget {
+  const _DesktopStudyFocusSection({required this.ws, required this.subjectMap});
+
+  final WorkspaceProvider ws;
+  final Map<String, Subject> subjectMap;
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    final wsColors = WorkspaceColors.of(context);
+    final wrongSubjects = ws.subjects
+        .where((s) => s.wrongQuizCount > 0)
+        .take(3)
+        .toList();
+    final recentNotes = ws.semesterNotes.take(3).toList();
+
+    if (wrongSubjects.isEmpty && recentNotes.isEmpty) {
+      return const SizedBox.shrink();
+    }
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        const SizedBox(height: 22),
+        SizedBox(
+          height: 28,
+          child: Row(
+            children: [
+              const Text(
+                '今日复习聚焦',
+                style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600),
+              ),
+              const SizedBox(width: 8),
+              Text(
+                '错题攻坚与近期速记',
+                style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant),
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 10),
+        if (wrongSubjects.isNotEmpty) ...[
+          Container(
+            padding: const EdgeInsets.all(14),
+            decoration: BoxDecoration(
+              color: wsColors.cardBg,
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(color: wsColors.subtleBorder, width: 0.75),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  '待攻克错题',
+                  style: TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w600,
+                    color: cs.onSurfaceVariant,
+                  ),
+                ),
+                const SizedBox(height: 8),
+                for (int i = 0; i < wrongSubjects.length; i++) ...[
+                  if (i > 0) Divider(color: wsColors.subtleBorder, height: 14),
+                  Builder(
+                    builder: (context) {
+                      final s = wrongSubjects[i];
+                      return Row(
+                        children: [
+                          Container(
+                            width: 8,
+                            height: 8,
+                            decoration: BoxDecoration(
+                              color: intToColor(s.subject.colorValue),
+                              shape: BoxShape.circle,
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Text(
+                              s.subject.name,
+                              style: const TextStyle(
+                                fontSize: 13.5,
+                                fontWeight: FontWeight.w600,
+                              ),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ),
+                          Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 7,
+                              vertical: 2,
+                            ),
+                            decoration: BoxDecoration(
+                              color: wsColors.urgentBg,
+                              borderRadius: BorderRadius.circular(5),
+                            ),
+                            child: Text(
+                              '${s.wrongQuizCount} 道错题',
+                              style: TextStyle(
+                                fontSize: 11,
+                                fontWeight: FontWeight.w600,
+                                color: wsColors.urgent,
+                                fontFeatures: tabularFigureFeatures,
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          TextButton(
+                            onPressed: () => Navigator.of(context).push(
+                              MaterialPageRoute(
+                                builder: (_) => QuizSessionPage(
+                                  subjectId: s.subject.id,
+                                  subjectName: s.subject.name,
+                                  wrongOnly: true,
+                                ),
+                              ),
+                            ),
+                            style: TextButton.styleFrom(
+                              minimumSize: const Size(0, 28),
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 8,
+                              ),
+                              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                            ),
+                            child: const Text(
+                              '去刷错题 →',
+                              style: TextStyle(fontSize: 12),
+                            ),
+                          ),
+                        ],
+                      );
+                    },
+                  ),
+                ],
+              ],
+            ),
+          ),
+          if (recentNotes.isNotEmpty) const SizedBox(height: 10),
+        ],
+        if (recentNotes.isNotEmpty)
+          Container(
+            padding: const EdgeInsets.all(14),
+            decoration: BoxDecoration(
+              color: wsColors.cardBg,
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(color: wsColors.subtleBorder, width: 0.75),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  '置顶与近期速记',
+                  style: TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w600,
+                    color: cs.onSurfaceVariant,
+                  ),
+                ),
+                const SizedBox(height: 8),
+                for (int i = 0; i < recentNotes.length; i++) ...[
+                  if (i > 0) const SizedBox(height: 4),
+                  Builder(
+                    builder: (context) {
+                      final note = recentNotes[i];
+                      final subject = subjectMap[note.subjectId];
+                      return InkWell(
+                        borderRadius: BorderRadius.circular(7),
+                        onTap: () async {
+                          final saved = await Navigator.of(context)
+                              .push<CourseNote>(
+                                MaterialPageRoute(
+                                  builder: (_) => NoteEditorPage(
+                                    subjectId: note.subjectId,
+                                    subjectName: subject?.name ?? '课程速记',
+                                    existing: note,
+                                  ),
+                                ),
+                              );
+                          if (saved != null && context.mounted) {
+                            await ws.saveNote(saved);
+                          }
+                        },
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 6,
+                            vertical: 6,
+                          ),
+                          child: Row(
+                            children: [
+                              Icon(
+                                note.isPinned
+                                    ? Icons.push_pin
+                                    : Icons.description_outlined,
+                                size: 15,
+                                color: note.isPinned
+                                    ? cs.primary
+                                    : cs.onSurfaceVariant,
+                              ),
+                              const SizedBox(width: 8),
+                              Expanded(
+                                child: Text(
+                                  note.title,
+                                  style: const TextStyle(
+                                    fontSize: 13.5,
+                                    fontWeight: FontWeight.w500,
+                                  ),
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                ),
+                              ),
+                              if (subject != null) ...[
+                                const SizedBox(width: 8),
+                                Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Container(
+                                      width: 6,
+                                      height: 6,
+                                      decoration: BoxDecoration(
+                                        color: intToColor(subject.colorValue),
+                                        shape: BoxShape.circle,
+                                      ),
+                                    ),
+                                    const SizedBox(width: 5),
+                                    Text(
+                                      subject.name,
+                                      style: TextStyle(
+                                        fontSize: 11.5,
+                                        color: cs.onSurfaceVariant,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ],
+                              const SizedBox(width: 4),
+                              Icon(
+                                Icons.chevron_right,
+                                size: 15,
+                                color: cs.onSurfaceVariant.withValues(
+                                  alpha: 0.7,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      );
+                    },
+                  ),
+                ],
+              ],
+            ),
+          ),
       ],
     );
   }
