@@ -6,6 +6,7 @@ import '../providers/schedule_provider.dart';
 import '../theme/app_theme.dart';
 import '../theme/responsive.dart';
 import '../utils/constants.dart';
+import '../widgets/app_toast.dart';
 import '../widgets/color_picker.dart';
 
 class CourseEditBottomSheet extends StatefulWidget {
@@ -433,9 +434,7 @@ class _CourseEditBottomSheetState extends State<CourseEditBottomSheet> {
     } catch (error) {
       if (!mounted) return;
       setState(() => _submitting = false);
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(SnackBar(content: Text('保存失败，请重试：$error')));
+      AppToast.show(context, '保存失败，请重试：$error', isError: true);
     }
   }
 
@@ -471,9 +470,7 @@ class _CourseEditBottomSheetState extends State<CourseEditBottomSheet> {
       } catch (error) {
         if (!mounted) return;
         setState(() => _submitting = false);
-        ScaffoldMessenger.of(
-          context,
-        ).showSnackBar(SnackBar(content: Text('删除失败，请重试：$error')));
+        AppToast.show(context, '删除失败，请重试：$error', isError: true);
       }
     }
   }

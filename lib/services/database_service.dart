@@ -1,7 +1,9 @@
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:path/path.dart';
+import 'package:path_provider/path_provider.dart';
 import 'package:sqflite/sqflite.dart';
 import 'package:uuid/uuid.dart';
 
@@ -43,8 +45,7 @@ class DatabaseService {
   }
 
   Future<Database> _initDatabase() async {
-    final dbPath = await getDatabasesPath();
-    final path = join(dbPath, 'schedule.db');
+    final path = await resolveDatabaseFilePath();
     return openDatabase(
       path,
       version: WorkspaceDatabaseSchema.version,
@@ -52,6 +53,56 @@ class DatabaseService {
       onCreate: onCreate,
       onUpgrade: onUpgrade,
     );
+  }
+
+  /// 解析跨平台安全持久化数据库路径：
+  /// - Android：沿用标准 `getDatabasesPath()/schedule.db`；
+  /// - Windows（非测试环境）：落盘到 `%APPDATA%\...\schedule.db`（`getApplicationSupportDirectory`），
+  ///   避免独立 Release `.exe` 在只读安装目录或不同工作目录启动时丢失数据，
+  ///   并自动一次性迁移旧版 `.dart_tool/sqflite_common_ffi/databases/schedule.db`。
+  @visibleForTesting
+  static Future<String> resolveDatabaseFilePath({
+    Future<String> Function()? appSupportDirResolver,
+    Future<String> Function()? legacyDbDirResolver,
+    bool? forceWindowsMode,
+  }) async {
+    final isWindowsApp =
+        forceWindowsMode ??
+        (Platform.isWindows && !Platform.environment.containsKey('FLUTTER_TEST'));
+    if (!isWindowsApp) {
+      final dbPath = await (legacyDbDirResolver ?? getDatabasesPath)();
+      return join(dbPath, 'schedule.db');
+    }
+
+    final supportDirPath =
+        await (appSupportDirResolver ??
+            () async => (await getApplicationSupportDirectory()).path)();
+    final dbDir = Directory(join(supportDirPath, 'databases'));
+    if (!await dbDir.exists()) {
+      await dbDir.create(recursive: true);
+    }
+    final targetPath = join(dbDir.path, 'schedule.db');
+    final targetFile = File(targetPath);
+
+    if (!await targetFile.exists()) {
+      try {
+        final legacyDir = await (legacyDbDirResolver ?? getDatabasesPath)();
+        final legacyFile = File(join(legacyDir, 'schedule.db'));
+        if (legacyFile.path != targetFile.path && await legacyFile.exists()) {
+          await legacyFile.copy(targetPath);
+          for (final suffix in const ['-wal', '-shm']) {
+            final sidecar = File('${legacyFile.path}$suffix');
+            if (await sidecar.exists()) {
+              await sidecar.copy('$targetPath$suffix');
+            }
+          }
+          debugPrint('Migrated Windows SQLite database to $targetPath');
+        }
+      } catch (e) {
+        debugPrint('Legacy Windows DB migration skipped: $e');
+      }
+    }
+    return targetPath;
   }
 
   @visibleForTesting

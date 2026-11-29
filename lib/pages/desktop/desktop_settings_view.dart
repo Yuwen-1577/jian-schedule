@@ -1863,6 +1863,49 @@ class _AboutPane extends StatelessWidget {
             ),
           ],
         ),
+        const SizedBox(height: 20),
+        _PrefGroup(
+          title: 'Windows 键盘快捷键',
+          children: [
+            for (final item in const [
+              ('全局命令面板（搜索课程 / DDL / 指令）', 'Ctrl + K'),
+              ('切换 今日总览 / 周课表 / 课程空间', 'Ctrl + 1 / 2 / 3'),
+              ('打开偏好设置', 'Ctrl + ,'),
+              ('新建课程排课', 'Ctrl + N'),
+              ('周课表上一周 / 下一周', 'Ctrl + [ / ]'),
+              ('回到当前教学周', 'Ctrl + T'),
+              ('展开或收起右侧检查器', 'Ctrl + B'),
+              ('保存 Markdown 速记', 'Ctrl + S'),
+              ('刷题选答 / 翻卡 / 下一题 / 返回', 'A–D · Space · Enter · Esc'),
+            ])
+              _PrefRow(
+                title: item.$1,
+                trailing: Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 8,
+                    vertical: 3,
+                  ),
+                  decoration: BoxDecoration(
+                    color: WorkspaceColors.of(context).sidebarBg,
+                    borderRadius: BorderRadius.circular(5),
+                    border: Border.all(
+                      color: WorkspaceColors.of(context).subtleBorder,
+                      width: 0.75,
+                    ),
+                  ),
+                  child: Text(
+                    item.$2,
+                    style: TextStyle(
+                      fontSize: 11.5,
+                      fontWeight: FontWeight.w600,
+                      color: cs.onSurfaceVariant,
+                      fontFeatures: tabularFigureFeatures,
+                    ),
+                  ),
+                ),
+              ),
+          ],
+        ),
       ],
     );
   }

@@ -1,5 +1,6 @@
 #include "win32_window.h"
 
+#include <cstdint>
 #include <dwmapi.h>
 #include <flutter_windows.h>
 
@@ -31,6 +32,9 @@ constexpr const wchar_t kWindowClassName[] = L"FLUTTER_RUNNER_WIN32_WINDOW";
 constexpr const wchar_t kGetPreferredBrightnessRegKey[] =
   L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize";
 constexpr const wchar_t kGetPreferredBrightnessRegValue[] = L"AppsUseLightTheme";
+
+constexpr const wchar_t kWindowPlacementRegKey[] =
+  L"Software\\SimpleSchedule\\WindowPlacement";
 
 // The number of Win32Window objects that currently exist.
 static int g_active_window_count = 0;
@@ -134,16 +138,21 @@ bool Win32Window::Create(const std::wstring& title,
   const wchar_t* window_class =
       WindowClassRegistrar::GetInstance()->GetWindowClass();
 
-  const POINT target_point = {static_cast<LONG>(origin.x),
-                              static_cast<LONG>(origin.y)};
-  HMONITOR monitor = MonitorFromPoint(target_point, MONITOR_DEFAULTTONEAREST);
-  UINT dpi = FlutterDesktopGetDpiForMonitor(monitor);
-  double scale_factor = dpi / 96.0;
+  RECT target_rect{};
+  bool maximized = false;
+  if (!LoadSavedWindowPlacement(&target_rect, &maximized)) {
+    target_rect = ComputeCenteredWindowRect(static_cast<int>(size.width),
+                                            static_cast<int>(size.height));
+    maximized = false;
+  }
+  launch_maximized_ = maximized;
+
+  const int width = target_rect.right - target_rect.left;
+  const int height = target_rect.bottom - target_rect.top;
 
   HWND window = CreateWindow(
       window_class, title.c_str(), WS_OVERLAPPEDWINDOW,
-      Scale(origin.x, scale_factor), Scale(origin.y, scale_factor),
-      Scale(size.width, scale_factor), Scale(size.height, scale_factor),
+      target_rect.left, target_rect.top, width, height,
       nullptr, nullptr, GetModuleHandle(nullptr), this);
 
   if (!window) {
@@ -167,7 +176,132 @@ bool Win32Window::Create(const std::wstring& title,
 }
 
 bool Win32Window::Show() {
-  return ShowWindow(window_handle_, SW_SHOWNORMAL);
+  return ShowWindow(window_handle_,
+                    launch_maximized_ ? SW_SHOWMAXIMIZED : SW_SHOWNORMAL);
+}
+
+void Win32Window::SaveWindowPlacement() {
+  if (!window_handle_) return;
+  WINDOWPLACEMENT wp{};
+  wp.length = sizeof(WINDOWPLACEMENT);
+  if (!GetWindowPlacement(window_handle_, &wp)) return;
+
+  HKEY key = nullptr;
+  if (RegCreateKeyExW(HKEY_CURRENT_USER, kWindowPlacementRegKey, 0, nullptr, 0,
+                      KEY_WRITE, nullptr, &key, nullptr) != ERROR_SUCCESS) {
+    return;
+  }
+
+  const DWORD left = static_cast<DWORD>(wp.rcNormalPosition.left);
+  const DWORD top = static_cast<DWORD>(wp.rcNormalPosition.top);
+  const DWORD width =
+      static_cast<DWORD>(wp.rcNormalPosition.right - wp.rcNormalPosition.left);
+  const DWORD height =
+      static_cast<DWORD>(wp.rcNormalPosition.bottom - wp.rcNormalPosition.top);
+  const DWORD maximized = (wp.showCmd == SW_SHOWMAXIMIZED) ? 1 : 0;
+
+  if (width >= 380 && height >= 540) {
+    RegSetValueExW(key, L"Left", 0, REG_DWORD,
+                   reinterpret_cast<const BYTE*>(&left), sizeof(left));
+    RegSetValueExW(key, L"Top", 0, REG_DWORD,
+                   reinterpret_cast<const BYTE*>(&top), sizeof(top));
+    RegSetValueExW(key, L"Width", 0, REG_DWORD,
+                   reinterpret_cast<const BYTE*>(&width), sizeof(width));
+    RegSetValueExW(key, L"Height", 0, REG_DWORD,
+                   reinterpret_cast<const BYTE*>(&height), sizeof(height));
+    RegSetValueExW(key, L"Maximized", 0, REG_DWORD,
+                   reinterpret_cast<const BYTE*>(&maximized),
+                   sizeof(maximized));
+  }
+  RegCloseKey(key);
+}
+
+bool Win32Window::LoadSavedWindowPlacement(RECT* out_rect,
+                                           bool* out_maximized) {
+  if (!out_rect || !out_maximized) return false;
+  HKEY key = nullptr;
+  if (RegOpenKeyExW(HKEY_CURRENT_USER, kWindowPlacementRegKey, 0, KEY_READ,
+                    &key) != ERROR_SUCCESS) {
+    return false;
+  }
+
+  auto read_dword = [&](const wchar_t* name, DWORD* out) -> bool {
+    DWORD size = sizeof(DWORD);
+    return RegQueryValueExW(key, name, nullptr, nullptr,
+                            reinterpret_cast<LPBYTE>(out),
+                            &size) == ERROR_SUCCESS;
+  };
+
+  DWORD left_raw = 0, top_raw = 0, width_raw = 0, height_raw = 0, max_raw = 0;
+  const bool ok = read_dword(L"Left", &left_raw) &&
+                  read_dword(L"Top", &top_raw) &&
+                  read_dword(L"Width", &width_raw) &&
+                  read_dword(L"Height", &height_raw) &&
+                  read_dword(L"Maximized", &max_raw);
+  RegCloseKey(key);
+  if (!ok) return false;
+
+  const LONG left = static_cast<LONG>(static_cast<int32_t>(left_raw));
+  const LONG top = static_cast<LONG>(static_cast<int32_t>(top_raw));
+  const LONG width = static_cast<LONG>(width_raw);
+  const LONG height = static_cast<LONG>(height_raw);
+  if (width < 380 || height < 540 || width > 7680 || height > 4320) {
+    return false;
+  }
+
+  RECT candidate{left, top, left + width, top + height};
+  HMONITOR monitor = MonitorFromRect(&candidate, MONITOR_DEFAULTTONULL);
+  if (!monitor) {
+    return false;
+  }
+
+  MONITORINFO mi{};
+  mi.cbSize = sizeof(mi);
+  if (GetMonitorInfo(monitor, &mi)) {
+    const LONG work_w = mi.rcWork.right - mi.rcWork.left;
+    const LONG work_h = mi.rcWork.bottom - mi.rcWork.top;
+    const LONG clamped_w = (width > work_w) ? work_w : width;
+    const LONG clamped_h = (height > work_h) ? work_h : height;
+    LONG clamped_l = left;
+    LONG clamped_t = top;
+    if (clamped_l < mi.rcWork.left) clamped_l = mi.rcWork.left;
+    if (clamped_t < mi.rcWork.top) clamped_t = mi.rcWork.top;
+    if (clamped_l + clamped_w > mi.rcWork.right) {
+      clamped_l = mi.rcWork.right - clamped_w;
+    }
+    if (clamped_t + clamped_h > mi.rcWork.bottom) {
+      clamped_t = mi.rcWork.bottom - clamped_h;
+    }
+    candidate = {clamped_l, clamped_t, clamped_l + clamped_w,
+                 clamped_t + clamped_h};
+  }
+
+  *out_rect = candidate;
+  *out_maximized = (max_raw != 0);
+  return true;
+}
+
+RECT Win32Window::ComputeCenteredWindowRect(int logical_width,
+                                            int logical_height) {
+  const POINT pt{0, 0};
+  HMONITOR monitor = MonitorFromPoint(pt, MONITOR_DEFAULTTOPRIMARY);
+  UINT dpi = FlutterDesktopGetDpiForMonitor(monitor);
+  const double scale = dpi / 96.0;
+  int phys_w = Scale(logical_width, scale);
+  int phys_h = Scale(logical_height, scale);
+
+  MONITORINFO mi{};
+  mi.cbSize = sizeof(mi);
+  if (GetMonitorInfo(monitor, &mi)) {
+    const int work_w = static_cast<int>(mi.rcWork.right - mi.rcWork.left);
+    const int work_h = static_cast<int>(mi.rcWork.bottom - mi.rcWork.top);
+    if (phys_w > work_w - 40) phys_w = work_w - 40;
+    if (phys_h > work_h - 40) phys_h = work_h - 40;
+    const int left = static_cast<int>(mi.rcWork.left) + (work_w - phys_w) / 2;
+    const int top = static_cast<int>(mi.rcWork.top) + (work_h - phys_h) / 2;
+    return RECT{left, top, left + phys_w, top + phys_h};
+  }
+  return RECT{80, 60, 80 + phys_w, 60 + phys_h};
 }
 
 // static
@@ -234,7 +368,12 @@ Win32Window::MessageHandler(HWND hwnd,
       return 0;
     }
 
+    case WM_CLOSE:
+      SaveWindowPlacement();
+      break;
+
     case WM_DESTROY:
+      SaveWindowPlacement();
       window_handle_ = nullptr;
       Destroy();
       if (quit_on_close_) {

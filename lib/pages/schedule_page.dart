@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 import 'package:uuid/uuid.dart';
 
@@ -11,6 +12,7 @@ import '../services/wakeup_bin_import_helper.dart';
 import '../theme/app_theme.dart';
 import '../theme/responsive.dart';
 import '../utils/constants.dart';
+import '../widgets/app_toast.dart';
 import '../widgets/desktop_window_bar.dart';
 import '../widgets/today_courses.dart';
 import '../widgets/week_grid.dart';
@@ -94,6 +96,131 @@ class _SchedulePageState extends State<SchedulePage> {
     );
   }
 
+  Future<void> _showCourseContextMenu(
+    BuildContext context,
+    ScheduleProvider provider,
+    Course course,
+    Offset globalPosition,
+  ) async {
+    setState(() {
+      _selectedCourseId = course.id;
+    });
+    final overlay =
+        Overlay.of(context).context.findRenderObject() as RenderBox?;
+    if (overlay == null) return;
+    final cs = Theme.of(context).colorScheme;
+    final ws = context.read<WorkspaceProvider>();
+    final summary =
+        ws.findSummaryById(course.subjectId) ??
+        ws.findSummaryByName(course.name);
+
+    final action = await showMenu<String>(
+      context: context,
+      position: RelativeRect.fromRect(
+        globalPosition & const Size(1, 1),
+        Offset.zero & overlay.size,
+      ),
+      items: [
+        if (summary != null && widget.onOpenSubject != null)
+          const PopupMenuItem<String>(
+            value: 'space',
+            height: 36,
+            child: Row(
+              children: [
+                Icon(Icons.auto_stories_outlined, size: 16),
+                SizedBox(width: 8),
+                Text('进入课程空间', style: TextStyle(fontSize: 13)),
+              ],
+            ),
+          ),
+        const PopupMenuItem<String>(
+          value: 'edit',
+          height: 36,
+          child: Row(
+            children: [
+              Icon(Icons.edit_outlined, size: 16),
+              SizedBox(width: 8),
+              Text('编辑排课', style: TextStyle(fontSize: 13)),
+            ],
+          ),
+        ),
+        const PopupMenuItem<String>(
+          value: 'copy',
+          height: 36,
+          child: Row(
+            children: [
+              Icon(Icons.copy_outlined, size: 16),
+              SizedBox(width: 8),
+              Text('复制排课', style: TextStyle(fontSize: 13)),
+            ],
+          ),
+        ),
+        const PopupMenuDivider(height: 6),
+        PopupMenuItem<String>(
+          value: 'delete',
+          height: 36,
+          child: Row(
+            children: [
+              Icon(Icons.delete_outline, size: 16, color: cs.error),
+              const SizedBox(width: 8),
+              Text(
+                '删除排课',
+                style: TextStyle(fontSize: 13, color: cs.error),
+              ),
+            ],
+          ),
+        ),
+      ],
+    );
+
+    if (!context.mounted || action == null) return;
+    switch (action) {
+      case 'space':
+        if (summary != null) widget.onOpenSubject?.call(summary.subject.id);
+      case 'edit':
+        await CourseEditBottomSheet.show(context, course: course);
+      case 'copy':
+        final cloned = course.copyWith(
+          id: const Uuid().v4(),
+          name: '${course.name}（副本）',
+        );
+        await provider.addCourse(cloned);
+        if (context.mounted) {
+          AppToast.show(context, '已复制排课「${course.name}」');
+        }
+      case 'delete':
+        final ok = await showDialog<bool>(
+          context: context,
+          builder: (ctx) => AlertDialog(
+            title: const Text('删除排课'),
+            content: Text('确定删除「${course.name}」这一节排课吗？'),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(ctx, false),
+                child: const Text('取消'),
+              ),
+              TextButton(
+                onPressed: () => Navigator.pop(ctx, true),
+                style: TextButton.styleFrom(foregroundColor: cs.error),
+                child: const Text('删除'),
+              ),
+            ],
+          ),
+        );
+        if (ok == true) {
+          await provider.deleteCourse(course.id);
+          if (mounted) {
+            setState(() {
+              if (_selectedCourseId == course.id) _selectedCourseId = null;
+            });
+          }
+          if (context.mounted) {
+            AppToast.show(context, '已删除排课「${course.name}」');
+          }
+        }
+    }
+  }
+
   /// Windows 桌面端：单行 48px Notion Calendar 顶栏 + 锐利网格 + 可折叠右侧 Inspector
   Widget _buildDesktopSchedule(
     BuildContext context, {
@@ -119,7 +246,28 @@ class _SchedulePageState extends State<SchedulePage> {
         final canFitInspector = constraints.maxWidth >= 780;
         final inspectorVisible = _showInspector && canFitInspector;
 
-        return Column(
+        return CallbackShortcuts(
+          bindings: {
+            const SingleActivator(LogicalKeyboardKey.bracketLeft, control: true):
+                () {
+                  if (viewedWeek > 1) _goToWeek(provider, viewedWeek - 1);
+                },
+            const SingleActivator(LogicalKeyboardKey.bracketRight, control: true):
+                () {
+                  if (viewedWeek < maxWeekCount) {
+                    _goToWeek(provider, viewedWeek + 1);
+                  }
+                },
+            const SingleActivator(LogicalKeyboardKey.keyT, control: true): () {
+              if (actualTeachingWeek != null) {
+                _goToWeek(provider, actualTeachingWeek);
+              }
+            },
+            const SingleActivator(LogicalKeyboardKey.keyB, control: true): () {
+              setState(() => _showInspector = !_showInspector);
+            },
+          },
+          child: Column(
           children: [
             // 44px 融合式桌面工具栏（含窗口拖拽区与 Windows 11 控制键）
             DesktopHeaderBar(
@@ -376,6 +524,13 @@ class _SchedulePageState extends State<SchedulePage> {
                             _showInspector = true;
                           });
                         },
+                        onSecondaryTapCourse: (course, pos) =>
+                            _showCourseContextMenu(
+                              context,
+                              provider,
+                              course,
+                              pos,
+                            ),
                       ),
                     ),
                   ),
@@ -396,6 +551,7 @@ class _SchedulePageState extends State<SchedulePage> {
               ),
             ),
           ],
+          ),
         );
       },
     );

@@ -39,6 +39,11 @@ class Win32Window {
   // Show the current window. Returns true if the window was successfully shown.
   bool Show();
 
+  // Save and restore window bounds + maximized state in HKCU Registry.
+  void SaveWindowPlacement();
+  static bool LoadSavedWindowPlacement(RECT* out_rect, bool* out_maximized);
+  static RECT ComputeCenteredWindowRect(int logical_width, int logical_height);
+
   // Release OS resources associated with window.
   void Destroy();
 
@@ -94,6 +99,7 @@ class Win32Window {
   static void UpdateTheme(HWND const window);
 
   bool quit_on_close_ = false;
+  bool launch_maximized_ = false;
 
   // window handle for top level window.
   HWND window_handle_ = nullptr;

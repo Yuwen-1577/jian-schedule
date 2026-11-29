@@ -10,7 +10,9 @@ import '../theme/app_theme.dart';
 import '../theme/responsive.dart';
 import '../utils/constants.dart';
 import '../widgets/app_toast.dart';
+import '../widgets/desktop_command_palette.dart';
 import '../widgets/desktop_window_bar.dart';
+import 'course_edit_page.dart';
 import 'desktop/desktop_settings_view.dart';
 import 'schedule_page.dart';
 import 'workspace/account_auth_dialog.dart';
@@ -50,6 +52,15 @@ class _HomePageState extends State<HomePage> {
       _settingsTab = tab;
       _currentIndex = 3;
     });
+  }
+
+  void _openCommandPalette() {
+    DesktopCommandPalette.show(
+      context,
+      onSelectTab: _selectDesktopTab,
+      onSelectSubject: (id) => _openSubjectFromAnywhere(id, isDesktop: true),
+      onOpenSettingsTab: _openDesktopSettings,
+    );
   }
 
   void _openSubjectFromAnywhere(String subjectId, {required bool isDesktop}) {
@@ -177,6 +188,10 @@ class _HomePageState extends State<HomePage> {
                   () => _selectDesktopTab(2),
               const SingleActivator(LogicalKeyboardKey.comma, control: true):
                   () => _openDesktopSettings(),
+              const SingleActivator(LogicalKeyboardKey.keyK, control: true):
+                  _openCommandPalette,
+              const SingleActivator(LogicalKeyboardKey.keyN, control: true):
+                  () => CourseEditBottomSheet.show(context),
             },
             child: Focus(
               autofocus: true,
@@ -195,6 +210,7 @@ class _HomePageState extends State<HomePage> {
                       onSelectSubject: (id) =>
                           _openSubjectFromAnywhere(id, isDesktop: true),
                       onCreateSubject: () => _showQuickCreateSubject(context),
+                      onOpenCommandPalette: _openCommandPalette,
                       onOpenSettings: () => _openDesktopSettings(),
                       onOpenSettingsTab: (tab) => _openDesktopSettings(tab),
                     ),
@@ -311,6 +327,7 @@ class _DesktopSidebar extends StatelessWidget {
     required this.onSelectTab,
     required this.onSelectSubject,
     required this.onCreateSubject,
+    required this.onOpenCommandPalette,
     required this.onOpenSettings,
     required this.onOpenSettingsTab,
   });
@@ -320,6 +337,7 @@ class _DesktopSidebar extends StatelessWidget {
   final ValueChanged<int> onSelectTab;
   final ValueChanged<String> onSelectSubject;
   final VoidCallback onCreateSubject;
+  final VoidCallback onOpenCommandPalette;
   final VoidCallback onOpenSettings;
   final ValueChanged<DesktopSettingsTab> onOpenSettingsTab;
 
@@ -444,6 +462,60 @@ class _DesktopSidebar extends StatelessWidget {
               ),
               const DesktopTopResizeStrip(),
             ],
+          ),
+
+          // 快捷搜索 / 命令面板触发条（Linear / Claude Desktop 风格）
+          Padding(
+            padding: const EdgeInsets.fromLTRB(8, 2, 8, 6),
+            child: Material(
+              color: cs.onSurface.withValues(alpha: 0.04),
+              borderRadius: BorderRadius.circular(6),
+              child: InkWell(
+                borderRadius: BorderRadius.circular(6),
+                onTap: onOpenCommandPalette,
+                child: Container(
+                  height: 30,
+                  padding: const EdgeInsets.symmetric(horizontal: 8),
+                  decoration: BoxDecoration(
+                    borderRadius: BorderRadius.circular(6),
+                    border: Border.all(
+                      color: wsColors.subtleBorder.withValues(alpha: 0.85),
+                      width: 0.75,
+                    ),
+                  ),
+                  child: Row(
+                    children: [
+                      Icon(
+                        Icons.search,
+                        size: 14,
+                        color: cs.onSurfaceVariant.withValues(alpha: 0.8),
+                      ),
+                      const SizedBox(width: 6),
+                      Expanded(
+                        child: Text(
+                          '搜索或跳转…',
+                          style: TextStyle(
+                            fontSize: 12,
+                            color: cs.onSurfaceVariant.withValues(alpha: 0.85),
+                          ),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ),
+                      Text(
+                        'Ctrl K',
+                        style: TextStyle(
+                          fontSize: 10,
+                          fontWeight: FontWeight.w600,
+                          color: cs.onSurfaceVariant.withValues(alpha: 0.65),
+                          fontFeatures: tabularFigureFeatures,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
           ),
 
           // 主视图导航

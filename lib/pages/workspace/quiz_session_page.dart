@@ -1,12 +1,14 @@
 import 'dart:math';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 
 import '../../models/workspace/quiz_question.dart';
 import '../../providers/workspace_provider.dart';
 import '../../theme/app_theme.dart';
 import '../../theme/responsive.dart';
+import '../../widgets/app_toast.dart';
 import '../../widgets/desktop_window_bar.dart';
 
 /// 课程沉浸刷题与问答闪卡页面（支持单选/多选/判断/闪卡 + 章节筛选 + 自动错题本）。
@@ -126,11 +128,119 @@ class _QuizSessionPageState extends State<QuizSessionPage> {
     } else {
       _buildDeck();
       if (mounted) {
-        ScaffoldMessenger.of(
-          context,
-        ).showSnackBar(const SnackBar(content: Text('本轮刷题完成，已重新洗牌！')));
+        AppToast.show(context, '本轮刷题完成，已重新洗牌！');
       }
     }
+  }
+
+  /// Windows 桌面端全键盘刷题交互：
+  /// A–D / 1–4 / T / F 选答，Space 翻闪卡，Enter / → 下一题或提交，Esc 返回。
+  KeyEventResult _handleKeyEvent(FocusNode node, KeyEvent event) {
+    if (event is! KeyDownEvent) return KeyEventResult.ignored;
+    final key = event.logicalKey;
+
+    if (key == LogicalKeyboardKey.escape) {
+      Navigator.of(context).maybePop();
+      return KeyEventResult.handled;
+    }
+
+    final q = _current;
+    if (q == null) return KeyEventResult.ignored;
+
+    if (q.isFlashcard) {
+      if (!_flashcardRevealed) {
+        if (key == LogicalKeyboardKey.space ||
+            key == LogicalKeyboardKey.enter) {
+          setState(() => _flashcardRevealed = true);
+          return KeyEventResult.handled;
+        }
+        return KeyEventResult.ignored;
+      }
+      if (key == LogicalKeyboardKey.digit1 ||
+          key == LogicalKeyboardKey.arrowLeft) {
+        _gradeFlashcard(q, false);
+        return KeyEventResult.handled;
+      }
+      if (key == LogicalKeyboardKey.digit2 ||
+          key == LogicalKeyboardKey.enter ||
+          key == LogicalKeyboardKey.arrowRight ||
+          key == LogicalKeyboardKey.space) {
+        _gradeFlashcard(q, true);
+        return KeyEventResult.handled;
+      }
+      return KeyEventResult.ignored;
+    }
+
+    // 客观题（单选/多选/判断）
+    if (_submitted) {
+      if (key == LogicalKeyboardKey.enter ||
+          key == LogicalKeyboardKey.space ||
+          key == LogicalKeyboardKey.arrowRight) {
+        _next();
+        return KeyEventResult.handled;
+      }
+      return KeyEventResult.ignored;
+    }
+
+    if (q.isMultiple &&
+        key == LogicalKeyboardKey.enter &&
+        _selected.isNotEmpty) {
+      _submitObjective(q);
+      return KeyEventResult.handled;
+    }
+
+    final entries = q.options.isNotEmpty
+        ? q.options.entries.toList()
+        : const [MapEntry('T', '正确'), MapEntry('F', '错误')];
+    String? matchedKey;
+    final digitIndex = switch (key) {
+      LogicalKeyboardKey.digit1 => 0,
+      LogicalKeyboardKey.digit2 => 1,
+      LogicalKeyboardKey.digit3 => 2,
+      LogicalKeyboardKey.digit4 => 3,
+      LogicalKeyboardKey.digit5 => 4,
+      _ => -1,
+    };
+    if (digitIndex >= 0 && digitIndex < entries.length) {
+      matchedKey = entries[digitIndex].key;
+    } else {
+      final letter = switch (key) {
+        LogicalKeyboardKey.keyA => 'A',
+        LogicalKeyboardKey.keyB => 'B',
+        LogicalKeyboardKey.keyC => 'C',
+        LogicalKeyboardKey.keyD => 'D',
+        LogicalKeyboardKey.keyE => 'E',
+        LogicalKeyboardKey.keyT => 'T',
+        LogicalKeyboardKey.keyF => 'F',
+        _ => null,
+      };
+      if (letter != null) {
+        for (final e in entries) {
+          if (e.key.toUpperCase() == letter) {
+            matchedKey = e.key;
+            break;
+          }
+        }
+      }
+    }
+
+    if (matchedKey != null) {
+      setState(() {
+        if (q.isMultiple) {
+          if (!_selected.remove(matchedKey)) {
+            _selected.add(matchedKey!);
+          }
+        } else {
+          _selected = {matchedKey!};
+        }
+      });
+      if (!q.isMultiple) {
+        _submitObjective(q);
+      }
+      return KeyEventResult.handled;
+    }
+
+    return KeyEventResult.ignored;
   }
 
   @override
@@ -146,7 +256,7 @@ class _QuizSessionPageState extends State<QuizSessionPage> {
     final current = _current;
 
     final desktop = isDesktopLayout(MediaQuery.sizeOf(context).width);
-    return Scaffold(
+    final scaffold = Scaffold(
       appBar: desktop
           ? null
           : AppBar(
@@ -337,6 +447,26 @@ class _QuizSessionPageState extends State<QuizSessionPage> {
                       child: _buildQuestionCard(context, current),
                     ),
             ),
+            if (desktop && current != null) ...[
+              const SizedBox(height: Gap.md),
+              Center(
+                child: Text(
+                  current.isFlashcard
+                      ? (_flashcardRevealed
+                            ? '快捷键：1 / ← 没记住  ·  2 / Enter / → 已掌握  ·  Esc 返回'
+                            : '快捷键：Space / Enter 翻看答案  ·  Esc 返回')
+                      : (_submitted
+                            ? '快捷键：Enter / Space / → 下一题  ·  Esc 返回'
+                            : (current.isMultiple
+                                  ? '快捷键：A–D / 1–4 勾选  ·  Enter 提交  ·  Esc 返回'
+                                  : '快捷键：A–D / 1–4 直接作答  ·  Esc 返回')),
+                  style: TextStyle(
+                    fontSize: 11.5,
+                    color: cs.onSurfaceVariant.withValues(alpha: 0.75),
+                  ),
+                ),
+              ),
+            ],
           ],
         ),
             ),
@@ -344,6 +474,8 @@ class _QuizSessionPageState extends State<QuizSessionPage> {
         ],
       ),
     );
+    if (!desktop) return scaffold;
+    return Focus(autofocus: true, onKeyEvent: _handleKeyEvent, child: scaffold);
   }
 
   Widget _buildQuestionCard(BuildContext context, QuizQuestion q) {

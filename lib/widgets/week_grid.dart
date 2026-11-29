@@ -17,12 +17,15 @@ class WeekGrid extends StatelessWidget {
   final int week;
   final String? selectedCourseId;
   final ValueChanged<Course>? onSelectCourse;
+  final void Function(Course course, Offset globalPosition)?
+  onSecondaryTapCourse;
 
   const WeekGrid({
     super.key,
     required this.week,
     this.selectedCourseId,
     this.onSelectCourse,
+    this.onSecondaryTapCourse,
   });
 
   @override
@@ -102,6 +105,7 @@ class WeekGrid extends StatelessWidget {
                                 provider: provider,
                                 selectedCourseId: selectedCourseId,
                                 onSelectCourse: onSelectCourse,
+                                onSecondaryTapCourse: onSecondaryTapCourse,
                               ),
                             ),
                           ),
@@ -364,6 +368,8 @@ class _GridBody extends StatefulWidget {
   final ScheduleProvider provider;
   final String? selectedCourseId;
   final ValueChanged<Course>? onSelectCourse;
+  final void Function(Course course, Offset globalPosition)?
+  onSecondaryTapCourse;
 
   const _GridBody({
     required this.week,
@@ -375,6 +381,7 @@ class _GridBody extends StatefulWidget {
     required this.provider,
     this.selectedCourseId,
     this.onSelectCourse,
+    this.onSecondaryTapCourse,
   });
 
   @override
@@ -748,6 +755,7 @@ class _GridBodyState extends State<_GridBody> {
               parentContext: context,
               selectedCourseId: widget.selectedCourseId,
               onSelectCourse: widget.onSelectCourse,
+              onSecondaryTapCourse: widget.onSecondaryTapCourse,
             ),
           ),
         );
@@ -794,6 +802,8 @@ class _StackedCourseGroup extends StatefulWidget {
   final BuildContext parentContext;
   final String? selectedCourseId;
   final ValueChanged<Course>? onSelectCourse;
+  final void Function(Course course, Offset globalPosition)?
+  onSecondaryTapCourse;
 
   const _StackedCourseGroup({
     required this.group,
@@ -802,6 +812,7 @@ class _StackedCourseGroup extends StatefulWidget {
     required this.parentContext,
     this.selectedCourseId,
     this.onSelectCourse,
+    this.onSecondaryTapCourse,
   });
 
   @override
@@ -875,6 +886,9 @@ class _StackedCourseGroupState extends State<_StackedCourseGroup> {
                   height: height,
                   selected: widget.selectedCourseId == p.course.id,
                   stackCount: isTop ? widget.group.length : null,
+                  onSecondaryTap: widget.onSecondaryTapCourse != null
+                      ? (pos) => widget.onSecondaryTapCourse!(p.course, pos)
+                      : null,
                   onTap: () {
                     if (!isTop) {
                       setState(() => _topIndex = widget.group.indexOf(p));

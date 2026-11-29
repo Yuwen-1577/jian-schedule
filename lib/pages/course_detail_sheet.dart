@@ -6,20 +6,30 @@ import '../providers/schedule_provider.dart';
 import '../providers/workspace_provider.dart';
 import '../theme/app_theme.dart';
 import '../theme/responsive.dart';
+import '../widgets/app_toast.dart';
 
 import 'course_edit_page.dart';
 import 'workspace/subject_space_view.dart';
 
 class CourseDetailBottomSheet extends StatefulWidget {
   final Course course;
+  final ValueChanged<String>? onOpenSubject;
 
-  const CourseDetailBottomSheet({super.key, required this.course});
+  const CourseDetailBottomSheet({
+    super.key,
+    required this.course,
+    this.onOpenSubject,
+  });
 
   @override
   State<CourseDetailBottomSheet> createState() =>
       _CourseDetailBottomSheetState();
 
-  static Future<void> show(BuildContext context, {required Course course}) {
+  static Future<void> show(
+    BuildContext context, {
+    required Course course,
+    ValueChanged<String>? onOpenSubject,
+  }) {
     final wide = isDesktopLayout(MediaQuery.sizeOf(context).width);
     if (wide) {
       return showDialog<void>(
@@ -28,7 +38,10 @@ class CourseDetailBottomSheet extends StatefulWidget {
           clipBehavior: Clip.antiAlias,
           child: ConstrainedBox(
             constraints: const BoxConstraints(maxWidth: 420),
-            child: CourseDetailBottomSheet(course: course),
+            child: CourseDetailBottomSheet(
+              course: course,
+              onOpenSubject: onOpenSubject,
+            ),
           ),
         ),
       );
@@ -37,7 +50,10 @@ class CourseDetailBottomSheet extends StatefulWidget {
       context: context,
       isScrollControlled: true,
       backgroundColor: Colors.transparent,
-      builder: (_) => CourseDetailBottomSheet(course: course),
+      builder: (_) => CourseDetailBottomSheet(
+        course: course,
+        onOpenSubject: onOpenSubject,
+      ),
     );
   }
 }
@@ -47,10 +63,23 @@ class _CourseDetailBottomSheetState extends State<CourseDetailBottomSheet> {
 
   Course get course => widget.course;
 
+  void _notifyResult(String message, {bool isError = false}) {
+    if (isDesktopLayout(MediaQuery.sizeOf(context).width)) {
+      AppToast.show(context, message, isError: isError);
+    } else {
+      ScaffoldMessenger.maybeOf(
+        context,
+      )?.showSnackBar(SnackBar(content: Text(message)));
+    }
+  }
+
   Future<void> _copy() async {
     if (_submitting) return;
     setState(() => _submitting = true);
+    final wide = isDesktopLayout(MediaQuery.sizeOf(context).width);
     final messenger = ScaffoldMessenger.maybeOf(context);
+    final nav = Navigator.of(context);
+    final rootContext = nav.context;
     final newCourse = course.copyWith(
       id: const Uuid().v4(),
       name: '${course.name}（副本）',
@@ -59,13 +88,17 @@ class _CourseDetailBottomSheetState extends State<CourseDetailBottomSheet> {
     try {
       await context.read<ScheduleProvider>().addCourse(newCourse);
       if (!mounted) return;
-      Navigator.of(context).pop();
-      messenger?.showSnackBar(const SnackBar(content: Text('已复制课程')));
+      nav.pop();
+      if (wide && rootContext.mounted) {
+        AppToast.show(rootContext, '已复制课程');
+      } else {
+        messenger?.showSnackBar(const SnackBar(content: Text('已复制课程')));
+      }
     } catch (error, stackTrace) {
       debugPrint('Failed to copy course: $error\n$stackTrace');
       if (!mounted) return;
       setState(() => _submitting = false);
-      messenger?.showSnackBar(const SnackBar(content: Text('复制课程失败，请重试')));
+      _notifyResult('复制课程失败，请重试', isError: true);
     }
   }
 
@@ -93,17 +126,24 @@ class _CourseDetailBottomSheetState extends State<CourseDetailBottomSheet> {
     if (confirmed != true || !mounted) return;
 
     setState(() => _submitting = true);
+    final wide = isDesktopLayout(MediaQuery.sizeOf(context).width);
     final messenger = ScaffoldMessenger.maybeOf(context);
+    final nav = Navigator.of(context);
+    final rootContext = nav.context;
     try {
       await context.read<ScheduleProvider>().deleteCourse(course.id);
       if (!mounted) return;
-      Navigator.of(context).pop();
-      messenger?.showSnackBar(const SnackBar(content: Text('已删除课程')));
+      nav.pop();
+      if (wide && rootContext.mounted) {
+        AppToast.show(rootContext, '已删除课程');
+      } else {
+        messenger?.showSnackBar(const SnackBar(content: Text('已删除课程')));
+      }
     } catch (error, stackTrace) {
       debugPrint('Failed to delete course: $error\n$stackTrace');
       if (!mounted) return;
       setState(() => _submitting = false);
-      messenger?.showSnackBar(const SnackBar(content: Text('删除课程失败，请重试')));
+      _notifyResult('删除课程失败，请重试', isError: true);
     }
   }
 
@@ -250,13 +290,17 @@ class _CourseDetailBottomSheetState extends State<CourseDetailBottomSheet> {
                     : () {
                         final nav = Navigator.of(context);
                         nav.pop();
-                        nav.push(
-                          MaterialPageRoute(
-                            builder: (_) => SubjectSpacePage(
-                              subjectId: summary.subject.id,
+                        if (widget.onOpenSubject != null) {
+                          widget.onOpenSubject!(summary.subject.id);
+                        } else {
+                          nav.push(
+                            MaterialPageRoute(
+                              builder: (_) => SubjectSpacePage(
+                                subjectId: summary.subject.id,
+                              ),
                             ),
-                          ),
-                        );
+                          );
+                        }
                       },
                 child: Container(
                   padding: const EdgeInsets.symmetric(

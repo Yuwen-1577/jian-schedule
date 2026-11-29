@@ -8,6 +8,7 @@ class CourseCard extends StatefulWidget {
   final double width;
   final double height;
   final VoidCallback? onTap;
+  final void Function(Offset globalPosition)? onSecondaryTap;
   final int? stackCount;
   final bool selected;
 
@@ -17,6 +18,7 @@ class CourseCard extends StatefulWidget {
     required this.width,
     required this.height,
     this.onTap,
+    this.onSecondaryTap,
     this.stackCount,
     this.selected = false,
   });
@@ -84,6 +86,9 @@ class _CourseCardState extends State<CourseCard> {
             color: Colors.transparent,
             child: InkWell(
               onTap: widget.onTap,
+              onSecondaryTapDown: widget.onSecondaryTap != null
+                  ? (details) => widget.onSecondaryTap!(details.globalPosition)
+                  : null,
               borderRadius: BorderRadius.circular(ScheduleDim.courseCardRadius),
               child: content,
             ),

@@ -405,8 +405,11 @@ class _TodayWorkspacePageState extends State<TodayWorkspacePage> {
                         _DesktopTimelineCourseRow(
                           course: c,
                           timeSlots: schedule.timeSlots,
-                          onTap: () =>
-                              CourseDetailBottomSheet.show(context, course: c),
+                          onTap: () => CourseDetailBottomSheet.show(
+                            context,
+                            course: c,
+                            onOpenSubject: widget.onOpenSubject,
+                          ),
                           onOpenSubject: c.subjectId != null
                               ? () => _openSubjectSpace(context, c.subjectId)
                               : null,
@@ -723,8 +726,11 @@ class _TodayWorkspacePageState extends State<TodayWorkspacePage> {
                   courses: dayCourses,
                   timeSlots: schedule.timeSlots,
                   isToday: isToday,
-                  onTapCourse: (c) =>
-                      CourseDetailBottomSheet.show(context, course: c),
+                  onTapCourse: (c) => CourseDetailBottomSheet.show(
+                    context,
+                    course: c,
+                    onOpenSubject: widget.onOpenSubject,
+                  ),
                 ),
                 const SizedBox(height: Gap.xl),
                 _UpcomingTasksPanel(
