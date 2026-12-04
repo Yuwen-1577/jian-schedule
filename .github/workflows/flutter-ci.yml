@@ -40,6 +40,9 @@ jobs:
       - name: Install dependencies
         run: flutter pub get
 
+      - name: Verify pubspec.lock is unchanged
+        run: git diff --exit-code -- pubspec.lock
+
       - name: Analyze
         run: flutter analyze
 
@@ -48,3 +51,85 @@ jobs:
 
       - name: Build Debug APK
         run: flutter build apk --debug
+
+  windows:
+    name: Analyze, test, and build Windows Release
+    runs-on: windows-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Flutter 3.41.8
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: 3.41.8
+          channel: stable
+          cache: true
+
+      - name: Install dependencies
+        run: flutter pub get
+
+      - name: Verify pubspec.lock is unchanged
+        run: git diff --exit-code -- pubspec.lock
+
+      - name: Analyze
+        run: flutter analyze
+
+      - name: Run tests
+        run: flutter test
+
+      - name: Build Windows Release
+        run: flutter build windows --release
+
+  edge-function:
+    name: Check and test Supabase AI proxy
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Deno
+        uses: denoland/setup-deno@v2
+        with:
+          deno-version: v2.9.6
+
+      - name: Type-check AI proxy
+        working-directory: supabase/functions/ai-proxy
+        run: deno check index.ts
+
+      - name: Run AI proxy unit tests
+        working-directory: supabase/functions/ai-proxy
+        run: deno test index_test.ts
+
+  security:
+    name: Basic secret scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Scan tracked files for credential patterns
+        shell: bash
+        run: |
+          IFS= read -r SECRET_PATTERN <<'EOF'
+          -----BEGIN (RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----|sk-[A-Za-z0-9]{20,}|AIza[0-9A-Za-z_-]{30,}|ghp_[A-Za-z0-9]{30,}|SUPABASE_SERVICE_ROLE_KEY[[:space:]]*[:=][[:space:]]*["'][^"']+["']|STORE_PASSWORD[[:space:]]*[:=][[:space:]]*["'][^"']+["']
+          EOF
+          set +e
+          git grep -nE -- "$SECRET_PATTERN" .
+          status=$?
+          set -e
+          if [ "$status" -eq 0 ]; then
+            echo "Potential credential found in tracked files."
+            exit 1
+          fi
+          if [ "$status" -gt 1 ]; then
+            echo "Secret scan failed to run."
+            exit "$status"
+          fi
+          echo "No credential patterns found."

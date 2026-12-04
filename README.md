@@ -1,238 +1,189 @@
 # 简课表 (Simple Schedule)
 
-跨平台课程表管理应用。当前以 Android 为主要发布平台；iOS / Windows / Linux / macOS / Web 仍属实验性支持。
+简课表 V3 是一个 **Local-First（本地优先）** 的大学生课程与学习工作台，当前重点支持 **Android 与 Windows**，并提供可选的 Supabase 云同步和官方托管 AI 服务。
 
-## 功能
+- 当前版本：`3.0.0-alpha.1`
+- 未登录、未配置云端时，核心课表与学习功能完全离线可用。
+- 云同步和 AI 均为可选能力；客户端不会默认上传课程、笔记或错题。
 
-- 周视图课表，横向滑动切换 1-25 周
-- 单双周自动过滤、今日周几高亮
-- 添加/编辑/删除课程（名称、教室、教师、时间、颜色、提醒）
-- 多课表集管理（创建/切换/重命名/删除）
-- Excel (.xlsx) 课表文件导入（智能表头检测、合并单元格、单双周识别）
-- 强智教务系统网页导入（无痕登录、本地解析、导入预览、仅新增/替换）
-- 教务解析诊断导出（安全结构 JSON / 二次确认的深度脱敏 HTML，均只在本机生成）
-- 自定义上课时间表
-- 今日课程侧边栏 + 当前节次进度指示
-- 课程提醒通知（5 分钟 / 10 分钟 / 15 分钟 / 30 分钟 / 1 小时）
-- Material 3 主题 + 10 种预设主题色 + 自定义颜色
-- 浅色 / 深色 / 跟随系统主题
-- JSON 数据导出/导入备份（通过系统文件选择器保存和恢复）
-- 学期起始日设置（自动计算当前教学周）
-- Android 桌面小部件（今日课程 / 课程列表 / 周课表网格）
+## 主要功能
+
+### 课表与学习工作台
+
+- 周课表、今日课程、当前节次进度、课程重叠展示。
+- 多学期/课表集管理，每学期独立学期开始日期和上课时间表。
+- 任意周次课程、单双周、课程颜色、教室、教师和提醒。
+- 课程空间：DDL/考试、Markdown 速记、单选/多选/判断/闪卡题库、错题本。
+- 全局 AI 助手：大纲初始化、通知转 DDL/调课、课件转速记与出题、课表识图、错题复盘。
+- AI 结果先预览，再原子提交；支持一键撤销。
+- PDF、DOCX、PPTX、XLSX、Markdown、文本和图片附件提取。
+- WakeUp `.bin` 课表导入。
+- JSON 备份/恢复、Android 桌面小部件、课程与 DDL/考试提醒。
+
+### 云端与 AI
+
+- 可选 Supabase 账号、双向增量同步和软删除墓碑。
+- 服务端单调 `updated_at`、复合主键/外键、RLS 行级隔离。
+- 条件 LWW 推送 RPC：`sync_push_batch`。
+- 官方托管 AI 日配额、原子预占、幂等请求和失败退款。
+- 支持自备 DeepSeek/OpenAI 兼容 API Key。
+
+## 平台状态
+
+| 平台 | 状态 |
+|---|---|
+| Android | 主要发布平台，支持 Release APK、通知和桌面小部件 |
+| Windows | 桌面工作台，支持窗口管理、命令面板、DPAPI 凭证保护和 Release 构建 |
+| iOS / macOS | 实验性，原生权限、通知和打包仍需完整验证 |
+| Linux | 实验性 |
+| Web | 暂不建议发布，数据层和文件导入仍依赖 `dart:io` / SQLite |
 
 ## 技术栈
 
-- Flutter 3.41+ / Dart 3.1+
+- Flutter 3.41+ / Dart 3.11+
 - Provider 状态管理
-- sqflite 本地数据库
-- shared_preferences 配置存储
-- flutter_local_notifications 课程提醒
-- home_widget 桌面小部件
+- SQLite (`sqflite` / `sqflite_common_ffi`)
+- `shared_preferences` 配置存储
+- Supabase PostgreSQL + RLS
+- Deno + Supabase Edge Function
+- `flutter_local_notifications`
+- `home_widget`
+- `syncfusion_flutter_pdf`（用于 PDF 文本提取）
 
 ## 项目结构
 
-```
+```text
 lib/
-├── main.dart                  # 入口，MultiProvider 配置
+├── main.dart
 ├── models/
-│   ├── course.dart            # 课程模型（单双周、起止周、节次、颜色、提醒）
-│   ├── schedule_set.dart      # 课表集模型（名称、学期开始日期）
-│   └── time_slot.dart         # 上课时间段模型
+│   ├── course.dart
+│   ├── schedule_set.dart
+│   ├── time_slot.dart
+│   ├── ai/
+│   └── workspace/
 ├── providers/
-│   ├── schedule_provider.dart # 课表状态管理（CRUD、周次计算、多课表集切换）
-│   └── settings_provider.dart # 主题、显示设置
+│   ├── schedule_provider.dart
+│   ├── workspace_provider.dart
+│   ├── settings_provider.dart
+│   └── cloud_sync_provider.dart
 ├── pages/
-│   ├── schedule_page.dart           # 主页：PageView 横向滑动 + 侧边栏 + 课表集切换
-│   ├── course_edit_page.dart        # 课程编辑表单（含提醒时间选择）
-│   ├── course_detail_sheet.dart     # 课程详情只读浏览面板
-│   ├── time_setting_page.dart       # 时间表配置
-│   ├── settings_page.dart           # 设置页（主题、备份、Excel/教务导入、通知）
-│   ├── schedule_set_manage_page.dart # 课表集管理（创建/重命名/删除）
-│   ├── about_page.dart              # 关于页面（版本、平台、技术栈）
-│   └── edu_import/                  # 强智教务网页导入页面与预览流程
-├── widgets/
-│   ├── week_grid.dart         # 周课表网格（课程色块定位、重叠处理）
-│   ├── course_card.dart       # 课程色块卡片
-│   ├── time_column.dart       # 左侧时间列
-│   ├── today_courses.dart     # 今日课程列表 + 当前节次进度
-│   └── color_picker.dart      # 12 色预设选择器
+│   ├── home_page.dart
+│   ├── schedule_page.dart
+│   ├── course_edit_page.dart
+│   ├── course_detail_sheet.dart
+│   ├── settings_page.dart
+│   ├── desktop/
+│   ├── settings/
+│   └── workspace/
 ├── services/
-│   ├── database_service.dart  # sqflite CRUD + JSON 导出/导入
-│   ├── notification_service.dart # 课程提醒通知调度
-│   ├── schedule_backup_file_service.dart # 课表备份保存入口
-│   ├── user_file_save_service.dart # 通用系统文件保存
-│   ├── widget_service.dart    # 桌面小部件数据同步
-│   └── xls_import_service.dart # Excel (.xlsx) 课表解析导入
-└── utils/
-    └── constants.dart         # 颜色预设、星期映射、周次计算
+│   ├── database_service.dart
+│   ├── database_schema.dart
+│   ├── notification_service.dart
+│   ├── widget_service.dart
+│   ├── ai_gateway_service.dart
+│   ├── ai_orchestrator_service.dart
+│   ├── ai_commit_coordinator.dart
+│   ├── document_extract_service.dart
+│   ├── secure_credential_storage.dart
+│   └── supabase_cloud_service.dart
+├── theme/
+├── utils/
+└── widgets/
+
+supabase/
+├── schema.sql
+├── migrations/
+└── functions/ai-proxy/
 ```
+
+更详细的架构说明见 [architecture.md](docs/architecture.md)。
 
 ## 快速开始
-
-### 平台状态
-
-| 平台 | 状态 |
-|------|------|
-| Android | 主要发布平台，已验证正式签名 Release APK 构建 |
-| iOS / macOS | 实验性，原生依赖与网络权限仍需完整验证 |
-| Windows / Linux | 实验性；Windows Debug 已完成启动验证 |
-| Web | 暂不建议发布，当前数据层和文件导入仍依赖 `dart:io` / SQLite |
 
 ### 环境要求
 
 - Flutter SDK 3.41+
-- Android SDK (build-tools 35+, platform 35+)
-- JDK 17 (Android 构建)
+- Dart SDK 3.11+
+- Android SDK（build-tools 35+、platform 35+）
+- JDK 17（Android 构建）
+- Visual Studio 2022+ 的 C++ 桌面开发工作负载（Windows 构建）
+
+### 安装依赖
+
+```bash
+flutter pub get
+```
 
 ### 构建 Android APK
 
 ```bash
-flutter pub get
 flutter build apk --release
 ```
 
-APK 输出：`build/app/outputs/apk/release/JianSchedule_v2.6.2.apk`
+输出目录：`build/app/outputs/apk/release/`
 
-> 正式发布构建使用本地 `release.keystore` 签名；密钥与密码文件不得提交到仓库。
+> 正式发布使用本地 `release.keystore` 签名；密钥、密码和 `key.properties` 不得提交到仓库。
 
-### 安装到手机
+### 构建 Windows Release
 
 ```bash
-adb install -r build/app/outputs/apk/release/JianSchedule_v2.6.2.apk
+flutter build windows --release
 ```
 
-或直接将 APK 传输到手机安装。
+输出目录：`build/windows/x64/runner/Release/`
 
-## 下载
+## 配置 Supabase 与托管 AI
 
-从 [Latest Release](../../releases/latest) 下载最新正式 APK，也可在 [Releases](../../releases) 查看历史版本。Debug 构建继续使用独立包名，可与正式版共存。
+详见 [supabase/README.md](supabase/README.md)。
 
-## 更新日志
+首次初始化新项目时使用 `supabase/schema.sql`；已上线老库执行：
 
-### v2.6.3-rc.1 (2026-09-18) [预发布版]
+```text
+supabase/migrations/20261205_v3_hardening.sql
+```
 
-- **Excel 导入推导增强**：完善纵向合并单元格（RowSpan）的连堂课程时长推导，引入 `_SheetGrid` 跨度映射与 `durationHint` 命名参数透传，避免纵向合并课程时长被截断或生成重复冗余课程。
-- **课程详情交互优化**：课程详情浏览面板加入操作中状态保护（`_submitting`）与无障碍加载指示器（`Semantics` + `LinearProgressIndicator`），防止重复点击并提供清晰状态反馈。
-- **数据合规与集中校验**：新增集中式课表数据语义校验模块（`ScheduleDataValidator`），在备份导入及 OCR 数据入库前对版本号、周次（1-25）、节次、时间段及课表集引用执行全量边界校验，彻底防范脏数据。
-- **Android 小部件链路加固**：小部件过滤链路全面对齐 `allCourses` + `activeWeeks` 动态周次过滤机制，避免跨天数据显示陈旧或单双周角标显示错误。
-- **WakeUp 格式迁移工具**：新增独立转换工具 `tools/bin_to_backup.py`，支持将 WakeUp 风格导出的 `.bin` 课表高保真转换为 App 标准 JSON 2.0 备份。
-- **质量保障**：全工程 62 项单元测试全部通过，`flutter analyze` 保持 0 错误 0 警告。
+正式包可通过编译期参数注入公开的 Supabase 配置：
 
-### v2.6.2 (2026-07-31)
+```bash
+flutter build apk --release \
+  --dart-define=SUPABASE_URL=https://<your-project>.supabase.co \
+  --dart-define=SUPABASE_ANON_KEY=<your-anon-public-key>
+```
 
-- **两级诊断报告**：解析失败或结果可能不完整时，可导出安全结构 JSON；经过二次确认后也可导出保留静态 DOM 特征的深度脱敏 HTML。
-- **隐私边界**：诊断只在本机生成，不自动上传；移除网址、账号、Cookie、课程名、教师、教室、表单输入、脚本与动态标识，深度报告发送前仍提示人工检查。
-- **适配基础设施**：四类强智规则改为可观测的有序规则链，记录各规则有效、无效及校验问题统计，不改变原有课程选择和去重结果。
-- **发布自动检查**：新增 GitHub Actions，固定 Flutter 3.41.8 与 JDK 17，自动运行依赖安装、静态分析、完整测试和 Debug APK 构建；CI 不接触正式签名。
-- **发布规范**：新增 [Android 发布检查清单](docs/RELEASE_CHECKLIST.md)，覆盖版本、签名、安全、模拟器验收、README、标签和 APK 摘要。
+`SUPABASE_ANON_KEY` 是公开客户端标识，不是服务端密钥。`SUPABASE_SERVICE_ROLE_KEY`、DeepSeek Key 和视觉模型 Key 只能保存在 Supabase Edge Function Secrets 中。
 
-### v2.6.1 (2026-07-31)
+## 数据与隐私
 
-- **强智信息补全**：修复课程教师、教室可能丢失的问题，兼容 `老师`、`教师`、`任课老师`、`任课教师`、`教室`、`地点` 和 `上课地点` 等页面标签。
-- **导入预览**：新增“缺教师”“缺教室”统计，并在课程卡片中直接展示已解析的教师和教室，避免静默导入残缺信息。
-- **可用备份**：JSON 导出改用系统“保存文件”流程，可保存到 Download 等用户选择的位置，并能通过普通文件选择器重新导入。
-- **升级兼容**：v2.6.0 可直接覆盖升级并保留数据；若曾用 v2.6.0 导入强智课表，建议在确认预览后选择“替换当前课表”，以清理旧版缺少教师/教室的课程。
-- **质量保障**：完成 38 项自动化测试，并在 Android 模拟器验证覆盖升级、备份恢复、真实强智导入和会话退出清理。
+- 默认以本地 SQLite 为唯一事实来源，离线写入先落本地。
+- 登录后才认领并同步本地数据；退出登录不会自动删除本地数据。
+- 业务删除使用 `deleted_at` 软删除墓碑，RLS 不授予客户端物理删除权限。
+- AI 文档、课程上下文和错题内容会发送到所选模型服务；使用前请确认接收方和隐私政策。
+- 凭证在 Android 使用 Android Keystore，在 Windows 使用 DPAPI；其他平台的安全存储能力以实验性支持为准。
 
-### v2.6.0 (2026-07-27)
+## 测试与 CI
 
-- **强智教务导入**：支持手动输入学校教务网址并登录，在本机解析 2024 工具提示版、2017 Element UI 版、通用表格版和旧版课表结构。
-- **隐私与安全**：网页会话使用无痕 WebView；账号、Cookie 和 HTML 不落盘、不上传。仅 Debug 允许在逐主机警告后访问 HTTP，Release 继续禁止明文流量。
-- **导入预览**：区分有效、重复和无效课程；默认仅新增，也可二次确认后原子替换当前课表集，其他课表和时间设置不受影响。
-- **交互升级**：重做周课表、日视图、课程编辑与主题设置的交互和视觉层级，保留药丸式周/日视图切换。
-- **稳定性**：课程颜色按名称稳定分配；错误周次不再自动扩展为全部周；修复 Windows 启动时调用移动端小组件接口的问题。
-- **质量保障**：新增四类合成 HTML、重复导入、事务回滚和安全边界测试；完整测试与 Windows Debug 启动验证通过。
-- **签名迁移**：v2.6.0 启用新的正式签名，后续正式更新继续沿用。v2.5.0 及更早版本使用旧签名，无法直接覆盖安装；由于旧版导出文件位于应用私有目录，普通用户无法安全取出，因此无法提供普通用户无损迁移方案。
+```bash
+dart analyze lib test
+flutter test
+```
 
-### v2.5.1 (2026-07-13)
+Edge Function：
 
-- **新增**：支持通过教务系统网页导入课表，并加入课程详情只读面板与 OCR 导入流程优化。
-- **课表稳定性**：修正教学周边界、课表集切换、周视图与日视图同步，以及非连续周次解析问题。
-- **导入可靠性**：Excel、OCR 与网页导入统一去重，准确反馈实际导入数量，并完善异常处理。
-- **时间与提醒**：增加时间段合法性和重叠校验，修复后台同步竞态、通知时区和节次匹配问题。
-- **Android 优化**：修复桌面小部件周次边界、课程结束状态与周视图色块重叠，并补齐联网权限。
-- **质量保障**：补充核心逻辑测试；Android 已完成 release 模式构建验证，其他平台标记为实验性支持。
-- **Debug 工作流**：Debug 版采用独立包名和应用名称，可与历史正式版并存并保留各自数据。
+```bash
+cd supabase/functions/ai-proxy
+deno check index.ts
+deno test index_test.ts
+```
 
-### v2.5.0 (2026-06-14)
+GitHub Actions 覆盖：
 
-- **核心升级**：智能 OCR 课表导入！支持通过截屏快速解析并导入复杂的二维课表网格，从此告别手动录入。
-- **配置自由**：内置全流程大模型解析框架，支持自由填入兼容 OpenAI 格式的 API 接口（默认推荐阿里云通义千问模型）。
-- **优化UI**：重构了课表集的展示与切换逻辑，将原本占据页面空间的切换按钮优化为 AppBar 下拉菜单，页面更清爽。
-- **优化UI**：智能导入的课程现在会自动从预设调色盘中随机分配好看的马卡龙色，不再是清一色的绿色。
-- **修复**：找回了在课程编辑面板中遗失的删除按钮。
+- Ubuntu：Flutter 分析、测试、Debug APK；
+- Windows：Flutter 分析、测试、Release EXE；
+- Deno：AI proxy 类型检查和单元测试；
+- 基础秘密扫描与 `pubspec.lock` 一致性检查。
 
-### v2.4.0 (2026-06-14)
+## 许可
 
-- 新增：日视图 — 纵向时间轴展示每日课程，精确显示课程时间和间隔
-- 新增：底部导航栏（周视图 / 日视图 / 设置），支持 Tab 快速切换
-- 新增：日视图当前时间红线实时指示
-- 新增：日视图水平日期选择条，支持左右滑动切换周
+简课表项目本身采用 [MIT License](LICENSE)。
 
-### v2.3.0 (2026-06-13)
-
-- 重构：课程周次由“单双周/起止周”模式彻底升级为“任意多选周”模式，支持任意跳跃周次的复杂排课
-- 数据库：升级至 V4，新增 `activeWeeks` 字段支持数组存储
-- 修复：修复打包时 Gradle 内存限制过高导致偶尔崩溃闪退的问题
-
-### v2.2.0 (2026-06-13)
-
-- 优化UI：引入并支持全局自定义中文字体（如高颜值衬线体），提供原生的书卷气息排版
-- 优化UI：调整课程卡片莫兰迪底色对比度，解决深色模式卡片过暗以及文字辨识度低的问题
-- 优化UI：增加堆叠课程卡片的重叠层数角标，并将其移至卡片右下角以防止遮挡课程名称
-- 修复：修复深色模式堆叠卡片时由于颜色相近导致显示重叠错位或融合的问题
-
-### v2.1.0 (2026-06-12)
-
-- 全新设计系统：暖灰中性色、Claude 风格极简视觉、统一间距/圆角/字体 token
-- 课程卡片重做：低饱和度背景 + 左侧色条，去掉 BoxShadow
-- 主题切换改为 SegmentedButton（浅色/深色/跟随系统）
-- 课表网格、时间列、今日课程全部迁移到 colorScheme token
-- 修复桌面小部件：学期开始日期同步、周次计算 off-by-one、周视图只显示今天课程
-- 修复 Excel 导入：duration 不再硬编码为 2、`[01-02节]` 不再腐蚀周次解析、非连续奇偶周正确识别 weekType
-
-### v2.0.1 (2026-06-12)
-
-- 修复 Android 13+ 通知权限缺失导致提醒静默失败
-- 修复开机后通知丢失（新增 BootReceiver 自动重调度）
-- 修复暗色模式下课表头部背景、抽屉边框、颜色选择器边框不可见
-- 迁移 `Color.value` 废弃 API 至 `toARGB32()`
-- 启动时显示加载指示器，Excel 导入新增冲突警告
-- 提取公共 `stableId()` 函数，消除重复代码
-- 新增 28 个单元测试（总计 39 个），覆盖核心业务逻辑
-
-### v2.0.0 (2026-06-12)
-
-- 新增课程提醒通知，支持 5 分钟~1 小时提前提醒，每门课程独立设置
-- 新增 Material 3 种子色主题系统，10 种预设 + 自定义调色盘
-- Excel 导入增强：智能表头检测、合并单元格处理、单双周自动分析
-- 桌面小部件 Kotlin 端重构，稳定性提升
-- 版本号改为动态读取，消除硬编码
-- 修复通知 ID 跨平台一致性问题
-- 修复 Excel 导入课程 ID 为空导致的数据冲突
-
-### v1.3.1 (2026-05-13)
-
-- 修复桌面小部件数据同步问题
-
-### v1.3.0 (2026-05-13)
-
-- 新增 Android 桌面小部件（今日课程 / 课程列表 / 周课表网格）
-
-### v1.2.0 (2026-05-02)
-
-- 新增 Excel (.xlsx) 课表导入
-- 新增多课表集管理
-
-### v1.1.0 (2026-05-01)
-
-- 课程卡片点击进入编辑页
-- 修复设置页版本号显示
-
-### v1.0.0 (2026-04-30)
-
-- 首次发布：周课表、课程 CRUD、深色主题、JSON 备份
-
-## 开源协议
-
-MIT License. 详见 [LICENSE](LICENSE) 文件。
+第三方依赖遵循各自许可。特别是 `syncfusion_flutter_pdf` 需要遵守 Syncfusion 官方 Community License 或商业许可条款；项目 MIT 声明不替代该依赖的许可要求。发布前应确认当前使用场景符合 Syncfusion 许可条件。

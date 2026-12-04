@@ -57,3 +57,27 @@ android/key.properties
 fonts_temp/
 fonts_temp2/
 code_review_report.md
+
+# Personal schedule exports and restore points
+schedule_backup_*.json
+auto_restore_point_*.json
+
+# Office lock files and local course materials
+~$*
+纲要历史/
+
+# Local build and generated outputs
+android/build/
+**/build/
+**/dist/
+**/ios/Flutter/ephemeral/
+**/linux/flutter/ephemeral/
+**/macos/Flutter/ephemeral/
+tools/out/
+
+# Local agent/tooling artifacts
+codex_handoff_report.md
+.codex-import.patch
+scratch.py
+nuget.exe
+nul

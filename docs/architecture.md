@@ -1,109 +1,255 @@
-# 架构文档
+# 简课表 V3 架构文档
 
-## 数据流
+## 1. 总体架构
 
-```
-用户操作 → Provider.notifyListeners() → Consumer/context.watch 重建 UI
-                ↕
-         DatabaseService (sqflite)
-```
+简课表 V3 采用 **Local-First + 可选云同步**：
 
-## 数据模型
-
-### ScheduleSet（课表集）
-```
-id: UUID字符串
-name: 课表集名称
-semesterStart: 学期开始日期 (ISO 8601)
-sortOrder: 排序序号
-```
-
-### Course（课程）
-```
-id: UUID字符串
-name: 课程名
-room: 教室
-teacher: 教师
-day: 1-7 (周一至周日)
-startPeriod: 开始节次 (1-based)
-duration: 持续节数
-startWeek: 起始周
-endWeek: 结束周
-weekType: 0全周 / 1单周 / 2双周
-colorValue: ARGB 颜色值
-note: 备注
-scheduleSetId: 所属课表集 ID
+```text
+Flutter UI
+   │
+   ▼
+Provider / ChangeNotifier
+   │
+   ▼
+DatabaseService（SQLite Schema v5）
+   │
+   ├── 本地课表、学习工作台、备份、通知、Widget
+   │
+   └── CloudSyncProvider
+          │
+          ▼
+   SupabaseSyncGateway
+          │
+          ├── sync_push_batch RPC（条件 LWW）
+          ├── PostgREST keyset pull（updated_at, id）
+          └── RLS + 复合外键 + 服务端 updated_at
 ```
 
-### TimeSlot（时间段）
+核心原则：
+
+1. 本地 SQLite 是事实来源，离线可用。
+2. 所有业务写入先落本地并标记 dirty。
+3. 云同步只同步 8 张业务表；`sync_meta` 保留在本地。
+4. 删除使用 `deleted_at` 墓碑，不依赖物理删除。
+5. AI 结果必须经过预览确认，再通过单事务写入。
+
+## 2. 客户端分层
+
+### 2.1 模型层
+
+- `Course`：面向旧课表 UI/Widget/通知的投影模型。
+- `Semester`：学期/课表集，聚合课程、时间表、任务、笔记和题库。
+- `Subject`：课程聚合根。
+- `ScheduleSlot`：具体排课节次。
+- `SemesterTimeSlot`：学期内每节课的起止时间。
+- `TaskEvent`：DDL 或考试。
+- `CourseNote`：Markdown 速记。
+- `QuizQuestion` / `QuizAttempt`：题库和错题状态。
+- `SyncMetadata`：owner、created/updated/deleted、sync_status。
+
+### 2.2 状态层
+
+- `ScheduleProvider`：活跃学期、课程投影、时间表、周次、Widget 和课程提醒。
+- `WorkspaceProvider`：课程空间、DDL/考试、笔记、题库、错题本。
+- `SettingsProvider`：主题、AI 路由、Supabase 配置。
+- `CloudSyncProvider`：会话、令牌续期、同步状态、游标和脏数据计数。
+
+### 2.3 服务层
+
+- `DatabaseService`：SQLite CRUD、迁移、备份、同步原语、AI 原子提交/撤销。
+- `SupabaseCloudService`：Supabase Auth、PostgREST push/pull、类型转换。
+- `UnifiedAiGateway`：官方托管代理和 BYOK 直连。
+- `AiOrchestratorService`：多工作流规划、附件提取、上下文组装。
+- `AiCommitCoordinator`：预览计划提交、Provider 刷新、通知和撤销协调。
+- `DocumentExtractService`：PDF/Office/文本/图片提取。
+- `NotificationService` / `WidgetService`：本地提醒与 Android 小部件。
+
+## 3. SQLite Schema v5
+
+本地数据库包含 `sync_meta` 和 8 张同步业务表。
+
+### 3.1 sync_meta
+
+```text
+key TEXT PRIMARY KEY
+value TEXT NOT NULL
 ```
-period: 节次编号 (1-based)
-startTime: "HH:mm" 字符串
-endTime: "HH:mm" 字符串
+
+用于保存当前 owner、迁移标记等本地同步元数据。
+
+### 3.2 8 张同步业务表
+
+| 表 | 作用 | 关键外键 |
+|---|---|---|
+| `semesters` | 学期/课表集 | — |
+| `semester_time_slots` | 学期内作息时间表 | `semester_id -> semesters` |
+| `subjects` | 课程聚合根 | `semester_id -> semesters` |
+| `schedule_slots` | 排课节次 | `subject_id -> subjects` |
+| `task_events` | DDL/考试 | `semester_id -> semesters`，`subject_id -> subjects` |
+| `course_notes` | Markdown 速记 | `subject_id -> subjects` |
+| `quiz_questions` | 题库 | `subject_id -> subjects` |
+| `quiz_attempts` | 答题/错题状态 | `question_id -> quiz_questions` |
+
+所有业务表统一包含：
+
+```text
+id
+owner_id
+created_at
+updated_at
+deleted_at
+sync_status
 ```
 
-## 状态管理
+`sync_status` 是客户端本地标记：`0=synced`，`1=dirty`。
 
-**ScheduleProvider** — 课程和时间表的单一数据源：
-- `courses` — 当前活动课表集的课程列表
-- `timeSlots` — 所有时间段
-- `currentWeek` — 当前教学周（根据学期起始日自动计算）
-- `scheduleSets` — 所有课表集列表
-- `activeSetId` — 当前活动课表集 ID
-- `getCoursesForDay(week, day)` — 按周+日过滤课程（含单双周判断）
-- `switchSet(setId)` — 切换活动课表集
-- `createSet(name)` / `renameSet(id, name)` / `deleteSet(id)` — 课表集管理
+### 3.3 安全 Upsert
 
-**SettingsProvider** — 应用设置：
-- `themeMode` — light/dark/system
-- `showWeekends` — 是否显示周六日
+SQLite 父表更新禁止使用 `INSERT OR REPLACE`，因为在外键开启时 REPLACE 会先删除父行并触发级联删除。
 
-## 课表布局算法
+`DatabaseService` 使用事务内 `UPDATE → 0 行时 INSERT` 的安全 upsert。
 
-周课表网格采用绝对定位：
-1. 左侧 TimeColumn（固定48px宽，显示每节课起止时间）
-2. 右侧 Stack + Positioned 放置课程卡片
-3. 列分配算法处理课程时间重叠：同一日多个课程按列并排
+## 4. 云同步架构
 
-```
-[时间列] [周一] [周二] [周三] [周四] [周五]
- 08:00  ┌──────┐
- 08:45  │ 高数  │
- 08:55  │ 3-101 │
- 09:40  └──────┘
- 10:00     ┌──────┐
- 10:45     │ 英语  │
- 10:55     │ 2-205 │
- 11:40     └──────┘
-```
+### 4.1 账号隔离
 
-## 数据库
+- 服务端 8 张业务表主键为 `(owner_id, id)`。
+- 所有子表外键绑定 `owner_id`。
+- `task_events` 额外使用 `(owner_id, semester_id, subject_id)` 复合外键，保证任务、课程和学期归属一致。
+- RLS 只允许当前 `auth.uid()` select/insert/update，不授予 delete。
 
-SQLite (`schedule.db`)，三张表：
+### 4.2 服务端时间戳
+
+8 张业务表都有 `BEFORE INSERT OR UPDATE` 触发器：
+
+- 忽略客户端 `updated_at`；
+- 使用服务端 `clock_timestamp()`；
+- 同一行更新时间严格递增至少 1 微秒。
+
+客户端不能再用设备时钟决定 LWW 或游标。
+
+### 4.3 条件推送 RPC
 
 ```sql
-schedule_sets (id TEXT PK, name TEXT, semesterStart TEXT, sortOrder INT)
-
-courses (id TEXT PK, name TEXT, room TEXT, teacher TEXT, day INT, 
-         startPeriod INT, duration INT, startWeek INT, endWeek INT,
-         weekType INT, colorValue INT, note TEXT, scheduleSetId TEXT)
-
-time_slots (period INT PK, startTime TEXT, endTime TEXT)
+public.sync_push_batch(p_table text, p_rows jsonb)
+returns table(id text, server_updated_at timestamptz, status text)
 ```
 
-## 导出/导入
+- `SECURITY INVOKER`，依赖 RLS。
+- `p_table` 必须在 8 张同步表白名单内。
+- 每行必须包含 `id`，可选 `base_updated_at`。
+- `owner_id` 强制为 `auth.uid()`。
+- 已存在记录且服务端版本晚于基线：返回 `conflict_stale`。
+- 否则插入/更新并返回 `applied` 和最新服务端时间戳。
 
-JSON 格式（v2.0）：
-```json
-{
-  "version": "2.0",
-  "exportDate": "<ISO 8601 timestamp>",
-  "scheduleSets": [...],
-  "courses": [...],
-  "timeSlots": [...]
-}
+### 4.4 键集分页拉取
+
+客户端使用以下条件逐页拉取：
+
+```text
+owner_id = current_user
+updated_at > cursor_updated_at
+OR (updated_at = cursor_updated_at AND id > cursor_id)
+ORDER BY updated_at ASC, id ASC
 ```
 
-兼容 v1.0 格式（无 scheduleSets 字段），导入时自动创建默认课表集。
+服务端索引为 `(owner_id, updated_at, id)`。
 
-Excel 导入：支持 .xlsx 格式教务系统课表文件，通过 `XlsImportService` 解析。
+### 4.5 软删除
+
+- 所有业务表保留 `deleted_at`。
+- 删除先写本地墓碑并标脏。
+- 同步推送墓碑后，其他设备拉取并应用软删除。
+- RLS 不授予物理 delete，避免删除无法传播。
+
+## 5. AI 架构
+
+```text
+用户指令 + 附件
+      │
+      ▼
+DocumentExtractService
+      │
+      ▼
+AiOrchestratorService
+      │
+      ├── 本地上下文（学期、课程、任务、错题）
+      ├── UnifiedAiGateway
+      │      ├── 官方托管 Supabase Edge Function
+      │      └── BYOK OpenAI 兼容接口
+      ▼
+AiActionPlan 预览
+      │
+      ▼
+AiCommitCoordinator
+      │
+      ▼
+DatabaseService.applyAiActionPlan（单事务）
+      │
+      ├── Provider 刷新
+      ├── 通知/Widget 同步
+      └── 一键撤销快照
+```
+
+### 5.1 Edge Function
+
+`supabase/functions/ai-proxy/index.ts` 负责：
+
+- Supabase JWT 验证；
+- 请求体 12 MB 流式限量；
+- `systemPrompt` / `userPrompt` 长度限制；
+- 最多 3 张图片，MIME 白名单和文件魔数校验；
+- 视觉跨源密钥配对校验；
+- 上游 55 秒超时、2 MB 响应限制、`max_tokens` 限制；
+- 原子配额预占、成功结算和失败退款；
+- 客户端只收到脱敏错误。
+
+### 5.2 配额 RPC
+
+```sql
+public.reserve_ai_quota(
+  p_owner_id uuid,
+  p_kind text,
+  p_model text,
+  p_daily_limit integer,
+  p_request_id text default null
+)
+
+public.finalize_ai_quota(p_log_id uuid, p_status text)
+```
+
+- 使用 `pg_advisory_xact_lock` 防止并发超发。
+- `request_id` 支持幂等。
+- 当日只统计 `reserved` 和 `succeeded`。
+- `refunded` 不占用额度。
+
+## 6. 备份与恢复
+
+备份用于本地迁移和用户导出，必须覆盖完整 V3 工作台：
+
+- 学期；
+- 课程与排课；
+- 每学期时间表；
+- DDL/考试；
+- Markdown 笔记；
+- 题库；
+- 答题/错题记录；
+- 稳定 ID 和外键关系。
+
+恢复前应生成恢复点，并在单事务内完成。旧版 v1/v2 课表备份只能恢复课表投影，不能替代完整 V3 备份。
+
+## 7. 安全边界
+
+- Android 凭证：Android Keystore AES-256-GCM。
+- Windows 凭证：DPAPI。
+- 其他平台安全存储仍属实验性，不应静默假设与 Android/Windows 等价。
+- Supabase anon key 可以公开；service role 和模型密钥只能保存在服务端。
+- AI 输入可能离开设备，发送前应明确展示接收方和数据类别。
+- 文档解析必须限制解压量、页数、像素和文本预算，避免 OOM/ANR。
+
+## 8. 平台说明
+
+- Android：主要发布平台，通知、小部件、分享和 Keystore 链路最完整。
+- Windows：桌面工作台，支持 DPAPI、拖放、命令面板和 Release 构建。
+- iOS/macOS/Linux：实验性，需要单独验证通知、Keychain、文件选择和打包。
+- Web：当前不建议发布，数据层和文件处理仍依赖 `dart:io` / SQLite。
