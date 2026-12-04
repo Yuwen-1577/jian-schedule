@@ -8,12 +8,15 @@ import '../models/workspace/semester.dart';
 import '../services/database_service.dart';
 import '../services/demo_workspace_seeder.dart';
 import '../services/notification_service.dart';
+import '../services/schedule_data_validator.dart';
 import '../services/wakeup_bin_parser.dart';
 import '../services/widget_service.dart';
 import '../utils/constants.dart';
 
 class ScheduleProvider extends ChangeNotifier {
-  final DatabaseService _db = DatabaseService();
+  ScheduleProvider({DatabaseService? db}) : _db = db ?? DatabaseService();
+
+  final DatabaseService _db;
   SharedPreferences? _prefs;
 
   List<Course> _courses = [];
@@ -28,6 +31,7 @@ class ScheduleProvider extends ChangeNotifier {
   bool _initialized = false;
   int _dataRevision = 0;
   int _syncRevision = 0;
+  int _loadGeneration = 0;
   Future<void> _backgroundSyncQueue = Future<void>.value();
 
   // Getters
@@ -119,69 +123,108 @@ class ScheduleProvider extends ChangeNotifier {
     _syncAll();
   }
 
-  // 加载数据
+  // 加载数据（带世代保护，防止并发切换学期/刷新时旧结果回写覆盖新学期，修复 P1-14）
   Future<void> loadData() async {
-    _prefs = await SharedPreferences.getInstance();
+    final gen = ++_loadGeneration;
+    final prefs = await SharedPreferences.getInstance();
+    if (gen != _loadGeneration) return;
+    _prefs = prefs;
 
-    _scheduleSets = await _db.getScheduleSets();
+    final fetchedSets = await _db.getScheduleSets();
+    if (gen != _loadGeneration) return;
 
     // 从 SharedPreferences 恢复上次活跃的课表集 ID
-    final savedId = _prefs!.getString('activeSetId');
-    if (savedId != null && _scheduleSets.any((s) => s.id == savedId)) {
-      _activeSetId = savedId;
-    } else if (_scheduleSets.isNotEmpty &&
-        !_scheduleSets.any((s) => s.id == _activeSetId)) {
-      _activeSetId = _scheduleSets.first.id;
-    }
-    if (_scheduleSets.isNotEmpty && savedId != _activeSetId) {
-      await _prefs!.setString('activeSetId', _activeSetId);
+    var nextActiveSetId = _activeSetId;
+    final savedId = prefs.getString('activeSetId');
+    if (savedId != null && fetchedSets.any((s) => s.id == savedId)) {
+      nextActiveSetId = savedId;
+    } else if (fetchedSets.isNotEmpty &&
+        !fetchedSets.any((s) => s.id == nextActiveSetId)) {
+      nextActiveSetId = fetchedSets.first.id;
     }
 
-    // 设置学期开始日期
-    final set = activeSet;
-    if (set != null) {
-      final normalized = normalizeSemesterStart(set.semesterStart);
-      _semesterStart = normalized;
-      if (normalized != set.semesterStart) {
-        set.semesterStart = normalized;
-        await _db.updateScheduleSet(set);
+    // 计算目标学期开始日期
+    DateTime nextSemesterStart = _semesterStart;
+    final targetSet = fetchedSets.isEmpty
+        ? null
+        : fetchedSets.firstWhere(
+            (s) => s.id == nextActiveSetId,
+            orElse: () => fetchedSets.first,
+          );
+    if (targetSet != null) {
+      final normalized = normalizeSemesterStart(targetSet.semesterStart);
+      nextSemesterStart = normalized;
+      if (normalized != targetSet.semesterStart) {
+        targetSet.semesterStart = normalized;
+        await _db.updateScheduleSet(targetSet);
+        if (gen != _loadGeneration) return;
       }
     }
-    await _loadCoursesForActiveSet();
-    _timeSlots = await _db.getTimeSlots(semesterId: _activeSetId);
-    _maxPeriod = _timeSlots.isNotEmpty ? _timeSlots.last.period : 12;
-    recalculateWeek();
+
+    final fetchedCourses = await _db.getCoursesBySet(nextActiveSetId);
+    if (gen != _loadGeneration) return;
+    final fetchedTimeSlots = await _db.getTimeSlots(semesterId: nextActiveSetId);
+    if (gen != _loadGeneration) return;
+
+    if (fetchedSets.isNotEmpty && savedId != nextActiveSetId) {
+      await prefs.setString('activeSetId', nextActiveSetId);
+      if (gen != _loadGeneration) return;
+    }
+
+    _scheduleSets = fetchedSets;
+    _activeSetId = nextActiveSetId;
+    _semesterStart = nextSemesterStart;
+    _courses = fetchedCourses;
+    _timeSlots = fetchedTimeSlots;
+    _maxPeriod = fetchedTimeSlots.isNotEmpty ? fetchedTimeSlots.last.period : 12;
+    _viewedWeek = calculateCurrentWeek(_semesterStart);
+    _selectedDate = _dateOnly(DateTime.now());
     _initialized = true;
     _syncAll();
     notifyListeners();
   }
 
   Future<void> _loadCoursesForActiveSet() async {
-    _courses = await _db.getCoursesBySet(_activeSetId);
+    final targetSetId = _activeSetId;
+    final loaded = await _db.getCoursesBySet(targetSetId);
+    if (_activeSetId != targetSetId) return;
+    _courses = loaded;
   }
 
-  // 切换课表集
+  // 切换课表集（捕获不可变目标学期 ID + 世代令牌，所有查询完成后一次性原子提交，修复 P1-14）
   Future<void> switchSet(String setId) async {
     if (setId == _activeSetId) return;
     if (!_scheduleSets.any((set) => set.id == setId)) return;
-    _activeSetId = setId;
-    // 持久化当前活跃集 ID，供小部件背景回调读取
-    await _prefs?.setString('activeSetId', _activeSetId);
-    final set = activeSet;
-    if (set != null) {
-      final normalized = normalizeSemesterStart(set.semesterStart);
-      _semesterStart = normalized;
-      if (normalized != set.semesterStart) {
-        set.semesterStart = normalized;
-        await _db.updateScheduleSet(set);
-      }
+
+    final targetSetId = setId;
+    final gen = ++_loadGeneration;
+    final targetSet = _scheduleSets.firstWhere((s) => s.id == targetSetId);
+
+    final normalized = normalizeSemesterStart(targetSet.semesterStart);
+    if (normalized != targetSet.semesterStart) {
+      targetSet.semesterStart = normalized;
+      await _db.updateScheduleSet(targetSet);
+      if (gen != _loadGeneration) return;
     }
-    await _loadCoursesForActiveSet();
-    _timeSlots = await _db.getTimeSlots(semesterId: _activeSetId);
-    _maxPeriod = _timeSlots.isNotEmpty ? _timeSlots.last.period : 12;
-    recalculateWeek();
-    notifyListeners();
+
+    final fetchedCourses = await _db.getCoursesBySet(targetSetId);
+    if (gen != _loadGeneration) return;
+    final fetchedTimeSlots = await _db.getTimeSlots(semesterId: targetSetId);
+    if (gen != _loadGeneration) return;
+
+    // 持久化当前活跃集 ID，供小部件背景回调读取
+    await _prefs?.setString('activeSetId', targetSetId);
+    if (gen != _loadGeneration) return;
+
+    _activeSetId = targetSetId;
+    _semesterStart = normalized;
+    _courses = fetchedCourses;
+    _timeSlots = fetchedTimeSlots;
+    _maxPeriod = fetchedTimeSlots.isNotEmpty ? fetchedTimeSlots.last.period : 12;
+    _viewedWeek = calculateCurrentWeek(_semesterStart);
+    _selectedDate = _dateOnly(DateTime.now());
     _syncAll();
+    notifyListeners();
   }
 
   // 创建课表集
@@ -223,48 +266,60 @@ class ScheduleProvider extends ChangeNotifier {
 
   // 添加课程
   Future<void> addCourse(Course course) async {
-    course.scheduleSetId = _activeSetId;
+    final targetSetId = _activeSetId;
+    course.scheduleSetId = targetSetId;
     await _db.insertCourse(course);
+    if (_activeSetId != targetSetId) return;
     final existingIndex = _courses.indexWhere((item) => item.id == course.id);
     if (existingIndex == -1) {
       _courses.add(course);
     } else {
       _courses[existingIndex] = course;
     }
-    notifyListeners();
     _syncAll();
+    notifyListeners();
   }
 
   // 更新课程
   Future<void> updateCourse(Course course) async {
+    final targetSetId = course.scheduleSetId.isNotEmpty
+        ? course.scheduleSetId
+        : _activeSetId;
     await _db.updateCourse(course);
+    if (_activeSetId != targetSetId) return;
     final index = _courses.indexWhere((c) => c.id == course.id);
     if (index != -1) {
       _courses[index] = course;
     }
-    notifyListeners();
     _syncAll();
+    notifyListeners();
   }
 
   // 清空当前课表集所有课程
   Future<void> clearAllCourses() async {
-    await _db.deleteCoursesBySet(_activeSetId);
+    final targetSetId = _activeSetId;
+    await _db.deleteCoursesBySet(targetSetId);
+    if (_activeSetId != targetSetId) return;
     _courses.clear();
-    notifyListeners();
     _syncAll();
+    notifyListeners();
   }
 
   // 删除课程
   Future<void> deleteCourse(String id) async {
+    final targetSetId = _activeSetId;
     await _db.deleteCourse(id);
+    if (_activeSetId != targetSetId) return;
     _courses.removeWhere((c) => c.id == id);
-    notifyListeners();
     _syncAll();
+    notifyListeners();
   }
 
   // 更新时间段
   Future<void> updateTimeSlot(TimeSlot slot) async {
-    await _db.updateTimeSlot(slot, semesterId: _activeSetId);
+    final targetSetId = _activeSetId;
+    await _db.updateTimeSlot(slot, semesterId: targetSetId);
+    if (_activeSetId != targetSetId) return;
     final index = _timeSlots.indexWhere((t) => t.period == slot.period);
     if (index != -1) {
       _timeSlots[index] = slot;
@@ -273,12 +328,16 @@ class ScheduleProvider extends ChangeNotifier {
     }
     _timeSlots.sort((a, b) => a.period.compareTo(b.period));
     _maxPeriod = _timeSlots.isNotEmpty ? _timeSlots.last.period : 12;
-    notifyListeners();
     _syncAll();
+    notifyListeners();
   }
 
-  // 保存所有时间段
-  Future<void> saveTimeSlots(List<TimeSlot> slots) async {
+  // 保存所有时间段（保存前校验所属学期全部课程结束节次不越界，修复 P1-15）
+  Future<void> saveTimeSlots(
+    List<TimeSlot> slots, {
+    String? semesterId,
+  }) async {
+    final targetSetId = semesterId ?? _activeSetId;
     final normalized =
         slots
             .map(
@@ -290,13 +349,18 @@ class ScheduleProvider extends ChangeNotifier {
             )
             .toList()
           ..sort((a, b) => a.period.compareTo(b.period));
-    await _db.saveTimeSlots(normalized, semesterId: _activeSetId);
+
+    final targetCourses = await _db.getCoursesBySet(targetSetId);
+    ScheduleDataValidator.ensureCoursesFitTimeSlots(targetCourses, normalized);
+
+    await _db.saveTimeSlots(normalized, semesterId: targetSetId);
+    if (_activeSetId != targetSetId) return;
     _timeSlots = normalized;
     _maxPeriod = normalized.isEmpty
         ? 12
         : normalized.map((slot) => slot.period).reduce((a, b) => a > b ? a : b);
-    notifyListeners();
     _syncAll();
+    notifyListeners();
   }
 
   // 导出 JSON

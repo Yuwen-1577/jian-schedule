@@ -39,6 +39,11 @@ class WakeupBinImportResult {
 /// 全局配置、时间段数组、课表配置、课程名单、上课安排 5 类行。
 class WakeupBinParser {
   static const int maxFileBytes = 10 * 1024 * 1024;
+  static const int maxLines = 2000;
+  static const int maxJsonDepth = 16;
+  static const int maxItems = 5000;
+  static const int maxCoursesMeta = 2000;
+  static const int maxTables = 50;
   static const int maxTimeSlots = 48;
   static const int defaultDuration = 2;
   static const int defaultReminderMinutes = 15;
@@ -77,6 +82,12 @@ class WakeupBinParser {
     String? ownerId,
     DateTime? clock,
   }) {
+    if (bytes.isEmpty) {
+      throw const WakeupBinParseException('文件为空');
+    }
+    if (bytes.length > maxFileBytes) {
+      throw const WakeupBinParseException('文件过大，最大支持 10 MB');
+    }
     var data = bytes;
     // 去掉 UTF-8 BOM
     if (data.length >= 3 &&
@@ -299,21 +310,59 @@ class WakeupBinParser {
   }
 
   static List<dynamic> _readJsonLines(String text) {
+    if (text.length > maxFileBytes) {
+      throw const WakeupBinParseException('文件内容过大，最大支持 10 MB');
+    }
     final values = <dynamic>[];
     final lines = const LineSplitter().convert(text);
+    if (lines.length > maxLines) {
+      throw const WakeupBinParseException('文件行数超过安全上限（最多 2000 行）');
+    }
     for (var i = 0; i < lines.length; i++) {
       final line = lines[i].trim();
       if (line.isEmpty) continue;
+      final dynamic decoded;
       try {
-        values.add(jsonDecode(line));
+        decoded = jsonDecode(line);
       } on FormatException catch (e) {
         throw WakeupBinParseException('第 ${i + 1} 行不是有效 JSON：${e.message}');
       }
+      _ensureMaxDepth(decoded, maxJsonDepth);
+      values.add(decoded);
     }
     if (values.isEmpty) {
       throw const WakeupBinParseException('文件为空或不包含任何有效 JSON 内容');
     }
     return values;
+  }
+
+  static void _ensureMaxDepth(dynamic root, int maxDepth) {
+    final stack = <(dynamic, int)>[(root, 0)];
+    var visited = 0;
+    const maxTotalNodes = 120000;
+    while (stack.isNotEmpty) {
+      final (node, depth) = stack.removeLast();
+      if (depth > maxDepth) {
+        throw const WakeupBinParseException('文件 JSON 嵌套深度超过安全上限');
+      }
+      visited++;
+      if (visited > maxTotalNodes) {
+        throw const WakeupBinParseException('文件 JSON 对象数量超过安全上限');
+      }
+      if (node is List) {
+        for (final item in node) {
+          if (item is List || item is Map) {
+            stack.add((item, depth + 1));
+          }
+        }
+      } else if (node is Map) {
+        for (final val in node.values) {
+          if (val is List || val is Map) {
+            stack.add((val, depth + 1));
+          }
+        }
+      }
+    }
   }
 
   static _ClassifiedLines _classify(List<dynamic> values) {
@@ -331,15 +380,27 @@ class WakeupBinParser {
             .map((e) => Map<String, dynamic>.from(e))
             .toList();
         if (keys.contains('courseName')) {
+          if (maps.length > maxCoursesMeta) {
+            throw const WakeupBinParseException('课程定义数量超过安全上限（最多 2000 门）');
+          }
           courses = maps;
         } else if ((keys.contains('startNode') || keys.contains('day')) &&
             keys.contains('startWeek')) {
+          if (maps.length > maxItems) {
+            throw const WakeupBinParseException('排课记录数量超过安全上限（最多 5000 条）');
+          }
           items = maps;
         } else if (keys.contains('startTime') &&
             keys.contains('endTime') &&
             keys.contains('node')) {
+          if (maps.length > 200) {
+            throw const WakeupBinParseException('时间段记录数量超过安全上限');
+          }
           timeSlots = maps;
         } else if (keys.contains('tableName') || keys.contains('startDate')) {
+          if (tables.length + maps.length > maxTables) {
+            throw const WakeupBinParseException('课表配置数量超过安全上限');
+          }
           tables.addAll(maps);
         }
       } else if (value is Map) {

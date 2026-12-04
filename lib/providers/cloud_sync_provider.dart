@@ -1,8 +1,10 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../services/database_schema.dart';
 import '../services/database_service.dart';
 import '../services/secure_credential_storage.dart';
 import '../services/server_contracts.dart';
@@ -35,7 +37,7 @@ class CloudSyncProvider extends ChangeNotifier {
        _secureStorage = secureStorage ?? SecureCredentialStorage();
 
   static const _prefSessionKey = 'cloud_auth_session_v1';
-  static const _prefCursorKey = 'cloud_sync_cursor_v1';
+  static const _prefCursorPrefix = 'cloud_sync_cursors_v2_';
 
   final DatabaseService _db;
   final AuthGateway? _injectedAuthGateway;
@@ -49,9 +51,43 @@ class CloudSyncProvider extends ChangeNotifier {
   CloudSyncStatus _status = CloudSyncStatus.offlineLocal;
   DateTime? _lastSyncedAt;
   DateTime? _lastCursor;
+  Map<String, TableSyncCursor> _tableCursors = {};
   int _pendingDirtyCount = 0;
   String? _lastError;
   bool _disposed = false;
+  int _authGeneration = 0;
+  Future<void> _opQueue = Future<void>.value();
+
+  /// 规范化服务端 Origin（用于绑定会话凭证与隔离不同 Supabase 项目的同步游标，修复 P1-04/P1-05）。
+  static String normalizeServerOrigin(String rawUrl) {
+    final trimmed = rawUrl.trim();
+    if (trimmed.isEmpty) return '';
+    final uri = Uri.tryParse(trimmed);
+    if (uri != null && uri.host.isNotEmpty) {
+      final portPart = uri.hasPort ? ':${uri.port}' : '';
+      return '${uri.scheme.toLowerCase()}://${uri.host.toLowerCase()}$portPart';
+    }
+    return trimmed.replaceAll(RegExp(r'/+$'), '').toLowerCase();
+  }
+
+  String _scopedCursorKey(String serverOrigin, String userId) {
+    final scope =
+        '${serverOrigin.isEmpty ? 'local' : serverOrigin}|$userId|v${WorkspaceDatabaseSchema.version}';
+    final encoded = base64UrlEncode(utf8.encode(scope));
+    return '$_prefCursorPrefix$encoded';
+  }
+
+  Future<T> _runExclusive<T>(Future<T> Function() action) {
+    final completer = Completer<T>();
+    _opQueue = _opQueue.then((_) async {
+      try {
+        completer.complete(await action());
+      } catch (e, st) {
+        completer.completeError(e, st);
+      }
+    });
+    return completer.future;
+  }
 
   AuthSession? get session => _session;
   bool get isLoggedIn => _session != null;
@@ -80,6 +116,7 @@ class CloudSyncProvider extends ChangeNotifier {
     _supabaseUrl = supabaseUrl.trim();
     _supabaseAnonKey = supabaseAnonKey.trim();
     _prefs = await SharedPreferences.getInstance();
+    final currentOrigin = normalizeServerOrigin(_supabaseUrl);
 
     final rawSession = _prefs == null
         ? ''
@@ -89,7 +126,12 @@ class CloudSyncProvider extends ChangeNotifier {
         final map = jsonDecode(rawSession) as Map<String, dynamic>;
         final token = (map['accessToken'] ?? '').toString();
         final userId = (map['userId'] ?? '').toString();
-        if (token.isNotEmpty && userId.isNotEmpty) {
+        final storedOrigin = (map['serverOrigin'] ?? '').toString();
+        final originMatches =
+            storedOrigin.isEmpty ||
+            currentOrigin.isEmpty ||
+            storedOrigin == currentOrigin;
+        if (token.isNotEmpty && userId.isNotEmpty && originMatches) {
           _session = AuthSession(
             userId: userId,
             email: (map['email'] ?? '').toString(),
@@ -100,16 +142,23 @@ class CloudSyncProvider extends ChangeNotifier {
             )?.toUtc(),
           );
           _status = CloudSyncStatus.idle;
+          await _db.setSyncMeta('current_owner_id', userId);
+        } else if (!originMatches) {
+          // 服务端端点已切换，丢弃绑定旧端点的会话凭证（P1-05）
+          await _prefs?.remove(_prefSessionKey);
+          await _db.clearCurrentOwnerId();
         }
       } catch (_) {
         await _prefs?.remove(_prefSessionKey);
       }
     }
 
-    final rawCursor = _prefs?.getString(_prefCursorKey);
-    if (rawCursor != null && rawCursor.isNotEmpty) {
-      _lastCursor = DateTime.tryParse(rawCursor)?.toUtc();
-      _lastSyncedAt = _lastCursor?.toLocal();
+    if (_session != null) {
+      _loadScopedCursors(currentOrigin, _session!.userId);
+    } else {
+      _tableCursors = {};
+      _lastCursor = null;
+      _lastSyncedAt = null;
     }
 
     await refreshPendingDirtyCount();
@@ -123,9 +172,70 @@ class CloudSyncProvider extends ChangeNotifier {
     final nextUrl = supabaseUrl.trim();
     final nextKey = supabaseAnonKey.trim();
     if (nextUrl == _supabaseUrl && nextKey == _supabaseAnonKey) return;
+
+    final prevOrigin = normalizeServerOrigin(_supabaseUrl);
+    final nextOrigin = normalizeServerOrigin(nextUrl);
     _supabaseUrl = nextUrl;
     _supabaseAnonKey = nextKey;
+
+    if (prevOrigin.isNotEmpty && prevOrigin != nextOrigin) {
+      // 切换 Supabase 项目或端点时强制吊销本地会话、清游标与配额，绝不向新端点发送旧 token（P1-05）
+      _authGeneration++;
+      _session = null;
+      _tableCursors = {};
+      _lastCursor = null;
+      _lastSyncedAt = null;
+      _lastError = null;
+      _status = CloudSyncStatus.offlineLocal;
+      AiQuotaStore.instance.clear();
+      unawaited(_prefs?.remove(_prefSessionKey));
+      unawaited(_db.clearCurrentOwnerId());
+    }
     _safeNotify();
+  }
+
+  void _loadScopedCursors(String serverOrigin, String userId) {
+    _tableCursors = {};
+    _lastCursor = null;
+    _lastSyncedAt = null;
+    final raw = _prefs?.getString(_scopedCursorKey(serverOrigin, userId));
+    if (raw == null || raw.isEmpty) return;
+    try {
+      final decoded = jsonDecode(raw) as Map<String, dynamic>;
+      final rawTables = decoded['tables'];
+      if (rawTables is Map) {
+        for (final entry in rawTables.entries) {
+          if (entry.value is Map) {
+            _tableCursors[entry.key.toString()] = TableSyncCursor.fromJson(
+              Map<String, dynamic>.from(entry.value as Map),
+            );
+          }
+        }
+      }
+      final globalTs = decoded['serverCursor'] as String?;
+      if (globalTs != null && globalTs.isNotEmpty) {
+        _lastCursor = DateTime.tryParse(globalTs)?.toUtc();
+      }
+      final syncedAt = decoded['lastSyncedAt'] as String?;
+      if (syncedAt != null && syncedAt.isNotEmpty) {
+        _lastSyncedAt = DateTime.tryParse(syncedAt)?.toLocal();
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _saveScopedCursors(String serverOrigin, String userId) async {
+    if (_prefs == null) return;
+    await _prefs!.setString(
+      _scopedCursorKey(serverOrigin, userId),
+      jsonEncode({
+        'serverCursor': _lastCursor?.toUtc().toIso8601String(),
+        'lastSyncedAt': _lastSyncedAt?.toUtc().toIso8601String(),
+        'tables': {
+          for (final entry in _tableCursors.entries)
+            entry.key: entry.value.toJson(),
+        },
+      }),
+    );
   }
 
   AuthGateway _resolveAuthGateway() {
@@ -153,12 +263,14 @@ class CloudSyncProvider extends ChangeNotifier {
     } catch (_) {}
   }
 
-  /// 登录账号 → 自动认领当前设备所有本地离线数据 → 立即执行一次双向同步。
+  /// 登录账号 → 认领未归属游客数据 → 隔离读取该账号游标 → 立即执行双向同步。
   Future<CloudSyncSummary> signIn({
     required String email,
     required String password,
     VoidCallback? onDataMerged,
   }) async {
+    final gen = ++_authGeneration;
+    final origin = normalizeServerOrigin(_supabaseUrl);
     _lastError = null;
     _status = CloudSyncStatus.syncing;
     _safeNotify();
@@ -169,15 +281,24 @@ class CloudSyncProvider extends ChangeNotifier {
         email: email,
         password: password,
       );
-      await _persistSession(session);
+      if (_disposed ||
+          gen != _authGeneration ||
+          normalizeServerOrigin(_supabaseUrl) != origin) {
+        throw const CloudServerException('登录过程已被取消');
+      }
+      await _persistSession(session, serverOrigin: origin);
       await _db.claimLocalDataForOwner(session.userId);
+      await _db.ensureActiveSemesterForOwner(session.userId);
+      _loadScopedCursors(origin, session.userId);
       return await syncNow(onDataMerged: onDataMerged);
     } catch (e) {
-      _lastError = e.toString();
-      _status = _session == null
-          ? CloudSyncStatus.offlineLocal
-          : CloudSyncStatus.error;
-      _safeNotify();
+      if (gen == _authGeneration) {
+        _lastError = e.toString();
+        _status = _session == null
+            ? CloudSyncStatus.offlineLocal
+            : CloudSyncStatus.error;
+        _safeNotify();
+      }
       rethrow;
     }
   }
@@ -188,6 +309,8 @@ class CloudSyncProvider extends ChangeNotifier {
     required String password,
     VoidCallback? onDataMerged,
   }) async {
+    final gen = ++_authGeneration;
+    final origin = normalizeServerOrigin(_supabaseUrl);
     _lastError = null;
     _status = CloudSyncStatus.syncing;
     _safeNotify();
@@ -198,32 +321,54 @@ class CloudSyncProvider extends ChangeNotifier {
         email: email,
         password: password,
       );
-      await _persistSession(session);
+      if (_disposed ||
+          gen != _authGeneration ||
+          normalizeServerOrigin(_supabaseUrl) != origin) {
+        throw const CloudServerException('注册过程已被取消');
+      }
+      await _persistSession(session, serverOrigin: origin);
       await _db.claimLocalDataForOwner(session.userId);
+      await _db.ensureActiveSemesterForOwner(session.userId);
+      _loadScopedCursors(origin, session.userId);
       return await syncNow(onDataMerged: onDataMerged);
     } catch (e) {
-      _lastError = e.toString();
-      _status = _session == null
-          ? CloudSyncStatus.offlineLocal
-          : CloudSyncStatus.error;
-      _safeNotify();
+      if (gen == _authGeneration) {
+        _lastError = e.toString();
+        _status = _session == null
+            ? CloudSyncStatus.offlineLocal
+            : CloudSyncStatus.error;
+        _safeNotify();
+      }
       rethrow;
     }
   }
 
-  /// 执行一次完整的「令牌自动续期 → 推送本地脏数据 → 拉取远端增量 → LWW 合并」双向同步。
-  Future<CloudSyncSummary> syncNow({VoidCallback? onDataMerged}) async {
+  /// 执行一次单通道互斥的「令牌自动续期 → 先拉取合并 (LWW) → 条件推送脏数据 → 按版本清脏」双向同步。
+  Future<CloudSyncSummary> syncNow({VoidCallback? onDataMerged}) {
+    return _runExclusive(() => _syncNowInternal(onDataMerged: onDataMerged));
+  }
+
+  Future<CloudSyncSummary> _syncNowInternal({
+    VoidCallback? onDataMerged,
+  }) async {
     var activeSession = _session;
     if (activeSession == null) {
       throw const CloudServerException('请先登录账号后再执行云端同步');
     }
+
+    final gen = _authGeneration;
+    final origin = normalizeServerOrigin(_supabaseUrl);
+    bool isStale() =>
+        _disposed ||
+        gen != _authGeneration ||
+        normalizeServerOrigin(_supabaseUrl) != origin;
 
     _lastError = null;
     _status = CloudSyncStatus.syncing;
     _safeNotify();
 
     try {
-      // 如 Access Token 已过期且持有 refreshToken，自动静默续期
+      // 1. 如 Access Token 已过期且持有 refreshToken，自动静默续期
       if (activeSession.isExpired &&
           (activeSession.refreshToken?.isNotEmpty ?? false)) {
         final auth = _resolveAuthGateway();
@@ -231,39 +376,71 @@ class CloudSyncProvider extends ChangeNotifier {
           final refreshed = await auth.refreshSession(
             activeSession.refreshToken!,
           );
-          await _persistSession(refreshed);
+          if (isStale()) {
+            throw const CloudServerException('会话已变更，已中止在途同步');
+          }
+          await _persistSession(refreshed, serverOrigin: origin);
           activeSession = refreshed;
         }
       }
 
       final syncGateway = _resolveSyncGateway();
 
-      // 1. 收集并推送本地脏记录（严格父→子外键顺序）
-      final dirty = await _db.collectDirtyChanges(ownerId: activeSession.userId);
-      var pushedCount = 0;
-      if (!dirty.isEmpty) {
-        final confirmedIds = await syncGateway.pushChanges(
-          session: activeSession,
-          changeSet: dirty,
-        );
-        await _db.markRowsSynced(confirmedIds);
-        for (final ids in confirmedIds.values) {
-          pushedCount += ids.length;
-        }
-      }
-
-      // 2. 拉取远端自上次游标之后的增量变更（含软删除墓碑）
+      // 2. 先 PULL 远端增量并按 LWW 合并（P1-01：防止离线旧本地覆盖远端新版本）
       final pullResult = await syncGateway.pullChanges(
         session: activeSession,
         since: _lastCursor,
+        tableCursors: Map<String, TableSyncCursor>.unmodifiable(_tableCursors),
       );
+      if (isStale()) {
+        throw const CloudServerException('会话已变更，已中止在途同步');
+      }
 
-      // 3. 按父→子拓扑顺序执行 LWW 合并落库
-      final pulledCount = await _db.applyRemoteChanges(pullResult.tables);
+      var pulledCount = await _db.applyRemoteChanges(
+        pullResult.tables,
+        activeOwnerId: activeSession.userId,
+      );
+      _mergePullCursors(pullResult);
 
-      _lastCursor = pullResult.serverCursor.toUtc();
+      // 3. 收集仍然为脏的本地记录并按父→子外键拓扑序条件推送（P1-01/P1-03/P1-06）
+      final dirty = await _db.collectDirtyChanges(ownerId: activeSession.userId);
+      var pushedCount = 0;
+      if (!dirty.isEmpty) {
+        final pushResult = await syncGateway.pushChanges(
+          session: activeSession,
+          changeSet: dirty,
+        );
+        if (isStale()) {
+          throw const CloudServerException('会话已变更，已中止在途同步');
+        }
+        await _db.markRowsSyncedConditional(pushResult.acksByTable);
+        pushedCount = pushResult.appliedCount;
+
+        // 若服务端因并发更晚版本拒写了部分冲突行，立刻补拉一次收敛到远端最新状态
+        if (pushResult.hasConflicts) {
+          final conflictPull = await syncGateway.pullChanges(
+            session: activeSession,
+            since: _lastCursor,
+            tableCursors: Map<String, TableSyncCursor>.unmodifiable(
+              _tableCursors,
+            ),
+          );
+          if (!isStale()) {
+            pulledCount += await _db.applyRemoteChanges(
+              conflictPull.tables,
+              activeOwnerId: activeSession.userId,
+            );
+            _mergePullCursors(conflictPull);
+          }
+        }
+      }
+
+      if (isStale()) {
+        throw const CloudServerException('会话已变更，已中止在途同步');
+      }
+
       _lastSyncedAt = DateTime.now();
-      await _prefs?.setString(_prefCursorKey, _lastCursor!.toIso8601String());
+      await _saveScopedCursors(origin, activeSession.userId);
 
       final remainingDirty = await _db.collectDirtyChanges(
         ownerId: activeSession.userId,
@@ -282,29 +459,53 @@ class CloudSyncProvider extends ChangeNotifier {
         syncedAt: _lastSyncedAt!,
       );
     } catch (e) {
-      _lastError = e.toString();
-      _status = CloudSyncStatus.error;
-      _safeNotify();
+      if (!isStale()) {
+        _lastError = e.toString();
+        _status = CloudSyncStatus.error;
+        _safeNotify();
+      }
       rethrow;
     }
   }
 
-  /// 退出云端账号（仅断开同步凭证，不删除用户本地离线数据）。
+  void _mergePullCursors(RemoteSyncPullResult pullResult) {
+    if (pullResult.tableCursors.isNotEmpty) {
+      _tableCursors = {
+        ..._tableCursors,
+        ...pullResult.tableCursors,
+      };
+    }
+    if (pullResult.serverCursor != null) {
+      final next = pullResult.serverCursor!.toUtc();
+      if (_lastCursor == null || next.isAfter(_lastCursor!)) {
+        _lastCursor = next;
+      }
+    }
+  }
+
+  /// 退出云端账号（立即递增世代阻止在途同步回写，清理活跃 owner_id 与会话凭证，不删除本机离线数据）。
   Future<void> signOut() async {
-    try {
-      await _resolveAuthGateway().signOut();
-    } catch (_) {}
+    _authGeneration++;
+    final previousAuth = _resolveAuthGateway();
     _session = null;
+    _tableCursors = {};
     _lastCursor = null;
     _lastSyncedAt = null;
     _lastError = null;
     _status = CloudSyncStatus.offlineLocal;
+    AiQuotaStore.instance.clear();
     await _prefs?.remove(_prefSessionKey);
-    await _prefs?.remove(_prefCursorKey);
+    await _db.clearCurrentOwnerId();
     _safeNotify();
+    try {
+      await previousAuth.signOut();
+    } catch (_) {}
   }
 
-  Future<void> _persistSession(AuthSession session) async {
+  Future<void> _persistSession(
+    AuthSession session, {
+    required String serverOrigin,
+  }) async {
     _session = session;
     if (_prefs == null) return;
     await _secureStorage.write(
@@ -316,6 +517,7 @@ class CloudSyncProvider extends ChangeNotifier {
         'accessToken': session.accessToken,
         'refreshToken': session.refreshToken,
         'expiresAt': session.expiresAt?.toUtc().toIso8601String(),
+        'serverOrigin': serverOrigin,
       }),
     );
   }

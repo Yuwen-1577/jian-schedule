@@ -32,6 +32,9 @@ class SettingsProvider extends ChangeNotifier {
   String _ocrModelName = defaultAiModelName;
   String _supabaseUrl = envSupabaseUrl;
   String _supabaseAnonKey = envSupabaseAnonKey;
+  bool _aiConsentServerManaged = false;
+  bool _aiConsentCustomApiKey = false;
+  bool _aiShareWorkspaceContext = true;
   bool _initialized = false;
   // 克制的编辑感赤陶暖棕作为默认主强调色（用户可在设置里随时切换）
   Color _seedColor = const Color(0xFFC6613F);
@@ -45,10 +48,36 @@ class SettingsProvider extends ChangeNotifier {
   String get ocrModelName => _ocrModelName;
   String get supabaseUrl => _supabaseUrl;
   String get supabaseAnonKey => _supabaseAnonKey;
+  bool get aiConsentServerManaged => _aiConsentServerManaged;
+  bool get aiConsentCustomApiKey => _aiConsentCustomApiKey;
+  bool get aiShareWorkspaceContext => _aiShareWorkspaceContext;
   bool get hasCloudServerConfig =>
       _supabaseUrl.trim().isNotEmpty && _supabaseAnonKey.trim().isNotEmpty;
   bool get initialized => _initialized;
   Color get seedColor => _seedColor;
+
+  /// 当前路由模式下是否已获得用户显式数据外发授权（P1-20）。
+  bool hasAiDataConsentFor(AiRouteMode mode) {
+    return switch (mode) {
+      AiRouteMode.serverManaged => _aiConsentServerManaged,
+      AiRouteMode.customApiKey => _aiConsentCustomApiKey,
+    };
+  }
+
+  /// 返回当前 AI 请求实际接收方的可读描述（用于发送前告知与设置页展示）。
+  String describeAiRecipient([AiRouteMode? mode]) {
+    final targetMode = mode ?? _aiRouteMode;
+    if (targetMode == AiRouteMode.serverManaged) {
+      final host = Uri.tryParse(_supabaseUrl.trim())?.host ?? '';
+      return host.isNotEmpty
+          ? '官方托管 AI 代理（$host → 托管上游模型）'
+          : '官方托管 AI 代理（Supabase Edge Function）';
+    }
+    final host = Uri.tryParse(_ocrApiUrl.trim())?.host ?? '';
+    return host.isNotEmpty
+        ? '自备模型接口（$host）'
+        : '自备模型接口（尚未配置地址）';
+  }
 
   AiGatewayConfig buildAiGatewayConfig({String? userAccessToken}) {
     return AiGatewayConfig(
@@ -92,6 +121,12 @@ class SettingsProvider extends ChangeNotifier {
     if (seedColorValue != null) {
       _seedColor = Color(seedColorValue);
     }
+    _aiConsentServerManaged =
+        _prefs!.getBool('aiConsentServerManaged') ?? false;
+    _aiConsentCustomApiKey =
+        _prefs!.getBool('aiConsentCustomApiKey') ?? false;
+    _aiShareWorkspaceContext =
+        _prefs!.getBool('aiShareWorkspaceContext') ?? true;
     _initialized = true;
     notifyListeners();
   }
@@ -127,10 +162,10 @@ class SettingsProvider extends ChangeNotifier {
   }
 
   Future<void> setOcrApiKey(String key) async {
-    _ocrApiKey = key;
     if (_prefs != null) {
       await _secureStorage.write(_prefs!, 'ocrApiKey', key);
     }
+    _ocrApiKey = key;
     notifyListeners();
   }
 
@@ -148,6 +183,31 @@ class SettingsProvider extends ChangeNotifier {
     _supabaseAnonKey = anonKey.trim();
     await _prefs?.setString('supabaseUrl', _supabaseUrl);
     await _prefs?.setString('supabaseAnonKey', _supabaseAnonKey);
+    notifyListeners();
+  }
+
+  Future<void> setAiDataConsent(AiRouteMode mode, bool consented) async {
+    if (mode == AiRouteMode.serverManaged) {
+      _aiConsentServerManaged = consented;
+      await _prefs?.setBool('aiConsentServerManaged', consented);
+    } else {
+      _aiConsentCustomApiKey = consented;
+      await _prefs?.setBool('aiConsentCustomApiKey', consented);
+    }
+    notifyListeners();
+  }
+
+  Future<void> setAiShareWorkspaceContext(bool share) async {
+    _aiShareWorkspaceContext = share;
+    await _prefs?.setBool('aiShareWorkspaceContext', share);
+    notifyListeners();
+  }
+
+  Future<void> resetAiDataConsents() async {
+    _aiConsentServerManaged = false;
+    _aiConsentCustomApiKey = false;
+    await _prefs?.setBool('aiConsentServerManaged', false);
+    await _prefs?.setBool('aiConsentCustomApiKey', false);
     notifyListeners();
   }
 }

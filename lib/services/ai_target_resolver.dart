@@ -42,16 +42,60 @@ class AiTargetResolver {
     '离散': ['离散数学'],
   };
 
-  /// 标准化课程名：去除空格、全半角括号里的罗马数字/等级后缀（如 `(A)`、`（二）`）和尾部“课/课程”。
-  static String normalizeName(String raw) {
+  static final RegExp _identitySuffixRx = RegExp(
+    r'[\(（]\s*([a-z0-9一二三四五六七八九十ⅠⅡⅢⅣ上中下]+)\s*[\)）]\s*$',
+    caseSensitive: false,
+  );
+
+  static const Map<String, String> _suffixCanonicalMap = {
+    '一': '1',
+    'Ⅰ': '1',
+    'i': '1',
+    '二': '2',
+    'Ⅱ': '2',
+    'ii': '2',
+    '三': '3',
+    'Ⅲ': '3',
+    'iii': '3',
+    '四': '4',
+    'Ⅳ': '4',
+    'iv': '4',
+    '五': '5',
+    '六': '6',
+    '七': '7',
+    '八': '8',
+    '九': '9',
+    '十': '10',
+  };
+
+  /// 提取课程名尾部的身份区分后缀（如 `(一)`、`(二)`、`(A)`、`（上）`），统一归一化为可比 token。
+  static String? extractIdentitySuffix(String raw) {
+    final trimmed = raw.trim().replaceAll(RegExp(r'(课程|课)$'), '').trim();
+    final match = _identitySuffixRx.firstMatch(trimmed);
+    if (match == null) return null;
+    final token = match.group(1)!.trim().toLowerCase();
+    return _suffixCanonicalMap[token] ?? token;
+  }
+
+  static String _normalizeBaseName(String raw) {
     var s = raw.trim().toLowerCase();
     s = s.replaceAll(RegExp(r'[\s\-_·•]+'), '');
+    s = s.replaceAll(RegExp(r'(课程|课)$'), '');
     s = s.replaceAll(
-      RegExp(r'[\(（][a-z0-9一二三四五六七八九十ⅠⅡⅢⅣ上中下]+[\)）]'),
+      RegExp(r'[\(（][a-z0-9一二三四五六七八九十ⅠⅡⅢⅣ上中下]+[\)）]$', caseSensitive: false),
       '',
     );
     s = s.replaceAll(RegExp(r'(课程|课)$'), '');
     return s;
+  }
+
+  /// 标准化课程名：去除空格与尾部“课/课程”，但**保留**身份区分后缀（如 `(一)` vs `(二)`、`(A)` vs `(B)`），
+  /// 避免不同分级/分期课程被错误折叠为同一键（修复 P1-16）。
+  static String normalizeName(String raw) {
+    final base = _normalizeBaseName(raw);
+    final suffix = extractIdentitySuffix(raw);
+    if (base.isEmpty) return '';
+    return suffix == null ? base : '$base($suffix)';
   }
 
   /// 计算单个拟议课程名对已有科目的匹配相似度（0.0 ~ 1.0）。
@@ -64,49 +108,81 @@ class AiTargetResolver {
     final pNorm = normalizeName(proposed);
     final eNorm = normalizeName(existing);
     if (pNorm.isEmpty || eNorm.isEmpty) return 0.0;
-    if (pNorm == eNorm) return 0.96;
+    if (pNorm == eNorm) return 0.98;
 
-    // 简称别名命中
-    final aliases = _abbreviationAliases[pNorm];
-    if (aliases != null) {
-      for (final full in aliases) {
-        final fullNorm = normalizeName(full);
-        if (eNorm == fullNorm) return 0.92;
-        if (eNorm.contains(fullNorm) || fullNorm.contains(eNorm)) return 0.86;
+    final pSuffix = extractIdentitySuffix(proposed);
+    final eSuffix = extractIdentitySuffix(existing);
+    final hasSuffixConflict =
+        pSuffix != null && eSuffix != null && pSuffix != eSuffix;
+
+    final pBase = _normalizeBaseName(proposed);
+    final eBase = _normalizeBaseName(existing);
+    if (pBase.isEmpty || eBase.isEmpty) return 0.0;
+
+    double baseScore;
+    if (pBase == eBase) {
+      baseScore = 0.92;
+    } else {
+      baseScore = 0.0;
+      // 简称别名命中
+      final aliases = _abbreviationAliases[pBase];
+      if (aliases != null) {
+        for (final full in aliases) {
+          final fullBase = _normalizeBaseName(full);
+          if (eBase == fullBase) {
+            baseScore = max(baseScore, 0.92);
+          } else if (eBase.contains(fullBase) || fullBase.contains(eBase)) {
+            baseScore = max(baseScore, 0.86);
+          }
+        }
+      }
+      // 反向简称（已有科目是简称，输入是全称）
+      final revAliases = _abbreviationAliases[eBase];
+      if (revAliases != null) {
+        for (final full in revAliases) {
+          final fullBase = _normalizeBaseName(full);
+          if (pBase == fullBase || pBase.contains(fullBase)) {
+            baseScore = max(baseScore, 0.86);
+          }
+        }
+      }
+
+      // 包含关系（如“数据结构” vs “数据结构与算法”）
+      if (baseScore == 0.0 && (eBase.contains(pBase) || pBase.contains(eBase))) {
+        final shorter = min(pBase.length, eBase.length);
+        final longer = max(pBase.length, eBase.length);
+        if (shorter >= 2) {
+          final ratio = shorter / longer;
+          baseScore = (0.62 + 0.30 * ratio).clamp(0.0, 0.91);
+        }
+      }
+
+      if (baseScore == 0.0) {
+        // 编辑距离与公共字符覆盖率
+        final dist = _levenshtein(pBase, eBase);
+        final maxLen = max(pBase.length, eBase.length);
+        final levScore = maxLen == 0 ? 0.0 : 1.0 - (dist / maxLen);
+        final pSet = pBase.runes.toSet();
+        final eSet = eBase.runes.toSet();
+        final overlap = pSet.intersection(eSet).length;
+        final jaccard = overlap / max(1, pSet.union(eSet).length);
+        baseScore = max(levScore, jaccard * 0.88);
       }
     }
-    // 反向简称（已有科目是简称，输入是全称）
-    final revAliases = _abbreviationAliases[eNorm];
-    if (revAliases != null) {
-      for (final full in revAliases) {
-        final fullNorm = normalizeName(full);
-        if (pNorm == fullNorm || pNorm.contains(fullNorm)) return 0.86;
-      }
+
+    // 双方均带有明确且冲突的身份后缀（如 (一) vs (二) 或 (A) vs (B)）时显著降分至候选阈值以下，
+    // 防止不同期次/分班的课程被误合并或误触发绑定（不带后缀的简称如「高数」不受影响，仍走歧义消歧）。
+    if (hasSuffixConflict) {
+      return min(baseScore * 0.40, 0.38);
     }
+    return baseScore;
+  }
 
-    // 包含关系（如“数据结构” vs “数据结构与算法”）
-    if (eNorm.contains(pNorm) || pNorm.contains(eNorm)) {
-      final shorter = min(pNorm.length, eNorm.length);
-      final longer = max(pNorm.length, eNorm.length);
-      if (shorter >= 2) {
-        final ratio = shorter / longer;
-        return (0.62 + 0.30 * ratio).clamp(0.0, 0.91);
-      }
-    }
-
-    // 编辑距离相似度
-    final dist = _levenshtein(pNorm, eNorm);
-    final maxLen = max(pNorm.length, eNorm.length);
-    if (maxLen == 0) return 0.0;
-    final levScore = 1.0 - (dist / maxLen);
-
-    // 公共字符覆盖率（处理顺序微调或略写）
-    final pSet = pNorm.runes.toSet();
-    final eSet = eNorm.runes.toSet();
-    final overlap = pSet.intersection(eSet).length;
-    final jaccard = overlap / max(1, pSet.union(eSet).length);
-
-    return max(levScore, jaccard * 0.88);
+  static String _normalizeTeacher(String raw) {
+    return raw
+        .trim()
+        .toLowerCase()
+        .replaceAll(RegExp(r'(教授|副教授|讲师|老师|博士|先生|女士|\s+)'), '');
   }
 
   /// 为单个课程名在当前学期 `existingSubjects` 中生成置信度与消歧建议。
@@ -119,13 +195,18 @@ class AiTargetResolver {
     required int fallbackColorValue,
   }) {
     final scored = <AiSubjectCandidate>[];
+    final pTeacherNorm = _normalizeTeacher(proposedTeacher);
     for (final subj in existingSubjects) {
       var score = computeSubjectSimilarity(proposedName, subj.name);
-      if (proposedTeacher.trim().isNotEmpty &&
-          subj.teacher.trim().isNotEmpty &&
-          (subj.teacher.contains(proposedTeacher.trim()) ||
-              proposedTeacher.trim().contains(subj.teacher))) {
-        score = min(1.0, score + 0.08);
+      final eTeacherNorm = _normalizeTeacher(subj.teacher);
+      if (pTeacherNorm.isNotEmpty && eTeacherNorm.isNotEmpty) {
+        if (eTeacherNorm.contains(pTeacherNorm) ||
+            pTeacherNorm.contains(eTeacherNorm)) {
+          score = min(1.0, score + 0.08);
+        } else {
+          // 教师明确冲突时扣分，避免将不同任课教师的同名课静默自动合并（P1-16）
+          score = max(0.0, score - 0.22);
+        }
       }
       if (score >= 0.40) {
         scored.add(
@@ -260,8 +341,8 @@ class AiTargetResolver {
       }
 
       // 与现有排课检查时间冲突（跳过调课拆分时的原槽位）
+      final conflictNames = <String>{};
       if (plan.targetSemesterMode == AiTargetSemesterMode.activeSemester) {
-        final conflictNames = <String>{};
         for (final existing in existingCourses) {
           if (existing.id == slot.splitOriginalSlotId) continue;
           if (existing.day != slot.day) continue;
@@ -278,14 +359,45 @@ class AiTargetResolver {
             );
           }
         }
-        if (conflictNames.isNotEmpty) {
-          slot.conflictWarning = '与现有排课冲突：${conflictNames.join('、')}';
-        }
+      }
+      if (conflictNames.isNotEmpty) {
+        slot.conflictWarning = '与现有排课冲突：${conflictNames.join('、')}';
       }
     }
 
-    // 3. 校验 DDL / 考试 + ±24h 重复检测
-    for (final item in plan.taskEvents) {
+    // 2b. 计划内部两两排课时间冲突检测（P1-16）
+    for (var i = 0; i < plan.scheduleSlots.length; i++) {
+      final a = plan.scheduleSlots[i];
+      if (!a.isValid) continue;
+      for (var j = i + 1; j < plan.scheduleSlots.length; j++) {
+        final b = plan.scheduleSlots[j];
+        if (!b.isValid || a.day != b.day) continue;
+        final periodOverlap =
+            a.startPeriod <= b.endPeriod && a.endPeriod >= b.startPeriod;
+        if (!periodOverlap) continue;
+        final overlapWeeks = a.activeWeeks
+            .where((w) => b.activeWeeks.contains(w))
+            .toList();
+        if (overlapWeeks.isEmpty) continue;
+        final weekTag = '第${overlapWeeks.take(3).join(',')}周';
+        final msgForA = '与本批次「${b.subjectName}」($weekTag)冲突';
+        final msgForB = '与本批次「${a.subjectName}」($weekTag)冲突';
+        a.conflictWarning = a.conflictWarning == null
+            ? msgForA
+            : '${a.conflictWarning}；$msgForA';
+        b.conflictWarning = b.conflictWarning == null
+            ? msgForB
+            : '${b.conflictWarning}；$msgForB';
+      }
+    }
+
+    // 3. 校验 DDL / 考试 + ±24h 与已有及本批次内部重复检测
+    for (var i = 0; i < plan.taskEvents.length; i++) {
+      final item = plan.taskEvents[i];
+      if (!item.isValid) {
+        item.selected = false;
+        continue;
+      }
       final t = item.event;
       if (t.title.trim().isEmpty) {
         item.validationWarning = '任务标题不能为空';
@@ -310,6 +422,23 @@ class AiTargetResolver {
           break;
         }
       }
+
+      // 计划内部两两重复检测
+      if (!item.isPossibleDuplicate) {
+        for (var prevIdx = 0; prevIdx < i; prevIdx++) {
+          final prev = plan.taskEvents[prevIdx];
+          if (!prev.isValid) continue;
+          final hoursDiff = t.dueAt.difference(prev.event.dueAt).inHours.abs();
+          if (hoursDiff > 24) continue;
+          final sim = computeSubjectSimilarity(t.title, prev.event.title);
+          if (sim >= 0.72) {
+            item.isPossibleDuplicate = true;
+            item.duplicateReason = '与本批次「${prev.event.title}」重复（±24h）';
+            item.selected = false;
+            break;
+          }
+        }
+      }
     }
 
     // 4. 校验 Markdown 速记
@@ -323,19 +452,52 @@ class AiTargetResolver {
       }
     }
 
-    // 5. 校验题目
+    // 5. 严格校验题目（客观题答案必须在选项键集合中、判断题答案严格为 T/F，修复 P1-16）
     for (final item in plan.quizQuestions) {
       final q = item.question;
-      if (q.stem.trim().isEmpty || q.answer.trim().isEmpty) {
-        item.validationWarning = '题干或参考答案缺失';
-        item.selected = false;
-      } else if ((q.kind == QuizQuestionKind.single ||
-              q.kind == QuizQuestionKind.multi) &&
-          q.options.length < 2) {
-        item.validationWarning = '客观题缺少有效选项';
+      final warning = validateQuizQuestion(q);
+      if (warning != null) {
+        item.validationWarning = warning;
         item.selected = false;
       }
     }
+  }
+
+  /// 校验单道题目的结构与答案一致性，合法返回 null，非法返回错误原因。
+  static String? validateQuizQuestion(QuizQuestion q) {
+    final stem = q.stem.trim();
+    final answer = q.answer.trim();
+    if (stem.isEmpty || answer.isEmpty) {
+      return '题干或参考答案缺失';
+    }
+    if (q.kind == QuizQuestionKind.judge) {
+      final upper = answer.toUpperCase();
+      if (upper != 'T' && upper != 'F') {
+        return '判断题答案必须为 T 或 F';
+      }
+      return null;
+    }
+    if (q.kind == QuizQuestionKind.single || q.kind == QuizQuestionKind.multi) {
+      if (q.options.length < 2) {
+        return '客观题缺少有效选项（至少需要 2 个选项）';
+      }
+      final optionKeys = q.options.keys.map((k) => k.trim().toUpperCase()).toSet();
+      final letters = RegExp(r'[A-Z]')
+          .allMatches(answer.toUpperCase())
+          .map((m) => m.group(0)!)
+          .toSet();
+      if (letters.isEmpty) {
+        return '客观题答案缺少有效选项字母';
+      }
+      if (q.kind == QuizQuestionKind.single && letters.length != 1) {
+        return '单选题只能包含 1 个答案字母';
+      }
+      final invalidLetters = letters.where((l) => !optionKeys.contains(l)).toList();
+      if (invalidLetters.isNotEmpty) {
+        return '答案选项 ${invalidLetters.join(',')} 不存在于候选选项中';
+      }
+    }
+    return null;
   }
 
   /// 为新科目挑选与当前学期已有科目尽量不重复的预设颜色。

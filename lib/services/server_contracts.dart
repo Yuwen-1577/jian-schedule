@@ -39,32 +39,96 @@ abstract class AuthGateway {
   Future<void> signOut();
 }
 
+/// 单表增量拉取键集游标（按 `(updated_at, id)` 稳定翻页，避免同毫秒记录被 `gt` 遗漏或跨表游标跳行）。
+@immutable
+class TableSyncCursor {
+  const TableSyncCursor({
+    required this.updatedAtIso,
+    this.lastId = '',
+  });
+
+  final String updatedAtIso;
+  final String lastId;
+
+  Map<String, dynamic> toJson() => {
+    'updatedAtIso': updatedAtIso,
+    'lastId': lastId,
+  };
+
+  factory TableSyncCursor.fromJson(Map<String, dynamic> json) {
+    return TableSyncCursor(
+      updatedAtIso: (json['updatedAtIso'] ?? '').toString(),
+      lastId: (json['lastId'] ?? '').toString(),
+    );
+  }
+}
+
+/// 单行条件推送 ACK（用于按 `id + expectedLocalUpdatedAt` 防吞掉并发编辑，并回写服务端权威时间戳）。
+@immutable
+class SyncRowAck {
+  const SyncRowAck({
+    required this.id,
+    required this.expectedLocalUpdatedAt,
+    this.serverUpdatedAt,
+    this.conflictStale = false,
+  });
+
+  final String id;
+  final String expectedLocalUpdatedAt;
+  final String? serverUpdatedAt;
+  final bool conflictStale;
+}
+
+/// 批量推送结果（按表分组返回已应用 ACK 与因远端较新而拒写的冲突行 ID）。
+class RemoteSyncPushResult {
+  const RemoteSyncPushResult({
+    required this.acksByTable,
+    this.conflictIdsByTable = const {},
+  });
+
+  final Map<String, List<SyncRowAck>> acksByTable;
+  final Map<String, List<String>> conflictIdsByTable;
+
+  int get appliedCount => acksByTable.values.fold<int>(
+    0,
+    (sum, rows) => sum + rows.where((r) => !r.conflictStale).length,
+  );
+
+  bool get hasConflicts =>
+      conflictIdsByTable.values.any((ids) => ids.isNotEmpty);
+}
+
 /// 云端增量同步传输结果。
 class RemoteSyncPullResult {
   const RemoteSyncPullResult({
     required this.tables,
-    required this.serverCursor,
+    this.serverCursor,
+    this.tableCursors = const {},
   });
 
   /// 按 `WorkspaceDatabaseSchema.syncableTables` 表名分组的服务端行记录。
   final Map<String, List<Map<String, dynamic>>> tables;
 
-  /// 本次拉取对应的服务端最新时间游标（ISO-8601 UTC），供下次增量拉取使用。
-  final DateTime serverCursor;
+  /// 兼容旧调用方的全局最新服务端时间游标（仅来自服务端返回行，不再伪造本机时间）。
+  final DateTime? serverCursor;
+
+  /// 各表独立的 `(updated_at, id)` 键集游标。
+  final Map<String, TableSyncCursor> tableCursors;
 }
 
 /// 双向增量同步网关契约（Local-First 本地 SQLite <-> 远端服务器/Supabase）。
 abstract class RemoteSyncGateway {
-  /// 将本地脏变更按父→子外键顺序推送至远端，返回已确认落库的各表 ID 列表。
-  Future<Map<String, List<String>>> pushChanges({
+  /// 将本地脏变更按父→子外键顺序条件推送至远端，返回已确认落库的各表行 ACK 与冲突列表。
+  Future<RemoteSyncPushResult> pushChanges({
     required AuthSession session,
     required SyncChangeSet changeSet,
   });
 
-  /// 拉取自 `since` 之后（含软删除墓碑）的全部远端增量变更。
+  /// 按 `(updated_at, id)` 键集分页拉取远端全部增量变更（含软删除墓碑）。
   Future<RemoteSyncPullResult> pullChanges({
     required AuthSession session,
     DateTime? since,
+    Map<String, TableSyncCursor>? tableCursors,
   });
 }
 

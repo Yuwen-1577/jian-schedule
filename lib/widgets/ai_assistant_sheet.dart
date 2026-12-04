@@ -22,6 +22,7 @@ import '../services/server_contracts.dart';
 import '../theme/app_theme.dart';
 import '../theme/responsive.dart';
 import '../utils/constants.dart';
+import 'ai_consent_dialog.dart';
 import 'app_toast.dart';
 import 'desktop_window_bar.dart';
 
@@ -38,6 +39,7 @@ class AiAssistantSheet extends StatefulWidget {
     this.onOpenSubject,
     this.gatewayOverride,
     this.dbOverride,
+    this.forceConsentCheck = false,
   });
 
   final List<String> initialFilePaths;
@@ -47,6 +49,9 @@ class AiAssistantSheet extends StatefulWidget {
   final ValueChanged<String>? onOpenSubject;
   final AiGateway? gatewayOverride;
   final DatabaseService? dbOverride;
+
+  /// 测试用：即使传入 `gatewayOverride`，也强制触发首次外发隐私确认弹窗（P1-20）。
+  final bool forceConsentCheck;
 
   /// 标记工作台当前是否已打开，避免窗口拖放事件重复弹出多个 Dialog。
   static bool isOpen = false;
@@ -60,6 +65,7 @@ class AiAssistantSheet extends StatefulWidget {
     ValueChanged<String>? onOpenSubject,
     AiGateway? gatewayOverride,
     DatabaseService? dbOverride,
+    bool forceConsentCheck = false,
   }) async {
     final rootContext = context;
     final wide = isDesktopLayout(MediaQuery.sizeOf(context).width);
@@ -71,6 +77,7 @@ class AiAssistantSheet extends StatefulWidget {
       onOpenSubject: onOpenSubject,
       gatewayOverride: gatewayOverride,
       dbOverride: dbOverride,
+      forceConsentCheck: forceConsentCheck,
     );
 
     isOpen = true;
@@ -350,6 +357,27 @@ class _AiAssistantSheetState extends State<AiAssistantSheet> {
     }
   }
 
+  Future<bool> _confirmAiDataConsentIfNeeded(
+    SettingsProvider settings,
+    AiRouteMode routeMode,
+  ) async {
+    final shouldCheck =
+        widget.gatewayOverride == null || widget.forceConsentCheck;
+    if (!shouldCheck) return true;
+
+    final shareContext = settings.aiShareWorkspaceContext;
+    final scope = shareContext
+        ? '本次输入的指令文本、手动添加的文档正文/图片，以及当前学期课程名、排课槽位、未完成 DDL 与错题本摘要（用于精准消歧与调课匹配）。'
+        : '隐私精简模式：仅包含本次输入的指令文本与手动添加的文档正文/图片，不附带已有课表、DDL 或错题本记录。';
+
+    return AiConsentDialog.ensureConsented(
+      context,
+      settings: settings,
+      routeMode: routeMode,
+      dataScopeSummary: scope,
+    );
+  }
+
   Future<void> _startAnalyze() async {
     final usable = _attachments.where((a) => a.hasUsableContent).toList();
     final prompt = _promptCtrl.text.trim();
@@ -364,6 +392,7 @@ class _AiAssistantSheetState extends State<AiAssistantSheet> {
     final settings = context.read<SettingsProvider>();
     final cloud = _tryReadCloud();
     final AiGateway gateway;
+    final routeMode = settings.aiRouteMode;
 
     if (widget.gatewayOverride != null) {
       gateway = widget.gatewayOverride!;
@@ -382,6 +411,10 @@ class _AiAssistantSheetState extends State<AiAssistantSheet> {
       }
       gateway = UnifiedAiGateway(config: config);
     }
+
+    // P1-20：首次通过当前 AI 路由外发数据前，向用户明确披露接收方与数据范围并获取同意
+    final consented = await _confirmAiDataConsentIfNeeded(settings, routeMode);
+    if (!consented || !mounted) return;
 
     final schedule = context.read<ScheduleProvider>();
     final workspace = context.read<WorkspaceProvider>();
@@ -420,6 +453,7 @@ class _AiAssistantSheetState extends State<AiAssistantSheet> {
           workflowHint: _selectedWorkflow,
           generateQuizzes: _generateQuizzes,
           quizCount: _quizCount,
+          includeWorkspaceContext: settings.aiShareWorkspaceContext,
         ),
         context: contextSnapshot,
         cancelToken: token,
@@ -1026,6 +1060,77 @@ class _AiAssistantSheetState extends State<AiAssistantSheet> {
                 ],
               ],
             ),
+          ),
+          const SizedBox(height: 10),
+
+          // P1-20：AI 数据外发透明告知与上下文精简开关
+          Consumer<SettingsProvider>(
+            builder: (context, settings, _) {
+              return Container(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 12,
+                  vertical: 8,
+                ),
+                decoration: BoxDecoration(
+                  color: wsColors.sidebarBg.withValues(alpha: 0.45),
+                  borderRadius: BorderRadius.circular(8),
+                  border: Border.all(
+                    color: wsColors.subtleBorder,
+                    width: 0.75,
+                  ),
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        Icon(
+                          Icons.shield_outlined,
+                          size: 15,
+                          color: cs.onSurfaceVariant,
+                        ),
+                        const SizedBox(width: 6),
+                        Expanded(
+                          child: Text(
+                            '发送至：${settings.describeAiRecipient()}',
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              color: cs.onSurfaceVariant,
+                            ),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 4),
+                    Row(
+                      children: [
+                        SizedBox(
+                          height: 24,
+                          width: 24,
+                          child: Checkbox(
+                            value: settings.aiShareWorkspaceContext,
+                            onChanged: (v) =>
+                                settings.setAiShareWorkspaceContext(v ?? true),
+                          ),
+                        ),
+                        const SizedBox(width: 6),
+                        Expanded(
+                          child: Text(
+                            '附带当前学期课表、未完成 DDL 与错题本上下文（关闭后仅发送上方指令与附件）',
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              color: cs.onSurfaceVariant,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              );
+            },
           ),
         ],
       ),

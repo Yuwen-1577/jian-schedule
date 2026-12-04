@@ -364,6 +364,42 @@ class _OcrConfigSectionState extends State<OcrConfigSection> {
                 ),
               ],
               const Divider(height: 1),
+              SwitchListTile(
+                secondary: const Icon(Icons.shield_outlined),
+                title: const Text('AI 请求附带课表与错题上下文'),
+                subtitle: Text(
+                  settings.aiShareWorkspaceContext
+                      ? '将当前学期课程、排课槽位、待办与错题摘要发送至 ${settings.describeAiRecipient()} 以提升消歧精度'
+                      : '已开启隐私精简：仅发送用户显式输入的文本与附件',
+                  style: const TextStyle(fontSize: 12),
+                ),
+                value: settings.aiShareWorkspaceContext,
+                onChanged: settings.setAiShareWorkspaceContext,
+              ),
+              const Divider(height: 1),
+              ListTile(
+                leading: const Icon(Icons.privacy_tip_outlined),
+                title: const Text('AI 数据外发授权状态'),
+                subtitle: Text(
+                  settings.hasAiDataConsentFor(settings.aiRouteMode)
+                      ? '当前模式已授权外发（可随时重置，下次调用将重新确认）'
+                      : '当前模式尚未授权（首次调用前会弹窗告知接收方与数据范围）',
+                  style: const TextStyle(fontSize: 12),
+                ),
+                trailing: TextButton(
+                  onPressed: (settings.aiConsentServerManaged ||
+                          settings.aiConsentCustomApiKey)
+                      ? () async {
+                          await settings.resetAiDataConsents();
+                          if (context.mounted) {
+                            AppToast.show(context, '已重置 AI 数据外发授权');
+                          }
+                        }
+                      : null,
+                  child: const Text('重置'),
+                ),
+              ),
+              const Divider(height: 1),
               ListTile(
                 leading: _testingAi
                     ? const SizedBox(

@@ -81,22 +81,30 @@ class SyncMetadata {
   }
 
   SyncMetadata markDirty({String? ownerId, DateTime? clock}) {
+    final now = (clock ?? DateTime.now()).toUtc();
+    // 未显式注入时钟时保证单调不回退，避免慢时钟设备编辑已同步记录后被服务端误判 conflict_stale
+    final nextUpdated = clock == null && !now.isAfter(updatedAt)
+        ? updatedAt.add(const Duration(milliseconds: 1))
+        : now;
     return SyncMetadata(
       ownerId: ownerId ?? this.ownerId,
       createdAt: createdAt,
-      updatedAt: (clock ?? DateTime.now()).toUtc(),
+      updatedAt: nextUpdated,
       deletedAt: deletedAt,
       syncStatus: SyncStatus.dirty,
     );
   }
 
   SyncMetadata markDeleted({DateTime? clock}) {
-    final ts = (clock ?? DateTime.now()).toUtc();
+    final now = (clock ?? DateTime.now()).toUtc();
+    final nextUpdated = clock == null && !now.isAfter(updatedAt)
+        ? updatedAt.add(const Duration(milliseconds: 1))
+        : now;
     return SyncMetadata(
       ownerId: ownerId,
       createdAt: createdAt,
-      updatedAt: ts,
-      deletedAt: ts,
+      updatedAt: nextUpdated,
+      deletedAt: nextUpdated,
       syncStatus: SyncStatus.dirty,
     );
   }

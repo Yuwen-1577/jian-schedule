@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import '../models/time_slot.dart';
 import '../providers/schedule_provider.dart';
+import '../services/schedule_data_validator.dart';
 import '../utils/time_utils.dart';
 
 class TimeSettingPage extends StatefulWidget {
@@ -13,6 +14,7 @@ class TimeSettingPage extends StatefulWidget {
 
 class _TimeSettingPageState extends State<TimeSettingPage> {
   late List<TimeSlot> _slots;
+  late String _boundSetId;
   bool _saving = false;
 
   List<TimeSlot> _copySlots(Iterable<TimeSlot> slots) {
@@ -31,6 +33,7 @@ class _TimeSettingPageState extends State<TimeSettingPage> {
   void initState() {
     super.initState();
     final provider = context.read<ScheduleProvider>();
+    _boundSetId = provider.activeSetId;
     _slots = _copySlots(provider.timeSlots);
   }
 
@@ -130,10 +133,16 @@ class _TimeSettingPageState extends State<TimeSettingPage> {
     setState(() => _saving = true);
     final provider = context.read<ScheduleProvider>();
     try {
-      await provider.saveTimeSlots(_slots);
+      await provider.saveTimeSlots(_slots, semesterId: _boundSetId);
       if (!mounted) return;
       setState(() => _saving = false);
       Navigator.pop(context);
+    } on ScheduleDataValidationException catch (e) {
+      if (!mounted) return;
+      setState(() => _saving = false);
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text(e.message)));
     } catch (e) {
       if (!mounted) return;
       setState(() => _saving = false);

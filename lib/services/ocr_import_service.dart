@@ -3,12 +3,12 @@ import 'dart:io';
 import 'dart:math';
 
 import 'package:http/http.dart' as http;
-import 'package:path/path.dart' as path;
 import 'package:uuid/uuid.dart';
 
 import '../models/course.dart';
 import '../utils/constants.dart';
 import 'ai_gateway_service.dart';
+import 'document_extract_service.dart';
 import 'schedule_data_validator.dart';
 import 'server_contracts.dart';
 
@@ -66,7 +66,19 @@ class OcrImportService {
     }
 
     final bytes = await imageFile.readAsBytes();
-    final mimeType = _mimeTypeForPath(imagePath);
+    final inspection = DocumentExtractService.inspectImageBytes(bytes);
+    if (inspection == null) {
+      throw const AiGatewayException('所选文件不是有效的图片格式（文件头校验失败）');
+    }
+    if (inspection.width > DocumentExtractService.maxImageDimension ||
+        inspection.height > DocumentExtractService.maxImageDimension ||
+        inspection.width * inspection.height >
+            DocumentExtractService.maxImagePixels) {
+      throw AiGatewayException(
+        '图片分辨率过大（${inspection.width}×${inspection.height}），请缩放后重试',
+      );
+    }
+    final mimeType = inspection.mimeType;
 
     final rawContent = await gateway.complete(
       systemPrompt: _systemPrompt,
@@ -118,15 +130,5 @@ class OcrImportService {
       timeout: timeout,
     );
     return parseImageWithGateway(imagePath: imagePath, gateway: gateway);
-  }
-
-  static String _mimeTypeForPath(String imagePath) {
-    return switch (path.extension(imagePath).toLowerCase()) {
-      '.png' => 'image/png',
-      '.webp' => 'image/webp',
-      '.gif' => 'image/gif',
-      '.bmp' => 'image/bmp',
-      _ => 'image/jpeg',
-    };
   }
 }

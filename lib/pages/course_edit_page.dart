@@ -90,6 +90,7 @@ class _CourseEditBottomSheetState extends State<CourseEditBottomSheet> {
   int? _reminderDropdownValue;
   bool _submitting = false;
   bool _allowPop = false;
+  bool _boundsNormalized = false;
   String? _weeksError;
   late String _initialSnapshot;
 
@@ -115,6 +116,21 @@ class _CourseEditBottomSheetState extends State<CourseEditBottomSheet> {
         ? reminder
         : null;
     _initialSnapshot = _formSnapshot();
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (!_boundsNormalized) {
+      _boundsNormalized = true;
+      final maxPeriods = context.read<ScheduleProvider>().timeSlots.length;
+      if (maxPeriods > 0) {
+        _startPeriod = _startPeriod.clamp(1, maxPeriods);
+        final maxDur = (maxPeriods - _startPeriod + 1).clamp(1, maxPeriods);
+        _duration = _duration.clamp(1, maxDur);
+        _initialSnapshot = _formSnapshot();
+      }
+    }
   }
 
   @override
@@ -428,14 +444,21 @@ class _CourseEditBottomSheetState extends State<CourseEditBottomSheet> {
       return;
     }
     final provider = context.read<ScheduleProvider>();
+    final maxPeriods = provider.timeSlots.length;
+    final safeStart = maxPeriods > 0
+        ? _startPeriod.clamp(1, maxPeriods)
+        : _startPeriod;
+    final safeDur = maxPeriods > 0
+        ? _duration.clamp(1, (maxPeriods - safeStart + 1).clamp(1, maxPeriods))
+        : _duration;
     final course = Course(
       id: widget.initialCourse?.id ?? const Uuid().v4(),
       name: _nameCtrl.text.trim(),
       room: _roomCtrl.text.trim(),
       teacher: _teacherCtrl.text.trim(),
-      day: _day,
-      startPeriod: _startPeriod,
-      duration: _duration,
+      day: _day.clamp(1, 7),
+      startPeriod: safeStart,
+      duration: safeDur,
       activeWeeks: _activeWeeks,
       colorValue: _colorValue,
       note: widget.initialCourse?.note ?? '',

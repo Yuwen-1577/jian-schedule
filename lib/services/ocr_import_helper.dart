@@ -5,6 +5,7 @@ import 'package:provider/provider.dart';
 import '../providers/cloud_sync_provider.dart';
 import '../providers/schedule_provider.dart';
 import '../providers/settings_provider.dart';
+import '../widgets/ai_consent_dialog.dart';
 import '../widgets/app_toast.dart';
 import 'ai_gateway_service.dart';
 import 'ocr_import_service.dart';
@@ -44,6 +45,14 @@ class OcrImportHelper {
 
       final filePath = result.files.first.path;
       if (filePath == null || !context.mounted) return;
+
+      final consented = await AiConsentDialog.ensureConsented(
+        context,
+        settings: settings,
+        routeMode: gatewayConfig.routeMode,
+        dataScopeSummary: '你本次手动选择的课表截图图像（仅用于识别课程网格结构）。',
+      );
+      if (!consented || !context.mounted) return;
 
       showDialog<void>(
         context: context,

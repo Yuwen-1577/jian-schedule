@@ -175,6 +175,9 @@ $truncatedMaterial
             upper == '错误' ||
             upper == 'F') {
           answer = 'F';
+        } else {
+          // 判断题答案无法归一化为 T/F 时直接丢弃，防止生成不可作答脏题（P1-16）
+          continue;
         }
       } else if (kind == QuizQuestionKind.single ||
           kind == QuizQuestionKind.multi) {
@@ -182,6 +185,7 @@ $truncatedMaterial
           // 没给选项时安全降级为闪卡，避免渲染空白选项
           kind = QuizQuestionKind.flashcard;
         } else {
+          if (options.length < 2) continue;
           final letters = RegExp(r'[A-Z]')
               .allMatches(answer.toUpperCase())
               .map((m) => m.group(0)!)
@@ -189,6 +193,8 @@ $truncatedMaterial
               .toList()
             ..sort();
           if (letters.isEmpty) continue;
+          // 强校验：每个答案字母必须存在于候选 options 键集合内（P1-16）
+          if (letters.any((l) => !options.containsKey(l))) continue;
           answer = letters.join();
           if (letters.length > 1) kind = QuizQuestionKind.multi;
         }

@@ -1,10 +1,13 @@
+import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:uuid/uuid.dart';
 
 import '../models/workspace/workspace_models.dart';
 import '../services/database_service.dart';
+import '../services/notification_service.dart';
 
 /// 课程聚合摘要：在「课程中心」与「课表详情直达条」中一次性呈现学习全景。
 class SubjectSummary {
@@ -27,12 +30,20 @@ class SubjectSummary {
 
 /// 工作台核心状态层：以当前活跃学期为作用域，管理课程实体、DDL/考试、Markdown 笔记与课程题库。
 class WorkspaceProvider extends ChangeNotifier {
-  WorkspaceProvider({DatabaseService? db}) : _db = db ?? DatabaseService();
+  WorkspaceProvider({
+    DatabaseService? db,
+    Future<void> Function(List<TaskEvent> tasks)? onScheduleTaskReminders,
+  }) : _db = db ?? DatabaseService(),
+       _onScheduleTaskReminders = onScheduleTaskReminders;
 
   final DatabaseService _db;
+  final Future<void> Function(List<TaskEvent> tasks)? _onScheduleTaskReminders;
 
   String _semesterId = '';
   int _lastScheduleRevision = -1;
+  int _refreshGeneration = 0;
+  final Map<String, int> _detailGenerationBySubject = {};
+  String? _lastScheduledTaskSignature;
   bool _loading = false;
   bool _disposed = false;
   String? _selectedSubjectId;
@@ -132,19 +143,29 @@ class WorkspaceProvider extends ChangeNotifier {
   }
 
   Future<void> refresh() async {
-    if (_semesterId.isEmpty || _disposed) return;
+    final targetSemId = _semesterId;
+    if (targetSemId.isEmpty || _disposed) return;
+    final gen = ++_refreshGeneration;
     _loading = true;
     _safeNotify();
 
     try {
-      final rawSubjects = await _db.getSubjectsBySemester(_semesterId);
-      if (_disposed) return;
-      final statsMap = await _db.getSubjectStatsBySemester(_semesterId);
-      if (_disposed) return;
-      final tasks = await _db.getTaskEvents(semesterId: _semesterId);
-      if (_disposed) return;
-      final semesterNotes = await _db.getNotesBySemester(_semesterId);
-      if (_disposed) return;
+      final rawSubjects = await _db.getSubjectsBySemester(targetSemId);
+      if (_disposed || gen != _refreshGeneration || _semesterId != targetSemId) {
+        return;
+      }
+      final statsMap = await _db.getSubjectStatsBySemester(targetSemId);
+      if (_disposed || gen != _refreshGeneration || _semesterId != targetSemId) {
+        return;
+      }
+      final tasks = await _db.getTaskEvents(semesterId: targetSemId);
+      if (_disposed || gen != _refreshGeneration || _semesterId != targetSemId) {
+        return;
+      }
+      final semesterNotes = await _db.getNotesBySemester(targetSemId);
+      if (_disposed || gen != _refreshGeneration || _semesterId != targetSemId) {
+        return;
+      }
 
       _subjects = rawSubjects.map((subject) {
         final stats = statsMap[subject.id] ?? const <String, int>{};
@@ -171,10 +192,58 @@ class WorkspaceProvider extends ChangeNotifier {
       if (_selectedSubjectId != null) {
         await loadSubjectDetail(_selectedSubjectId!, notify: false);
       }
+
+      // 统一协调当前学期的 DDL / 考试本地提醒（覆盖手动增删改完成、切学期、云合并与导入，修复 P1-12）
+      if (!_disposed && gen == _refreshGeneration && _semesterId == targetSemId) {
+        await reconcileTaskReminders();
+      }
     } finally {
-      _loading = false;
-      _safeNotify();
+      if (!_disposed && gen == _refreshGeneration) {
+        _loading = false;
+        _safeNotify();
+      }
     }
+  }
+
+  /// 统一重算并同步当前学期未完成 DDL / 考试的本地提醒（变更完成/删除/改期/切换学期均会自动撤销旧提醒并重建）。
+  Future<void> reconcileTaskReminders({bool force = false}) async {
+    if (_disposed) return;
+    final signature = _computeTaskReminderSignature(_semesterId, _tasks);
+    if (!force && signature == _lastScheduledTaskSignature) return;
+    _lastScheduledTaskSignature = signature;
+
+    final customScheduler = _onScheduleTaskReminders;
+    if (customScheduler != null) {
+      await customScheduler(List<TaskEvent>.unmodifiable(_tasks));
+      return;
+    }
+    if (!NotificationService.isSupportedPlatform ||
+        Platform.environment.containsKey('FLUTTER_TEST')) {
+      return;
+    }
+    try {
+      await NotificationService().scheduleTaskReminders(
+        tasks: _tasks,
+        maxPendingNotifications: NotificationService.defaultTaskPendingLimit,
+      );
+    } catch (e) {
+      debugPrint('DDL/考试提醒同步失败: $e');
+    }
+  }
+
+  static String _computeTaskReminderSignature(
+    String semesterId,
+    List<TaskEvent> tasks,
+  ) {
+    final parts = tasks
+        .map(
+          (t) =>
+              '${t.id}|${t.isDone}|${t.dueAt.toUtc().millisecondsSinceEpoch}|'
+              '${t.reminderMinutesBefore}|${t.title}|${t.location}|${t.note}',
+        )
+        .toList()
+      ..sort();
+    return '$semesterId::${parts.join(';;')}';
   }
 
   void selectSubject(String? subjectId) {
@@ -191,13 +260,15 @@ class WorkspaceProvider extends ChangeNotifier {
     bool notify = true,
   }) async {
     if (_disposed) return;
+    final detailGen = (_detailGenerationBySubject[subjectId] ?? 0) + 1;
+    _detailGenerationBySubject[subjectId] = detailGen;
     final results = await Future.wait([
       _db.getScheduleSlotsBySubject(subjectId),
       _db.getNotesBySubject(subjectId),
       _db.getQuizQuestionsBySubject(subjectId),
       _db.getQuizQuestionsBySubject(subjectId, wrongOnly: true),
     ]);
-    if (_disposed) return;
+    if (_disposed || _detailGenerationBySubject[subjectId] != detailGen) return;
     _slotsCache[subjectId] = results[0] as List<ScheduleSlot>;
     _notesCache[subjectId] = results[1] as List<CourseNote>;
     _quizCache[subjectId] = results[2] as List<QuizQuestion>;
@@ -213,15 +284,18 @@ class WorkspaceProvider extends ChangeNotifier {
     int colorValue = 0xFFC6613F,
     String note = '',
   }) async {
+    final targetSemId = _semesterId;
     final subject = Subject(
-      semesterId: _semesterId,
+      semesterId: targetSemId,
       name: name.trim(),
       teacher: teacher.trim(),
       colorValue: colorValue,
       note: note.trim(),
     );
     await _db.upsertSubject(subject);
-    _selectedSubjectId = subject.id;
+    if (_semesterId == targetSemId) {
+      _selectedSubjectId = subject.id;
+    }
     await refresh();
     return subject;
   }

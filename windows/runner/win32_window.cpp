@@ -40,11 +40,25 @@ constexpr const wchar_t kWindowPlacementRegKey[] =
 static int g_active_window_count = 0;
 
 using EnableNonClientDpiScaling = BOOL __stdcall(HWND hwnd);
+using GetSystemMetricsForDpiFn = int __stdcall(int nIndex, UINT dpi);
 
 // Scale helper to convert logical scaler values to physical using passed in
 // scale factor
 int Scale(int source, double scale_factor) {
   return static_cast<int>(source * scale_factor);
+}
+
+int GetSystemMetricsForDpiSafe(int index, UINT dpi) {
+  static const auto fn = []() -> GetSystemMetricsForDpiFn* {
+    HMODULE user32 = ::GetModuleHandleA("User32.dll");
+    if (!user32) return nullptr;
+    return reinterpret_cast<GetSystemMetricsForDpiFn*>(
+        ::GetProcAddress(user32, "GetSystemMetricsForDpi"));
+  }();
+  if (fn != nullptr && dpi > 0) {
+    return fn(index, dpi);
+  }
+  return ::GetSystemMetrics(index);
 }
 
 // Dynamically loads the |EnableNonClientDpiScaling| from the User32 module.
@@ -241,15 +255,25 @@ bool Win32Window::LoadSavedWindowPlacement(RECT* out_rect,
   RegCloseKey(key);
   if (!ok) return false;
 
-  const LONG left = static_cast<LONG>(static_cast<int32_t>(left_raw));
-  const LONG top = static_cast<LONG>(static_cast<int32_t>(top_raw));
-  const LONG width = static_cast<LONG>(width_raw);
-  const LONG height = static_cast<LONG>(height_raw);
-  if (width < 380 || height < 540 || width > 7680 || height > 4320) {
+  const int64_t left64 = static_cast<int32_t>(left_raw);
+  const int64_t top64 = static_cast<int32_t>(top_raw);
+  const int64_t width64 = static_cast<uint32_t>(width_raw);
+  const int64_t height64 = static_cast<uint32_t>(height_raw);
+  if (width64 < 380 || height64 < 540 || width64 > 7680 || height64 > 4320 ||
+      left64 < -32768 || left64 > 32768 || top64 < -32768 || top64 > 32768) {
     return false;
   }
 
-  RECT candidate{left, top, left + width, top + height};
+  const LONG left = static_cast<LONG>(left64);
+  const LONG top = static_cast<LONG>(top64);
+  const LONG width = static_cast<LONG>(width64);
+  const LONG height = static_cast<LONG>(height64);
+  RECT candidate{
+      left,
+      top,
+      static_cast<LONG>(left64 + width64),
+      static_cast<LONG>(top64 + height64),
+  };
   HMONITOR monitor = MonitorFromRect(&candidate, MONITOR_DEFAULTTONULL);
   if (!monitor) {
     return false;
@@ -344,10 +368,13 @@ Win32Window::MessageHandler(HWND hwnd,
           }
         } else {
           // Keep native left/right/bottom resize borders while removing top caption.
-          const int border_x = GetSystemMetrics(SM_CXFRAME) +
-                               GetSystemMetrics(SM_CXPADDEDBORDER);
-          const int border_y = GetSystemMetrics(SM_CYFRAME) +
-                               GetSystemMetrics(SM_CXPADDEDBORDER);
+          HMONITOR monitor =
+              MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+          const UINT dpi = FlutterDesktopGetDpiForMonitor(monitor);
+          const int border_x = GetSystemMetricsForDpiSafe(SM_CXFRAME, dpi) +
+                               GetSystemMetricsForDpiSafe(SM_CXPADDEDBORDER, dpi);
+          const int border_y = GetSystemMetricsForDpiSafe(SM_CYFRAME, dpi) +
+                               GetSystemMetricsForDpiSafe(SM_CXPADDEDBORDER, dpi);
           params->rgrc[0].left += border_x;
           params->rgrc[0].right -= border_x;
           params->rgrc[0].bottom -= border_y;
@@ -412,7 +439,7 @@ Win32Window::MessageHandler(HWND hwnd,
       return 0;
   }
 
-  return DefWindowProc(window_handle_, message, wparam, lparam);
+  return DefWindowProc(hwnd, message, wparam, lparam);
 }
 
 void Win32Window::Destroy() {

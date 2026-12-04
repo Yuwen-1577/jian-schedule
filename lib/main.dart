@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import 'package:home_widget/home_widget.dart';
@@ -25,8 +26,11 @@ Future<void> main() async {
   }
 
   // HomeWidget 仅在 Android 有后台回调实现。
-  if (Platform.isAndroid) {
+  if (!kIsWeb && Platform.isAndroid) {
     await HomeWidget.registerInteractivityCallback(backgroundCallback);
+  }
+  // 本地通知服务在 Android / iOS / macOS 全平台统一初始化（P1-13）。
+  if (NotificationService.isSupportedPlatform) {
     await NotificationService().initialize();
   }
 

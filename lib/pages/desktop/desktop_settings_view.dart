@@ -729,17 +729,18 @@ class _TimetablePane extends StatefulWidget {
 
 class _TimetablePaneState extends State<_TimetablePane> {
   late List<TimeSlot> _slots;
+  String _boundSetId = '';
   bool _dirty = false;
   bool _saving = false;
 
   @override
   void initState() {
     super.initState();
-    _syncFromProvider();
+    _syncFromProvider(context.read<ScheduleProvider>());
   }
 
-  void _syncFromProvider() {
-    final provider = context.read<ScheduleProvider>();
+  void _syncFromProvider(ScheduleProvider provider) {
+    _boundSetId = provider.activeSetId;
     _slots = provider.timeSlots
         .map(
           (s) => TimeSlot(
@@ -820,10 +821,17 @@ class _TimetablePaneState extends State<_TimetablePane> {
     }
     setState(() => _saving = true);
     try {
-      await context.read<ScheduleProvider>().saveTimeSlots(_slots);
+      await context.read<ScheduleProvider>().saveTimeSlots(
+        _slots,
+        semesterId: _boundSetId,
+      );
       if (!mounted) return;
       setState(() => _dirty = false);
       AppToast.show(context, '上课时间表已保存');
+    } on ScheduleDataValidationException catch (e) {
+      if (mounted) AppToast.show(context, e.message, isError: true);
+    } catch (e) {
+      if (mounted) AppToast.show(context, '保存失败：$e', isError: true);
     } finally {
       if (mounted) setState(() => _saving = false);
     }
@@ -831,6 +839,11 @@ class _TimetablePaneState extends State<_TimetablePane> {
 
   @override
   Widget build(BuildContext context) {
+    final provider = context.watch<ScheduleProvider>();
+    if (provider.activeSetId != _boundSetId) {
+      // 切换学期时自动重新绑定新学期时间表，避免把旧学期草稿误写到新学期（P1-15）
+      _syncFromProvider(provider);
+    }
     final cs = Theme.of(context).colorScheme;
     final ws = WorkspaceColors.of(context);
 
@@ -1901,6 +1914,65 @@ class _AiAndSyncPaneState extends State<_AiAndSyncPane> {
                     ),
                   ],
                 ],
+              ),
+              const SizedBox(height: 16),
+              const Divider(height: 1),
+              const SizedBox(height: 12),
+              Row(
+                children: [
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        const Text(
+                          'AI 数据外发与上下文精简',
+                          style: TextStyle(
+                            fontSize: 13,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                        const SizedBox(height: 2),
+                        Text(
+                          '接收方：${settings.describeAiRecipient()} · '
+                          '${settings.hasAiDataConsentFor(settings.aiRouteMode) ? '当前模式已授权' : '首次使用前确认'}',
+                          style: TextStyle(
+                            fontSize: 12,
+                            color: cs.onSurfaceVariant,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  TextButton(
+                    onPressed: (settings.aiConsentServerManaged ||
+                            settings.aiConsentCustomApiKey)
+                        ? () async {
+                            await settings.resetAiDataConsents();
+                            if (context.mounted) {
+                              AppToast.show(context, '已重置 AI 数据外发授权');
+                            }
+                          }
+                        : null,
+                    child: const Text('重置授权'),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 6),
+              SwitchListTile.adaptive(
+                contentPadding: EdgeInsets.zero,
+                dense: true,
+                title: const Text(
+                  '分析时附带当前学期课表、待办 DDL 与错题本上下文',
+                  style: TextStyle(fontSize: 12.5),
+                ),
+                subtitle: Text(
+                  settings.aiShareWorkspaceContext
+                      ? '开启后可自动对齐已有课程名与调课槽位；关闭后仅发送显式输入文本与附件'
+                      : '已关闭：不向外部模型发送已有课表、待办与错题记录',
+                  style: TextStyle(fontSize: 11.5, color: cs.onSurfaceVariant),
+                ),
+                value: settings.aiShareWorkspaceContext,
+                onChanged: settings.setAiShareWorkspaceContext,
               ),
             ],
           ),

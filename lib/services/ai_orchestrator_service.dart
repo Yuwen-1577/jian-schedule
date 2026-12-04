@@ -24,6 +24,7 @@ class AiOrchestrationRequest {
     this.workflowHint,
     this.generateQuizzes = true,
     this.quizCount = 6,
+    this.includeWorkspaceContext = true,
   });
 
   final String prompt;
@@ -31,6 +32,10 @@ class AiOrchestrationRequest {
   final AiWorkflowKind? workflowHint;
   final bool generateQuizzes;
   final int quizCount;
+
+  /// 是否向远端 AI 附带当前学期的课程名、排课槽位、未完成 DDL 与错题本摘要（P1-20）。
+  /// 关闭后仅发送用户显式输入的指令文本与主动添加的附件，并在端侧本地完成目标匹配。
+  final bool includeWorkspaceContext;
 }
 
 /// 全局 AI 只读上下文快照（从当前活跃学期与 SQLite 收集）。
@@ -180,9 +185,10 @@ class AiOrchestratorService {
       attachments: usableAttachments,
     );
 
-    // WF-5 错题复盘：直接从 SQLite 拉取相关科目的真实错题（不依赖懒加载缓存）
+    // WF-5 错题复盘：仅在允许附带学习上下文时才从 SQLite 拉取相关科目的真实错题（P1-20）
     String wrongQuizDigest = '';
-    if (inferredKind == AiWorkflowKind.wrongQuizReview) {
+    if (inferredKind == AiWorkflowKind.wrongQuizReview &&
+        request.includeWorkspaceContext) {
       onStageChanged?.call('正在查询本地错题本…');
       wrongQuizDigest = await _buildWrongQuizDigest(
         prompt: cleanedPrompt,
@@ -429,32 +435,40 @@ class AiOrchestratorService {
 
     final buf = StringBuffer()
       ..writeln('## 当前学期上下文')
-      ..writeln('- 学期名称：${context.semesterName}')
       ..writeln('- 第一教学周周一：$semStartFmt')
       ..writeln('- 当前本地时间：$nowFmt（当前教学周：${currentWeek ?? '学期外'}）')
-      ..writeln('- 每日最大节次：${context.maxPeriod}')
-      ..writeln(
-        '- 当前学期已有课程（共 ${context.subjects.length} 门）：'
-        '${context.subjects.isEmpty ? '无' : context.subjects.map((s) => s.teacher.isNotEmpty ? '${s.name}(${s.teacher})' : s.name).join('、')}',
+      ..writeln('- 每日最大节次：${context.maxPeriod}');
+
+    if (request.includeWorkspaceContext) {
+      buf
+        ..writeln('- 学期名称：${context.semesterName}')
+        ..writeln(
+          '- 当前学期已有课程（共 ${context.subjects.length} 门）：'
+          '${context.subjects.isEmpty ? '无' : context.subjects.map((s) => s.teacher.isNotEmpty ? '${s.name}(${s.teacher})' : s.name).join('、')}',
+        );
+
+      if (context.courses.isNotEmpty) {
+        buf.writeln('- 当前排课槽位（供调课匹配用）：');
+        for (final c in context.courses.take(30)) {
+          buf.writeln(
+            '  * ${c.name} | 周${weekdayShortNames[(c.day - 1).clamp(0, 6)]} '
+            '第${c.startPeriod}-${c.endPeriod}节 | ${c.room} | ${c.formattedWeeks}',
+          );
+        }
+      }
+
+      if (context.pendingTasks.isNotEmpty) {
+        buf.writeln('- 近期已有未完成 DDL/考试（避免重复生成）：');
+        for (final t in context.pendingTasks.take(10)) {
+          buf.writeln(
+            '  * ${t.title} (${DateFormat('yyyy-MM-dd HH:mm').format(t.dueAt)})',
+          );
+        }
+      }
+    } else {
+      buf.writeln(
+        '- 隐私精简模式已启用：未附带当前学期名称、已有课程列表、排课槽位、未完成 DDL 与本地错题本摘要，请仅基于下方用户显式指令与附件内容提取结构化计划。',
       );
-
-    if (context.courses.isNotEmpty) {
-      buf.writeln('- 当前排课槽位（供调课匹配用）：');
-      for (final c in context.courses.take(30)) {
-        buf.writeln(
-          '  * ${c.name} | 周${weekdayShortNames[(c.day - 1).clamp(0, 6)]} '
-          '第${c.startPeriod}-${c.endPeriod}节 | ${c.room} | ${c.formattedWeeks}',
-        );
-      }
-    }
-
-    if (context.pendingTasks.isNotEmpty) {
-      buf.writeln('- 近期已有未完成 DDL/考试（避免重复生成）：');
-      for (final t in context.pendingTasks.take(10)) {
-        buf.writeln(
-          '  * ${t.title} (${DateFormat('yyyy-MM-dd HH:mm').format(t.dueAt)})',
-        );
-      }
     }
 
     buf
@@ -615,18 +629,28 @@ class AiOrchestratorService {
       final action = (raw['action'] ?? 'create').toString().trim().toLowerCase();
       final moveWeeks = _readWeekList(raw['moveWeeks']);
       final parsedWeeks = _readWeekList(raw['activeWeeks']);
-      final activeWeeks = moveWeeks.isNotEmpty
-          ? moveWeeks
-          : (parsedWeeks.isNotEmpty
-                ? parsedWeeks
-                : List<int>.generate(16, (i) => i + 1));
+      final isReschedule = action == 'reschedule';
+
+      // 严禁对缺失的调课周次或排课周次盲目默认 1-16 周（修复 P1-16）
+      final List<int> activeWeeks;
+      String? missingWeeksWarning;
+      if (isReschedule) {
+        activeWeeks = moveWeeks.isNotEmpty ? moveWeeks : parsedWeeks;
+        if (activeWeeks.isEmpty) {
+          missingWeeksWarning = 'AI 未提取出明确调课周次，已取消默认勾选以防大范围误调';
+        }
+      } else {
+        activeWeeks = parsedWeeks.isNotEmpty ? parsedWeeks : moveWeeks;
+        if (activeWeeks.isEmpty) {
+          missingWeeksWarning = '缺少明确上课周次，请核对后再勾选';
+        }
+      }
 
       String? splitOriginalSlotId;
       List<int>? splitRemainingWeeks;
       String? beforeSummary;
-      final isReschedule = action == 'reschedule';
 
-      if (isReschedule) {
+      if (isReschedule && activeWeeks.isNotEmpty) {
         final origDay = _readNullableInt(raw['originalDay']) ?? day;
         final origStart =
             _readNullableInt(raw['originalStartPeriod']) ?? startPeriod;
@@ -666,6 +690,8 @@ class AiOrchestratorService {
           beforeSummary: beforeSummary,
           splitOriginalSlotId: splitOriginalSlotId,
           splitRemainingWeeks: splitRemainingWeeks,
+          selected: missingWeeksWarning == null,
+          validationWarning: missingWeeksWarning,
           sourceFile: _optStr(raw['sourceFile']),
         ),
       );
@@ -698,13 +724,22 @@ class AiOrchestratorService {
         }
       }
 
-      final dueAt = _resolveTaskDueAt(
+      final resolvedDueAt = _resolveTaskDueAt(
         rawDueAt: (raw['dueAt'] ?? '').toString().trim(),
         relativeWeek: _readNullableInt(raw['relativeWeek']),
         relativeWeekday: _readNullableInt(raw['relativeWeekday']),
         relativeTime: (raw['relativeTime'] ?? '23:59').toString().trim(),
         semesterStart: context.semesterStart,
-        now: context.now,
+      );
+      final missingDueAtWarning = resolvedDueAt == null
+          ? 'AI 未提取到明确截止时间，已取消默认勾选（请手动确认日期）'
+          : null;
+      final placeholderDue = DateTime(
+        context.now.year,
+        context.now.month,
+        context.now.day,
+        23,
+        59,
       );
 
       final kind = TaskEventKind.fromValue((raw['kind'] ?? 'ddl').toString());
@@ -714,7 +749,7 @@ class AiOrchestratorService {
         subjectId: res?.assignedSubjectId,
         kind: kind,
         title: title,
-        dueAt: dueAt,
+        dueAt: resolvedDueAt ?? placeholderDue,
         location: (raw['location'] ?? '').toString().trim(),
         note: (raw['note'] ?? '').toString().trim(),
         reminderMinutesBefore: kind == TaskEventKind.exam ? 120 : 60,
@@ -726,6 +761,8 @@ class AiOrchestratorService {
           event: event,
           resolutionKey: res?.key,
           subjectName: res?.displayTargetName,
+          selected: missingDueAtWarning == null,
+          validationWarning: missingDueAtWarning,
           sourceFile: _optStr(raw['sourceFile']),
         ),
       );
@@ -926,18 +963,20 @@ class AiOrchestratorService {
     );
   }
 
-  DateTime _resolveTaskDueAt({
+  /// 解析精确公历时间或相对教学周；缺失或格式非法时返回 `null`（绝不编造“+2天 23:59”，修复 P1-16）。
+  DateTime? _resolveTaskDueAt({
     required String rawDueAt,
     required int? relativeWeek,
     required int? relativeWeekday,
     required String relativeTime,
     required DateTime semesterStart,
-    required DateTime now,
   }) {
     if (rawDueAt.isNotEmpty) {
       final normalized = rawDueAt.replaceAll('/', '-').replaceAll(' ', 'T');
       final parsed = DateTime.tryParse(normalized);
-      if (parsed != null) return parsed;
+      if (parsed != null && parsed.year >= 2000 && parsed.year <= 2100) {
+        return parsed;
+      }
     }
 
     if (relativeWeek != null && relativeWeek >= 1 && relativeWeek <= maxWeekCount) {
@@ -948,8 +987,7 @@ class AiOrchestratorService {
       return DateTime(date.year, date.month, date.day, hour, minute);
     }
 
-    final fallback = now.add(const Duration(days: 2));
-    return DateTime(fallback.year, fallback.month, fallback.day, 23, 59);
+    return null;
   }
 
   (int, int) _parseHourMinute(String raw) {

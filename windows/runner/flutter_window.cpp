@@ -6,9 +6,11 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <functional>
+#include <limits>
 #include <optional>
 #include <string>
 #include <vector>
@@ -141,37 +143,66 @@ flutter::EncodableValue ReadClipboardImagePayload(HWND hwnd) {
         if (locked) {
           BITMAPINFOHEADER bih{};
           std::memcpy(&bih, locked, sizeof(BITMAPINFOHEADER));
+          const bool valid_bpp = bih.biBitCount == 1 || bih.biBitCount == 4 ||
+                                 bih.biBitCount == 8 || bih.biBitCount == 16 ||
+                                 bih.biBitCount == 24 || bih.biBitCount == 32;
+          const int64_t abs_height =
+              std::llabs(static_cast<int64_t>(bih.biHeight));
+          const bool valid_dims = bih.biWidth > 0 && bih.biWidth <= 12000 &&
+                                  abs_height > 0 && abs_height <= 12000;
           if (bih.biSize >= sizeof(BITMAPINFOHEADER) &&
-              bih.biSize <= dib_size) {
-            DWORD palette_bytes = 0;
+              bih.biSize <= dib_size && valid_bpp && valid_dims) {
+            bool header_ok = true;
+            uint64_t palette_bytes = 0;
             if (bih.biBitCount <= 8) {
-              const DWORD entries =
-                  bih.biClrUsed != 0 ? bih.biClrUsed : (1u << bih.biBitCount);
-              palette_bytes = entries * 4u;
+              const uint64_t max_entries = 1ULL << bih.biBitCount;
+              const uint64_t entries = bih.biClrUsed != 0
+                                           ? static_cast<uint64_t>(bih.biClrUsed)
+                                           : max_entries;
+              if (entries > max_entries) {
+                header_ok = false;
+              } else {
+                palette_bytes = entries * 4ULL;
+              }
             } else if (bih.biCompression == BI_BITFIELDS &&
                        bih.biSize == sizeof(BITMAPINFOHEADER)) {
-              palette_bytes = 12u;
+              palette_bytes = 12ULL;
+            } else if (bih.biClrUsed != 0) {
+              if (bih.biClrUsed > 256u) {
+                header_ok = false;
+              } else {
+                palette_bytes = static_cast<uint64_t>(bih.biClrUsed) * 4ULL;
+              }
             }
 
-            BITMAPFILEHEADER bfh{};
-            bfh.bfType = 0x4D42;  // 'BM'
-            bfh.bfSize = static_cast<DWORD>(sizeof(BITMAPFILEHEADER) + dib_size);
-            bfh.bfOffBits = static_cast<DWORD>(sizeof(BITMAPFILEHEADER) +
-                                               bih.biSize + palette_bytes);
+            const uint64_t total_size =
+                static_cast<uint64_t>(sizeof(BITMAPFILEHEADER)) +
+                static_cast<uint64_t>(dib_size);
+            const uint64_t off_bits =
+                static_cast<uint64_t>(sizeof(BITMAPFILEHEADER)) +
+                static_cast<uint64_t>(bih.biSize) + palette_bytes;
+            if (header_ok &&
+                total_size <= std::numeric_limits<DWORD>::max() &&
+                off_bits <= total_size) {
+              BITMAPFILEHEADER bfh{};
+              bfh.bfType = 0x4D42;  // 'BM'
+              bfh.bfSize = static_cast<DWORD>(total_size);
+              bfh.bfOffBits = static_cast<DWORD>(off_bits);
 
-            std::vector<uint8_t> bmp(sizeof(BITMAPFILEHEADER) + dib_size);
-            std::memcpy(bmp.data(), &bfh, sizeof(BITMAPFILEHEADER));
-            std::memcpy(bmp.data() + sizeof(BITMAPFILEHEADER), locked,
-                        dib_size);
+              std::vector<uint8_t> bmp(static_cast<size_t>(total_size));
+              std::memcpy(bmp.data(), &bfh, sizeof(BITMAPFILEHEADER));
+              std::memcpy(bmp.data() + sizeof(BITMAPFILEHEADER), locked,
+                          dib_size);
 
-            flutter::EncodableMap map;
-            map[flutter::EncodableValue("bytes")] =
-                flutter::EncodableValue(std::move(bmp));
-            map[flutter::EncodableValue("mimeType")] =
-                flutter::EncodableValue("image/bmp");
-            map[flutter::EncodableValue("name")] =
-                flutter::EncodableValue("clipboard.bmp");
-            result = flutter::EncodableValue(std::move(map));
+              flutter::EncodableMap map;
+              map[flutter::EncodableValue("bytes")] =
+                  flutter::EncodableValue(std::move(bmp));
+              map[flutter::EncodableValue("mimeType")] =
+                  flutter::EncodableValue("image/bmp");
+              map[flutter::EncodableValue("name")] =
+                  flutter::EncodableValue("clipboard.bmp");
+              result = flutter::EncodableValue(std::move(map));
+            }
           }
           ::GlobalUnlock(hdata);
         }
@@ -453,11 +484,15 @@ void FlutterWindow::RegisterFileDropTargets() {
 
 void FlutterWindow::RevokeFileDropTargets() {
   if (drop_child_hwnd_) {
-    ::RevokeDragDrop(drop_child_hwnd_);
+    if (::IsWindow(drop_child_hwnd_)) {
+      ::RevokeDragDrop(drop_child_hwnd_);
+    }
     drop_child_hwnd_ = nullptr;
   }
   if (drop_parent_hwnd_) {
-    ::RevokeDragDrop(drop_parent_hwnd_);
+    if (::IsWindow(drop_parent_hwnd_)) {
+      ::RevokeDragDrop(drop_parent_hwnd_);
+    }
     drop_parent_hwnd_ = nullptr;
   }
   if (drop_target_) {
@@ -491,8 +526,14 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
   }
 
   switch (message) {
+    case WM_DESTROY:
+      // Revoke OLE IDropTarget while the native HWND handles are still valid.
+      RevokeFileDropTargets();
+      break;
     case WM_FONTCHANGE:
-      flutter_controller_->engine()->ReloadSystemFonts();
+      if (flutter_controller_ && flutter_controller_->engine()) {
+        flutter_controller_->engine()->ReloadSystemFonts();
+      }
       break;
     case WM_SIZE: {
       const bool maximized = IsZoomed(hwnd) != FALSE;

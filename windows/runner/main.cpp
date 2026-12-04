@@ -33,7 +33,16 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
   }
 
   // Initialize OLE/COM so plugins and Win32 IDropTarget drag-and-drop work.
-  ::OleInitialize(nullptr);
+  // Pair OleInitialize / OleUninitialize strictly across every exit path.
+  const HRESULT ole_hr = ::OleInitialize(nullptr);
+  struct OleScope {
+    bool initialized;
+    ~OleScope() {
+      if (initialized) {
+        ::OleUninitialize();
+      }
+    }
+  } ole_scope{SUCCEEDED(ole_hr)};
 
   flutter::DartProject project(L"data");
 
@@ -47,6 +56,7 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
   Win32Window::Size size(1280, 780);
   if (!window.Create(L"\u7B80\u8BFE\u8868", origin, size)) {
     if (single_instance_mutex != nullptr) {
+      ::ReleaseMutex(single_instance_mutex);
       ::CloseHandle(single_instance_mutex);
     }
     return EXIT_FAILURE;
@@ -59,7 +69,6 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
     ::DispatchMessage(&msg);
   }
 
-  ::OleUninitialize();
   if (single_instance_mutex != nullptr) {
     ::ReleaseMutex(single_instance_mutex);
     ::CloseHandle(single_instance_mutex);

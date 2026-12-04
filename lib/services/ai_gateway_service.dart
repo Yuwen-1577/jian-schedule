@@ -1,8 +1,10 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
+import 'package:uuid/uuid.dart';
 
 import 'server_contracts.dart';
 
@@ -142,6 +144,7 @@ class UnifiedAiGateway implements AiGateway {
 
     final cappedImages = images.take(maxServerProxyImages).toList();
     final body = <String, dynamic>{
+      'requestId': const Uuid().v4(),
       'systemPrompt': systemPrompt,
       'userPrompt': userPrompt,
       'temperature': temperature,
@@ -561,7 +564,11 @@ class UnifiedAiGateway implements AiGateway {
     return trimmed;
   }
 
-  static Uri validateSecureUri(String rawUrl, {String label = 'API 地址'}) {
+  static Uri validateSecureUri(
+    String rawUrl, {
+    String label = 'API 地址',
+    bool? allowLocalHttp,
+  }) {
     final Uri uri;
     try {
       uri = Uri.parse(rawUrl);
@@ -569,12 +576,18 @@ class UnifiedAiGateway implements AiGateway {
       throw AiGatewayException('$label格式无效');
     }
     final host = uri.host.toLowerCase();
+    final parsedIp = InternetAddress.tryParse(host);
+    // 严格校验精确 localhost 或合法解析的回环 IP，彻底阻断 127.evil.example / 127.0.0.1.nip.io 等绕过（P1-10）
     final isLoopback =
-        host == 'localhost' || host == '::1' || host.startsWith('127.');
+        host == 'localhost' || (parsedIp != null && parsedIp.isLoopback);
+    final localHttpAllowed =
+        allowLocalHttp ??
+        (kDebugMode || (!kIsWeb && Platform.environment.containsKey('FLUTTER_TEST')));
     final usesHttps = uri.scheme.toLowerCase() == 'https';
-    final usesLocalHttp = uri.scheme.toLowerCase() == 'http' && isLoopback;
+    final usesLocalHttp =
+        uri.scheme.toLowerCase() == 'http' && isLoopback && localHttpAllowed;
     if (host.isEmpty || (!usesHttps && !usesLocalHttp)) {
-      throw AiGatewayException('$label必须使用 HTTPS；仅本机 localhost 调试允许 HTTP');
+      throw AiGatewayException('$label必须使用 HTTPS；仅调试模式下的本机回环地址允许 HTTP');
     }
     if (uri.userInfo.isNotEmpty) {
       throw AiGatewayException('$label中不能包含用户名或密码');

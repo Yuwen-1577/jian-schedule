@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:flutter/foundation.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:flutter_timezone/flutter_timezone.dart';
@@ -193,9 +195,19 @@ class NotificationService {
   // Apple platforms retain at most 64 pending local notifications per app.
   static const int darwinPendingLimit = 64;
 
+  /// 当前运行平台是否支持本地推送提醒（Android / iOS / macOS）。
+  static bool get isSupportedPlatform =>
+      !kIsWeb && (Platform.isAndroid || Platform.isIOS || Platform.isMacOS);
+
+  /// 不同平台下 DDL/考试提醒的默认安全上限（为课程提醒留出余量）。
+  static int get defaultTaskPendingLimit =>
+      (!kIsWeb && Platform.isAndroid) ? 64 : 24;
+
   final FlutterLocalNotificationsPlugin _plugin =
       FlutterLocalNotificationsPlugin();
   bool _initialized = false;
+
+  bool get isInitialized => _initialized;
 
   /// 初始化通知服务
   Future<bool> initialize() async {
@@ -302,6 +314,11 @@ class NotificationService {
             presentBadge: true,
             presentSound: true,
           ),
+          macOS: DarwinNotificationDetails(
+            presentAlert: true,
+            presentBadge: true,
+            presentSound: true,
+          ),
         ),
         androidScheduleMode: AndroidScheduleMode.inexactAllowWhileIdle,
         uiLocalNotificationDateInterpretation:
@@ -356,6 +373,11 @@ class NotificationService {
             icon: '@mipmap/ic_launcher',
           ),
           iOS: DarwinNotificationDetails(
+            presentAlert: true,
+            presentBadge: true,
+            presentSound: true,
+          ),
+          macOS: DarwinNotificationDetails(
             presentAlert: true,
             presentBadge: true,
             presentSound: true,

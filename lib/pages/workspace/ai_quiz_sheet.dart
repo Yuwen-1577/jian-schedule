@@ -10,6 +10,7 @@ import '../../services/ai_quiz_generator.dart';
 import '../../services/server_contracts.dart';
 import '../../theme/app_theme.dart';
 import '../../theme/responsive.dart';
+import '../../widgets/ai_consent_dialog.dart';
 import '../../widgets/app_toast.dart';
 
 /// 「Markdown 提纲 / 笔记 → AI 一键出题 + 审阅勾选导入」交互面板（桌面居中弹窗 / 手机底部弹窗）。
@@ -155,6 +156,14 @@ class _AiQuizGenerateSheetState extends State<AiQuizGenerateSheet> {
       });
       return;
     }
+
+    final consented = await AiConsentDialog.ensureConsented(
+      context,
+      settings: settings,
+      routeMode: config.routeMode,
+      dataScopeSummary: '当前课程名称、章节提示以及你选中的速记/手动粘贴的复习提纲正文。',
+    );
+    if (!consented || !mounted) return;
 
     setState(() {
       _generating = true;

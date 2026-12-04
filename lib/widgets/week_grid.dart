@@ -502,15 +502,25 @@ class _GridBodyState extends State<_GridBody> {
                           (localOffset.dy / widget.periodHeight).floor() + 1;
                       final course = details.data;
 
-                      final s = droppedStartPeriod.clamp(
+                      final maxPeriodCount = widget.timeSlots.length;
+                      if (maxPeriodCount <= 0) return;
+                      final safeDuration = course.duration.clamp(
                         1,
-                        widget.timeSlots.length - course.duration + 1,
+                        maxPeriodCount,
                       );
-                      if (course.day == d && course.startPeriod == s) return;
+                      final maxStart = (maxPeriodCount - safeDuration + 1)
+                          .clamp(1, maxPeriodCount);
+                      final s = droppedStartPeriod.clamp(1, maxStart);
+                      if (course.day == d &&
+                          course.startPeriod == s &&
+                          course.duration == safeDuration) {
+                        return;
+                      }
 
                       final newCourse = course.copyWith(
                         day: d,
                         startPeriod: s,
+                        duration: safeDuration,
                         activeWeeks: List.from(course.activeWeeks),
                       );
 

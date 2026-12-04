@@ -88,6 +88,19 @@ class DocumentExtractService {
   static const int maxImageBytesServerManaged = 5500 * 1024; // ~5.5MB -> <= 7.5MB base64 < 8MB ai-proxy limit
   static const int maxImageBytesCustomKey = 10 * 1024 * 1024;
 
+  // P1-18 文档与图像解析资源边界（防止 ZIP 炸弹、深层 XML、超长 PDF、伪装/超大图片导致 OOM/卡死）
+  static const int maxZipEntries = 500;
+  static const int maxSingleXmlEntryBytes = 4 * 1024 * 1024;
+  static const int maxTotalZipUncompressedBytes = 32 * 1024 * 1024;
+  static const double maxZipCompressionRatio = 100.0;
+  static const int maxXmlDepth = 64;
+  static const int maxXmlNodes = 80000;
+  static const int maxExtractedRawChars = 200000;
+  static const int maxPdfPagesToInspect = 80;
+  static const int maxPdfExtractedChars = 120000;
+  static const int maxImageDimension = 12000;
+  static const int maxImagePixels = 40000000;
+
   static const Set<String> supportedTextExts = {
     '.txt',
     '.md',
@@ -177,12 +190,38 @@ class DocumentExtractService {
         );
       }
       final bytes = await file.readAsBytes();
+      final inspected = inspectImageBytes(bytes);
+      if (inspected == null) {
+        return AiAttachment(
+          id: _uuid.v4(),
+          name: name,
+          path: filePath,
+          kind: AiAttachmentKind.image,
+          mimeType: mimeTypeForExtension(ext),
+          sizeBytes: size,
+          errorMessage: '「$name」不是有效的图片文件（文件头或尺寸异常，可能已损坏或被改写扩展名）',
+        );
+      }
+      if (inspected.width > maxImageDimension ||
+          inspected.height > maxImageDimension ||
+          inspected.width * inspected.height > maxImagePixels) {
+        return AiAttachment(
+          id: _uuid.v4(),
+          name: name,
+          path: filePath,
+          kind: AiAttachmentKind.image,
+          mimeType: inspected.mimeType,
+          sizeBytes: size,
+          errorMessage:
+              '图片分辨率过大（${inspected.width}×${inspected.height}），请缩放后重试',
+        );
+      }
       return AiAttachment(
         id: _uuid.v4(),
         name: name,
         path: filePath,
         kind: AiAttachmentKind.image,
-        mimeType: mimeTypeForExtension(ext),
+        mimeType: inspected.mimeType,
         sizeBytes: size,
         imageBytes: bytes,
       );
@@ -250,12 +289,38 @@ class DocumentExtractService {
           errorMessage: '图片超过 $limitMb MB 上限，请裁剪或压缩后重试',
         );
       }
+      final inspected = inspectImageBytes(bytes);
+      if (inspected == null) {
+        return AiAttachment(
+          id: _uuid.v4(),
+          name: fileName,
+          path: filePath,
+          kind: AiAttachmentKind.image,
+          mimeType: mimeTypeOverride ?? mimeTypeForExtension(ext),
+          sizeBytes: bytes.length,
+          errorMessage: '「$fileName」不是有效的图片文件（文件头校验失败或格式损坏）',
+        );
+      }
+      if (inspected.width > maxImageDimension ||
+          inspected.height > maxImageDimension ||
+          inspected.width * inspected.height > maxImagePixels) {
+        return AiAttachment(
+          id: _uuid.v4(),
+          name: fileName,
+          path: filePath,
+          kind: AiAttachmentKind.image,
+          mimeType: inspected.mimeType,
+          sizeBytes: bytes.length,
+          errorMessage:
+              '图片分辨率过大（${inspected.width}×${inspected.height}），请缩放后重试',
+        );
+      }
       return AiAttachment(
         id: _uuid.v4(),
         name: fileName,
         path: filePath,
         kind: AiAttachmentKind.image,
-        mimeType: mimeTypeOverride ?? mimeTypeForExtension(ext),
+        mimeType: inspected.mimeType,
         sizeBytes: bytes.length,
         imageBytes: bytes,
       );
@@ -385,6 +450,15 @@ class DocumentExtractService {
           pdfPageRenderer: pdfPageRenderer,
         );
       }
+    } on FormatException catch (e) {
+      return AiAttachment(
+        id: _uuid.v4(),
+        name: fileName,
+        path: filePath,
+        kind: AiAttachmentKind.document,
+        sizeBytes: bytes.length,
+        errorMessage: '解析「$fileName」受限：${e.message}',
+      );
     } catch (e) {
       final msg = e.toString();
       if (msg.toLowerCase().contains('password') ||
@@ -431,11 +505,18 @@ class DocumentExtractService {
     try {
       document = PdfDocument(inputBytes: bytes);
       final pageCount = document.pages.count;
+      final pagesToScan = pageCount > maxPdfPagesToInspect
+          ? maxPdfPagesToInspect
+          : pageCount;
       final extractor = PdfTextExtractor(document);
       final pageTexts = <String>[];
       var totalEffectiveChars = 0;
+      var totalExtractedChars = 0;
+      var scannedPages = 0;
+      var stoppedEarlyForBudget = false;
 
-      for (var i = 0; i < pageCount; i++) {
+      for (var i = 0; i < pagesToScan; i++) {
+        scannedPages++;
         final rawPage = extractor.extractText(
           startPageIndex: i,
           endPageIndex: i,
@@ -446,12 +527,26 @@ class DocumentExtractService {
             .trim();
         totalEffectiveChars += cleaned.replaceAll(RegExp(r'\s+'), '').length;
         if (cleaned.isNotEmpty) {
-          pageTexts.add('--- 第 ${i + 1} 页 ---\n$cleaned');
+          final remaining = maxPdfExtractedChars - totalExtractedChars;
+          if (remaining <= 0) {
+            stoppedEarlyForBudget = true;
+            break;
+          }
+          final slice = cleaned.length > remaining
+              ? cleaned.substring(0, remaining)
+              : cleaned;
+          pageTexts.add('--- 第 ${i + 1} 页 ---\n$slice');
+          totalExtractedChars += slice.length;
+          if (totalExtractedChars >= maxPdfExtractedChars &&
+              i + 1 < pageCount) {
+            stoppedEarlyForBudget = true;
+            break;
+          }
         }
       }
 
-      final avgCharsPerPage = pageCount > 0
-          ? totalEffectiveChars / pageCount
+      final avgCharsPerPage = scannedPages > 0
+          ? totalEffectiveChars / scannedPages
           : 0.0;
       final isLikelyScanned = pageCount > 0 && avgCharsPerPage < 50;
 
@@ -544,6 +639,9 @@ class DocumentExtractService {
 
       final combined = pageTexts.join('\n\n');
       final budgeted = budgetDocumentText(combined, maxChars: textBudgetChars);
+      final pageCapNote = (pageCount > maxPdfPagesToInspect || stoppedEarlyForBudget)
+          ? 'PDF 共 $pageCount 页，已按安全上限提取前 $scannedPages 页内容；如需处理后半部分请拆页或指定章节'
+          : null;
       return AiAttachment(
         id: _uuid.v4(),
         name: fileName,
@@ -553,17 +651,217 @@ class DocumentExtractService {
         sizeBytes: bytes.length,
         pageCount: pageCount,
         extractedText: budgeted.text,
-        wasTruncated: budgeted.wasTruncated,
-        truncationNote: budgeted.truncationNote,
+        wasTruncated: budgeted.wasTruncated || pageCapNote != null,
+        truncationNote: pageCapNote ?? budgeted.truncationNote,
+        warningMessage: pageCapNote,
       );
     } finally {
       document?.dispose();
     }
   }
 
+  /// 在零解压分配下预先校验 ZIP 中央目录（防条目泛滥、超大规模解压与高压缩比 ZIP 炸弹，修复 P1-18）。
+  static Archive _decodeArchiveSafely(Uint8List bytes) {
+    if (bytes.length > maxDocumentFileBytes) {
+      throw const FormatException('压缩文档超过 25 MB 上限');
+    }
+    final zipDir = ZipDirectory();
+    try {
+      zipDir.read(InputMemoryStream(bytes));
+    } catch (_) {
+      throw const FormatException('压缩文档结构损坏或不是有效的 OOXML 文件');
+    }
+
+    final headers = zipDir.fileHeaders;
+    if (headers.isEmpty) {
+      throw const FormatException('压缩文档为空');
+    }
+    if (headers.length > maxZipEntries) {
+      throw FormatException('压缩文档包含过多条目（${headers.length} > $maxZipEntries），已拒绝解析');
+    }
+
+    var totalUncompressed = 0;
+    for (final h in headers) {
+      final uncomp = h.uncompressedSize;
+      final comp = h.compressedSize;
+      if (uncomp < 0 || comp < 0) {
+        throw const FormatException('压缩文档条目大小异常');
+      }
+      totalUncompressed += uncomp;
+      if (totalUncompressed > maxTotalZipUncompressedBytes) {
+        throw const FormatException('压缩文档解压总大小超过 32 MB 安全上限，已停止解析');
+      }
+      if (uncomp > 512 * 1024 &&
+          comp > 0 &&
+          (uncomp / comp) > maxZipCompressionRatio) {
+        throw const FormatException('检测到异常高压缩比压缩包（疑似 ZIP 炸弹），已拒绝解析');
+      }
+    }
+
+    return ZipDecoder().decodeBytes(bytes);
+  }
+
+  static String _readBoundedXmlEntry(ArchiveFile entry) {
+    if (entry.size > maxSingleXmlEntryBytes) {
+      throw const FormatException('文档内单个 XML 部件超过 4 MB 上限');
+    }
+    final raw = entry.content as List<int>;
+    if (raw.length > maxSingleXmlEntryBytes) {
+      throw const FormatException('文档内单个 XML 解压后超过 4 MB 上限');
+    }
+    final text = utf8.decode(raw, allowMalformed: true);
+    final headerProbe = text.length > 2048 ? text.substring(0, 2048) : text;
+    if (RegExp(r'<!(?:DOCTYPE|ENTITY)\b', caseSensitive: false)
+        .hasMatch(headerProbe)) {
+      throw const FormatException('文档 XML 包含不受支持的实体/DTD 声明，已拒绝解析');
+    }
+    return text;
+  }
+
+  /// 解析 XML 并使用显式迭代栈校验最大深度与总节点数，避免深层嵌套导致栈溢出或 O(n²) 遍历。
+  static XmlDocument _parseXmlBounded(String xmlString) {
+    final doc = XmlDocument.parse(xmlString);
+    var visitedNodes = 0;
+    final stack = <(XmlNode, int)>[(doc, 0)];
+    while (stack.isNotEmpty) {
+      final (node, depth) = stack.removeLast();
+      if (depth > maxXmlDepth) {
+        throw const FormatException('文档 XML 嵌套深度超过安全上限，已拒绝解析');
+      }
+      visitedNodes++;
+      if (visitedNodes > maxXmlNodes) {
+        throw const FormatException('文档 XML 节点数量过多，已拒绝解析');
+      }
+      final children = node.children;
+      for (var i = children.length - 1; i >= 0; i--) {
+        stack.add((children[i], depth + 1));
+      }
+    }
+    return doc;
+  }
+
+  /// 通过真实文件魔数与头部结构校验图片格式与分辨率（不轻信扩展名，修复 P1-18）。
+  static ({String mimeType, int width, int height})? inspectImageBytes(
+    Uint8List bytes,
+  ) {
+    if (bytes.length < 12) return null;
+
+    // PNG: 89 50 4E 47 0D 0A 1A 0A + IHDR (width/height @ 16..23)
+    if (bytes.length >= 24 &&
+        bytes[0] == 0x89 &&
+        bytes[1] == 0x50 &&
+        bytes[2] == 0x4E &&
+        bytes[3] == 0x47 &&
+        bytes[4] == 0x0D &&
+        bytes[5] == 0x0A &&
+        bytes[6] == 0x1A &&
+        bytes[7] == 0x0A) {
+      final bd = ByteData.sublistView(bytes, 16, 24);
+      final w = bd.getUint32(0, Endian.big);
+      final h = bd.getUint32(4, Endian.big);
+      if (w <= 0 || h <= 0) return null;
+      return (mimeType: 'image/png', width: w, height: h);
+    }
+
+    // GIF: GIF87a / GIF89a (width/height @ 6..9 little-endian)
+    if (bytes.length >= 10 &&
+        bytes[0] == 0x47 &&
+        bytes[1] == 0x49 &&
+        bytes[2] == 0x46 &&
+        bytes[3] == 0x38 &&
+        (bytes[4] == 0x37 || bytes[4] == 0x39) &&
+        bytes[5] == 0x61) {
+      final bd = ByteData.sublistView(bytes, 6, 10);
+      final w = bd.getUint16(0, Endian.little);
+      final h = bd.getUint16(2, Endian.little);
+      if (w <= 0 || h <= 0) return null;
+      return (mimeType: 'image/gif', width: w, height: h);
+    }
+
+    // BMP: 'BM' (width/height @ 18..25 little-endian int32)
+    if (bytes.length >= 26 && bytes[0] == 0x42 && bytes[1] == 0x4D) {
+      final bd = ByteData.sublistView(bytes, 18, 26);
+      final w = bd.getInt32(0, Endian.little);
+      final h = bd.getInt32(4, Endian.little).abs();
+      if (w <= 0 || h <= 0) return null;
+      return (mimeType: 'image/bmp', width: w, height: h);
+    }
+
+    // WebP: RIFF....WEBP
+    if (bytes.length >= 30 &&
+        bytes[0] == 0x52 &&
+        bytes[1] == 0x49 &&
+        bytes[2] == 0x46 &&
+        bytes[3] == 0x46 &&
+        bytes[8] == 0x57 &&
+        bytes[9] == 0x45 &&
+        bytes[10] == 0x42 &&
+        bytes[11] == 0x50) {
+      final chunk = String.fromCharCodes(bytes.sublist(12, 16));
+      if (chunk == 'VP8X' && bytes.length >= 30) {
+        final w = 1 + (bytes[24] | (bytes[25] << 8) | (bytes[26] << 16));
+        final h = 1 + (bytes[27] | (bytes[28] << 8) | (bytes[29] << 16));
+        if (w <= 0 || h <= 0) return null;
+        return (mimeType: 'image/webp', width: w, height: h);
+      }
+      if (chunk == 'VP8 ' && bytes.length >= 30) {
+        final bd = ByteData.sublistView(bytes, 26, 30);
+        final w = bd.getUint16(0, Endian.little) & 0x3FFF;
+        final h = bd.getUint16(2, Endian.little) & 0x3FFF;
+        if (w <= 0 || h <= 0) return null;
+        return (mimeType: 'image/webp', width: w, height: h);
+      }
+      if (chunk == 'VP8L' && bytes.length >= 25 && bytes[20] == 0x2F) {
+        final bits =
+            bytes[21] |
+            (bytes[22] << 8) |
+            (bytes[23] << 16) |
+            (bytes[24] << 24);
+        final w = (bits & 0x3FFF) + 1;
+        final h = ((bits >> 14) & 0x3FFF) + 1;
+        if (w <= 0 || h <= 0) return null;
+        return (mimeType: 'image/webp', width: w, height: h);
+      }
+      return null;
+    }
+
+    // JPEG: FF D8 FF + scan SOF0/SOF1/SOF2 marker
+    if (bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF) {
+      var i = 2;
+      while (i + 9 < bytes.length) {
+        if (bytes[i] != 0xFF) return null;
+        while (i < bytes.length && bytes[i] == 0xFF) {
+          i++;
+        }
+        if (i >= bytes.length) break;
+        final marker = bytes[i++];
+        if (marker == 0xD9 || marker == 0xDA) break;
+        if (marker == 0x01 || (marker >= 0xD0 && marker <= 0xD7)) continue;
+        if (i + 2 > bytes.length) break;
+        final segLen = (bytes[i] << 8) | bytes[i + 1];
+        if (segLen < 2 || i + segLen > bytes.length) break;
+        final isSof =
+            (marker >= 0xC0 && marker <= 0xC3) ||
+            (marker >= 0xC5 && marker <= 0xC7) ||
+            (marker >= 0xC9 && marker <= 0xCB) ||
+            (marker >= 0xCD && marker <= 0xCF);
+        if (isSof && segLen >= 7) {
+          final h = (bytes[i + 3] << 8) | bytes[i + 4];
+          final w = (bytes[i + 5] << 8) | bytes[i + 6];
+          if (w <= 0 || h <= 0) return null;
+          return (mimeType: 'image/jpeg', width: w, height: h);
+        }
+        i += segLen;
+      }
+      return null;
+    }
+
+    return null;
+  }
+
   /// 提取 `.docx` 段落与表格（转换为 Markdown 表格保留考核周次/成绩占比结构）。
   static String extractDocxText(Uint8List bytes) {
-    final archive = ZipDecoder().decodeBytes(bytes);
+    final archive = _decodeArchiveSafely(bytes);
     final docEntry = archive.files.cast<ArchiveFile?>().firstWhere(
       (f) => f != null && f.name.toLowerCase() == 'word/document.xml',
       orElse: () => null,
@@ -572,19 +870,20 @@ class DocumentExtractService {
       throw const FormatException('Missing word/document.xml');
     }
 
-    final xmlString = utf8.decode(
-      docEntry.content as List<int>,
-      allowMalformed: true,
-    );
-    final doc = XmlDocument.parse(xmlString);
-    final body = doc.descendants
-        .whereType<XmlElement>()
-        .where((e) => e.localName == 'body')
-        .firstOrNull;
+    final xmlString = _readBoundedXmlEntry(docEntry);
+    final doc = _parseXmlBounded(xmlString);
+    XmlElement? body;
+    for (final child in doc.rootElement.children.whereType<XmlElement>()) {
+      if (child.localName == 'body') {
+        body = child;
+        break;
+      }
+    }
     if (body == null) return '';
 
     final out = StringBuffer();
     for (final node in body.children.whereType<XmlElement>()) {
+      if (out.length >= maxExtractedRawChars) break;
       if (node.localName == 'p') {
         final line = _extractWordParagraph(node);
         if (line.isNotEmpty) {
@@ -603,20 +902,32 @@ class DocumentExtractService {
   }
 
   static String _extractWordParagraph(XmlElement pElem) {
-    final styleVal = pElem.descendants
-        .whereType<XmlElement>()
-        .where((e) => e.localName == 'pStyle')
-        .map((e) => e.getAttribute('w:val') ?? e.getAttribute('val') ?? '')
-        .firstOrNull;
-
+    String? styleVal;
     final buf = StringBuffer();
-    for (final elem in pElem.descendants.whereType<XmlElement>()) {
-      if (elem.localName == 't') {
+    final stack = <XmlElement>[pElem];
+    while (stack.isNotEmpty && buf.length < 16000) {
+      final elem = stack.removeLast();
+      final name = elem.localName;
+      if (name == 'pStyle' && styleVal == null) {
+        styleVal = elem.getAttribute('w:val') ?? elem.getAttribute('val') ?? '';
+        continue;
+      }
+      if (name == 't') {
         buf.write(elem.innerText);
-      } else if (elem.localName == 'tab') {
+        continue;
+      }
+      if (name == 'tab') {
         buf.write(' ');
-      } else if (elem.localName == 'br') {
+        continue;
+      }
+      if (name == 'br') {
         buf.write('\n');
+        continue;
+      }
+      final children = elem.children;
+      for (var i = children.length - 1; i >= 0; i--) {
+        final c = children[i];
+        if (c is XmlElement) stack.add(c);
       }
     }
     final text = buf.toString().trim();
@@ -677,7 +988,7 @@ class DocumentExtractService {
 
   /// 提取 `.pptx` 按页号排序的幻灯片正文与演讲者备注。
   static (String, int) extractPptxText(Uint8List bytes) {
-    final archive = ZipDecoder().decodeBytes(bytes);
+    final archive = _decodeArchiveSafely(bytes);
     final slidePattern = RegExp(
       r'^ppt/slides/slide(\d+)\.xml$',
       caseSensitive: false,
@@ -705,11 +1016,12 @@ class DocumentExtractService {
 
     final buf = StringBuffer();
     for (final (num, slideFile) in slides) {
-      final slideText = _extractDrawingMlText(slideFile.content as List<int>);
+      if (buf.length >= maxExtractedRawChars) break;
+      final slideText = _extractDrawingMlText(_readBoundedXmlEntry(slideFile));
       final noteFile = notesBySlide[num];
       final noteText = noteFile == null
           ? ''
-          : _extractDrawingMlText(noteFile.content as List<int>);
+          : _extractDrawingMlText(_readBoundedXmlEntry(noteFile));
       if (slideText.isEmpty && noteText.isEmpty) continue;
       buf.writeln('## 第 $num 页');
       if (slideText.isNotEmpty) buf.writeln(slideText);
@@ -721,26 +1033,43 @@ class DocumentExtractService {
     return (buf.toString().trim(), slides.length);
   }
 
-  static String _extractDrawingMlText(List<int> xmlBytes) {
-    final doc = XmlDocument.parse(utf8.decode(xmlBytes, allowMalformed: true));
+  static String _extractDrawingMlText(String xmlString) {
+    final doc = _parseXmlBounded(xmlString);
     final lines = <String>[];
-    for (final pElem in doc.descendants.whereType<XmlElement>().where(
-      (e) => e.localName == 'p',
-    )) {
-      final text = pElem.descendants
-          .whereType<XmlElement>()
-          .where((e) => e.localName == 't')
-          .map((e) => e.innerText)
-          .join()
-          .trim();
-      if (text.isNotEmpty) lines.add(text);
+    final stack = <XmlElement>[doc.rootElement];
+    while (stack.isNotEmpty && lines.length < 4000) {
+      final elem = stack.removeLast();
+      if (elem.localName == 'p') {
+        final lineBuf = StringBuffer();
+        final pStack = <XmlElement>[elem];
+        while (pStack.isNotEmpty) {
+          final inner = pStack.removeLast();
+          if (inner.localName == 't') {
+            lineBuf.write(inner.innerText);
+            continue;
+          }
+          final pChildren = inner.children;
+          for (var i = pChildren.length - 1; i >= 0; i--) {
+            final c = pChildren[i];
+            if (c is XmlElement) pStack.add(c);
+          }
+        }
+        final text = lineBuf.toString().trim();
+        if (text.isNotEmpty) lines.add(text);
+        continue;
+      }
+      final children = elem.children;
+      for (var i = children.length - 1; i >= 0; i--) {
+        final c = children[i];
+        if (c is XmlElement) stack.add(c);
+      }
     }
     return lines.join('\n');
   }
 
   /// 提取 `.xlsx` 共享字符串表与各工作表单元格（输出为 Markdown 表格）。
   static (String, int) extractXlsxText(Uint8List bytes) {
-    final archive = ZipDecoder().decodeBytes(bytes);
+    final archive = _decodeArchiveSafely(bytes);
     final sharedStrings = <String>[];
 
     final ssFile = archive.files.cast<ArchiveFile?>().firstWhere(
@@ -748,18 +1077,24 @@ class DocumentExtractService {
       orElse: () => null,
     );
     if (ssFile != null) {
-      final doc = XmlDocument.parse(
-        utf8.decode(ssFile.content as List<int>, allowMalformed: true),
-      );
-      for (final si in doc.descendants.whereType<XmlElement>().where(
-        (e) => e.localName == 'si',
-      )) {
-        final txt = si.descendants
-            .whereType<XmlElement>()
-            .where((e) => e.localName == 't')
-            .map((e) => e.innerText)
-            .join();
-        sharedStrings.add(txt);
+      final doc = _parseXmlBounded(_readBoundedXmlEntry(ssFile));
+      for (final si in doc.rootElement.children.whereType<XmlElement>()) {
+        if (si.localName != 'si') continue;
+        final buf = StringBuffer();
+        final sStack = <XmlElement>[si];
+        while (sStack.isNotEmpty) {
+          final el = sStack.removeLast();
+          if (el.localName == 't') {
+            buf.write(el.innerText);
+            continue;
+          }
+          final children = el.children;
+          for (var i = children.length - 1; i >= 0; i--) {
+            final c = children[i];
+            if (c is XmlElement) sStack.add(c);
+          }
+        }
+        sharedStrings.add(buf.toString());
       }
     }
 
@@ -778,17 +1113,23 @@ class DocumentExtractService {
 
     final buf = StringBuffer();
     for (final (sheetIndex, sheetFile) in sheets) {
-      final doc = XmlDocument.parse(
-        utf8.decode(sheetFile.content as List<int>, allowMalformed: true),
-      );
+      if (buf.length >= maxExtractedRawChars) break;
+      final doc = _parseXmlBounded(_readBoundedXmlEntry(sheetFile));
+      XmlElement? sheetData;
+      for (final child in doc.rootElement.children.whereType<XmlElement>()) {
+        if (child.localName == 'sheetData') {
+          sheetData = child;
+          break;
+        }
+      }
+      if (sheetData == null) continue;
       final rows = <List<String>>[];
-      for (final row in doc.descendants.whereType<XmlElement>().where(
-        (e) => e.localName == 'row',
-      )) {
+      for (final row in sheetData.children.whereType<XmlElement>()) {
+        if (row.localName != 'row') continue;
+        if (rows.length >= 2000) break;
         final cells = <String>[];
-        for (final c in row.children.whereType<XmlElement>().where(
-          (e) => e.localName == 'c',
-        )) {
+        for (final c in row.children.whereType<XmlElement>()) {
+          if (c.localName != 'c') continue;
           final type = c.getAttribute('t') ?? '';
           String val = '';
           if (type == 's') {
@@ -802,11 +1143,21 @@ class DocumentExtractService {
               val = sharedStrings[idx];
             }
           } else if (type == 'inlineStr') {
-            val = c.descendants
-                .whereType<XmlElement>()
-                .where((e) => e.localName == 't')
-                .map((e) => e.innerText)
-                .join();
+            final cellBuf = StringBuffer();
+            final cStack = <XmlElement>[c];
+            while (cStack.isNotEmpty) {
+              final el = cStack.removeLast();
+              if (el.localName == 't') {
+                cellBuf.write(el.innerText);
+                continue;
+              }
+              final children = el.children;
+              for (var i = children.length - 1; i >= 0; i--) {
+                final child = children[i];
+                if (child is XmlElement) cStack.add(child);
+              }
+            }
+            val = cellBuf.toString();
           } else {
             val = c.children
                 .whereType<XmlElement>()
@@ -836,6 +1187,7 @@ class DocumentExtractService {
         if (i == 0) {
           buf.writeln('| ${List.filled(maxCols, '---').join(' | ')} |');
         }
+        if (buf.length >= maxExtractedRawChars) break;
       }
       buf.writeln();
     }

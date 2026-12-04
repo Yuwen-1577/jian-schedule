@@ -170,7 +170,31 @@ void main() {
           return http.Response('{}', 200);
         }
 
-        // PostgREST push (POST /rest/v1/<table>)
+        // Conditional LWW push RPC (POST /rest/v1/rpc/sync_push_batch)
+        if (path == '/rest/v1/rpc/sync_push_batch' && request.method == 'POST') {
+          lastUsedSyncToken = request.headers['Authorization'];
+          final body = jsonDecode(request.body) as Map<String, dynamic>;
+          final table = body['p_table'] as String;
+          final rows = body['p_rows'] as List<dynamic>;
+          pushedTablesOrder.add(table);
+          pushedPayloads[table] = rows;
+          final nowServer = DateTime.now().toUtc().toIso8601String();
+          return http.Response.bytes(
+            utf8.encode(
+              jsonEncode([
+                for (final r in rows)
+                  {
+                    'id': (r as Map<String, dynamic>)['id'],
+                    'server_updated_at': nowServer,
+                    'status': 'applied',
+                  },
+              ]),
+            ),
+            200,
+          );
+        }
+
+        // Legacy PostgREST push fallback (POST /rest/v1/<table>)
         if (path.startsWith('/rest/v1/') && request.method == 'POST') {
           final table = path.substring('/rest/v1/'.length);
           lastUsedSyncToken = request.headers['Authorization'];
