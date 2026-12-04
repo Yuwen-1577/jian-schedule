@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
@@ -6,14 +7,49 @@ import 'package:flutter/services.dart';
 
 import '../theme/app_theme.dart';
 
-/// 与 Windows 原生 runner 通信的零依赖窗口控制器（无边框融合标题栏）。
+/// 从 Windows 剪贴板读取到的图片（内存 BMP 字节或图片文件路径）。
+class ClipboardImagePayload {
+  const ClipboardImagePayload({
+    this.bytes,
+    this.mimeType,
+    this.name,
+    this.filePath,
+  });
+
+  final Uint8List? bytes;
+  final String? mimeType;
+  final String? name;
+  final String? filePath;
+
+  bool get hasBytes => bytes != null && bytes!.isNotEmpty;
+  bool get hasFilePath => filePath != null && filePath!.trim().isNotEmpty;
+}
+
+/// 与 Windows 原生 runner 通信的零依赖窗口控制器（无边框融合标题栏、OLE 文件拖放、剪贴板识图、DPAPI 保护）。
 class DesktopWindowService {
   DesktopWindowService._() {
     if (isWindowsDesktop) {
       _channel.setMethodCallHandler((call) async {
-        if (call.method == 'onWindowMaximizedChanged' &&
-            call.arguments is bool) {
-          isMaximized.value = call.arguments as bool;
+        switch (call.method) {
+          case 'onWindowMaximizedChanged':
+            if (call.arguments is bool) {
+              isMaximized.value = call.arguments as bool;
+            }
+          case 'onFileDragEntered':
+            isFileDragging.value = true;
+          case 'onFileDragExited':
+            isFileDragging.value = false;
+          case 'onFilesDropped':
+            isFileDragging.value = false;
+            if (call.arguments is List) {
+              final paths = (call.arguments as List)
+                  .map((e) => e?.toString().trim() ?? '')
+                  .where((e) => e.isNotEmpty)
+                  .toList();
+              if (paths.isNotEmpty) {
+                _droppedFilesController.add(paths);
+              }
+            }
         }
       });
       _syncInitialMaximized();
@@ -26,13 +62,26 @@ class DesktopWindowService {
     'com.suda.yzune.class_schedule/window',
   );
 
-  /// 仅在真实 Windows 桌面运行态启用无边框窗口控制（测试环境与 Android/iOS 不启用）。
+  /// 仅在真实 Windows 桌面运行态启用原生窗口控制（测试环境与 Android/iOS 不启用）。
   static bool get isWindowsDesktop =>
       !kIsWeb &&
       Platform.isWindows &&
       !Platform.environment.containsKey('FLUTTER_TEST');
 
   final ValueNotifier<bool> isMaximized = ValueNotifier<bool>(false);
+  final ValueNotifier<bool> isFileDragging = ValueNotifier<bool>(false);
+  final StreamController<List<String>> _droppedFilesController =
+      StreamController<List<String>>.broadcast();
+
+  Stream<List<String>> get onFilesDropped => _droppedFilesController.stream;
+
+  /// 测试/调试辅助：模拟文件拖入事件。
+  @visibleForTesting
+  void emitDroppedFilesForTest(List<String> paths) {
+    if (paths.isNotEmpty) {
+      _droppedFilesController.add(paths);
+    }
+  }
 
   Future<void> _syncInitialMaximized() async {
     try {
@@ -58,6 +107,53 @@ class DesktopWindowService {
   Future<void> maximizeOrRestore() => _invoke('maximizeOrRestore');
   Future<void> close() => _invoke('close');
   Future<void> setDarkMode(bool dark) => _invoke('setDarkMode', dark);
+
+  Future<ClipboardImagePayload?> readClipboardImage() async {
+    if (!isWindowsDesktop) return null;
+    try {
+      final raw = await _channel.invokeMethod<dynamic>('readClipboardImage');
+      if (raw is! Map) return null;
+      final bytes = raw['bytes'];
+      final path = raw['path']?.toString();
+      if (bytes is Uint8List && bytes.isNotEmpty) {
+        return ClipboardImagePayload(
+          bytes: bytes,
+          mimeType: raw['mimeType']?.toString() ?? 'image/bmp',
+          name: raw['name']?.toString() ?? 'clipboard.bmp',
+        );
+      }
+      if (path != null && path.trim().isNotEmpty) {
+        return ClipboardImagePayload(filePath: path.trim());
+      }
+      return null;
+    } on MissingPluginException {
+      return null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<String?> protectSecret(String plain) async {
+    if (!isWindowsDesktop) return null;
+    try {
+      return await _channel.invokeMethod<String>('protectSecret', plain);
+    } on MissingPluginException {
+      return null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<String?> unprotectSecret(String cipher) async {
+    if (!isWindowsDesktop) return null;
+    try {
+      return await _channel.invokeMethod<String>('unprotectSecret', cipher);
+    } on MissingPluginException {
+      return null;
+    } catch (_) {
+      return null;
+    }
+  }
 }
 
 /// 可拖拽移动与双击最大化的透明窗口区域。

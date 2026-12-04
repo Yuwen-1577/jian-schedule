@@ -6,6 +6,7 @@ import '../../providers/workspace_provider.dart';
 import '../../theme/app_theme.dart';
 import '../../theme/responsive.dart';
 import '../../utils/constants.dart';
+import '../../widgets/ai_assistant_sheet.dart';
 import '../../widgets/desktop_window_bar.dart';
 import 'subject_edit_dialog.dart';
 import 'subject_space_view.dart';
@@ -16,7 +17,9 @@ import 'subject_space_view.dart';
 ///   - 选中具体课程时：直接全宽呈现该课程的专属工作台（带顶部面包屑返回总览）；
 ///   - 未选中时：呈现 48px 桌面顶栏 + 多列课程卡片网格总览。
 class SubjectsHubPage extends StatefulWidget {
-  const SubjectsHubPage({super.key});
+  const SubjectsHubPage({super.key, this.onOpenAiAssistant});
+
+  final VoidCallback? onOpenAiAssistant;
 
   @override
   State<SubjectsHubPage> createState() => _SubjectsHubPageState();
@@ -290,6 +293,13 @@ class _SubjectsHubPageState extends State<SubjectsHubPage> {
                     ],
                   ),
                 ),
+                IconButton(
+                  tooltip: '全局 AI 助手',
+                  icon: Icon(Icons.auto_awesome_outlined, color: cs.primary),
+                  onPressed: widget.onOpenAiAssistant ??
+                      () => AiAssistantSheet.show(context),
+                ),
+                const SizedBox(width: 2),
                 FilledButton.tonalIcon(
                   onPressed: _showCreateSubjectDialog,
                   icon: const Icon(Icons.add, size: 18),

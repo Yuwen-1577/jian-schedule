@@ -52,6 +52,7 @@ class AiQuizGenerator {
     required String markdownSource,
     int count = 6,
     String chapterHint = '',
+    AiCancelToken? cancelToken,
     Set<QuizQuestionKind> allowedKinds = const {
       QuizQuestionKind.single,
       QuizQuestionKind.multi,
@@ -96,6 +97,7 @@ $truncatedMaterial
     final rawOutput = await gateway.complete(
       systemPrompt: _systemPrompt,
       userPrompt: userPrompt,
+      cancelToken: cancelToken,
     );
 
     return parseGeneratedQuestions(

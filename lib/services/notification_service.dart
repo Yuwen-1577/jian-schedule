@@ -5,6 +5,7 @@ import 'package:timezone/timezone.dart' as tz;
 import 'package:timezone/data/latest.dart' as tz;
 import '../models/course.dart';
 import '../models/time_slot.dart';
+import '../models/workspace/task_event.dart';
 import '../utils/constants.dart';
 
 @immutable
@@ -20,6 +21,67 @@ class CourseReminderPlan {
   final Course course;
   final int week;
   final DateTime reminderTime;
+}
+
+@immutable
+class TaskReminderPlan {
+  const TaskReminderPlan({
+    required this.id,
+    required this.task,
+    required this.reminderTime,
+  });
+
+  final int id;
+  final TaskEvent task;
+  final DateTime reminderTime;
+}
+
+/// 纯函数：为未完成的 DDL 与考试生成有序、受配额限制的提醒计划。
+@visibleForTesting
+List<TaskReminderPlan> buildTaskReminderPlans({
+  required List<TaskEvent> tasks,
+  required DateTime now,
+  int maxPendingNotifications = 64,
+}) {
+  if (maxPendingNotifications <= 0) return const [];
+  final candidates = <TaskReminderPlan>[];
+
+  for (final task in tasks) {
+    if (task.isDone || task.sync.isDeleted) continue;
+    final minutes = task.reminderMinutesBefore;
+    if (minutes <= 0) continue;
+    final reminderTime = task.dueAt.subtract(Duration(minutes: minutes));
+    if (reminderTime.isBefore(now)) continue;
+    candidates.add(
+      TaskReminderPlan(
+        id: 0,
+        task: task,
+        reminderTime: reminderTime,
+      ),
+    );
+  }
+
+  candidates.sort((a, b) {
+    final byTime = a.reminderTime.compareTo(b.reminderTime);
+    return byTime != 0 ? byTime : a.task.id.compareTo(b.task.id);
+  });
+
+  final usedIds = <int>{};
+  final plans = <TaskReminderPlan>[];
+  for (final candidate in candidates.take(maxPendingNotifications)) {
+    var id = stableId('task:${candidate.task.id}');
+    while (!usedIds.add(id)) {
+      id = (id + 1) & 0x7fffffff;
+    }
+    plans.add(
+      TaskReminderPlan(
+        id: id,
+        task: candidate.task,
+        reminderTime: candidate.reminderTime,
+      ),
+    );
+  }
+  return plans;
 }
 
 /// Builds a chronological, bounded list of reminders for the rest of a term.
@@ -205,7 +267,7 @@ class NotificationService {
   }) async {
     if (!_initialized) return;
 
-    await cancelAll();
+    await _cancelCourseRemindersOnly();
     final now = DateTime.now();
     final plans = buildCourseReminderPlans(
       courses: courses,
@@ -252,6 +314,79 @@ class NotificationService {
       'Scheduled ${plans.length} future course reminders '
       '(limit: $maxPendingNotifications)',
     );
+  }
+
+  /// 为当前学期的未完成 DDL 与考试安排本地提醒（使用独立频道与 payload 前缀，不冲掉课程提醒）。
+  Future<void> scheduleTaskReminders({
+    required List<TaskEvent> tasks,
+    int maxPendingNotifications = 64,
+  }) async {
+    if (!_initialized) return;
+
+    await _cancelTaskRemindersOnly();
+    final plans = buildTaskReminderPlans(
+      tasks: tasks,
+      now: DateTime.now(),
+      maxPendingNotifications: maxPendingNotifications,
+    );
+
+    for (final plan in plans) {
+      final task = plan.task;
+      final prefix = task.kind == TaskEventKind.exam ? '考试提醒' : 'DDL 提醒';
+      final leadLabel = task.reminderMinutesBefore >= 60
+          ? '${(task.reminderMinutesBefore / 60).round()}小时后'
+          : '${task.reminderMinutesBefore}分钟后';
+      final bodyParts = <String>[
+        if (task.location.trim().isNotEmpty) '地点：${task.location.trim()}',
+        if (task.note.trim().isNotEmpty) task.note.trim(),
+      ];
+
+      await _plugin.zonedSchedule(
+        plan.id,
+        '$prefix · ${task.title}（$leadLabel）',
+        bodyParts.join(' · '),
+        tz.TZDateTime.from(plan.reminderTime, tz.local),
+        const NotificationDetails(
+          android: AndroidNotificationDetails(
+            'task_ddl_reminder',
+            'DDL 与考试提醒',
+            channelDescription: '作业截止与考试前自动提醒',
+            importance: Importance.high,
+            priority: Priority.high,
+            icon: '@mipmap/ic_launcher',
+          ),
+          iOS: DarwinNotificationDetails(
+            presentAlert: true,
+            presentBadge: true,
+            presentSound: true,
+          ),
+        ),
+        androidScheduleMode: AndroidScheduleMode.inexactAllowWhileIdle,
+        uiLocalNotificationDateInterpretation:
+            UILocalNotificationDateInterpretation.absoluteTime,
+        payload: 'task:${task.id}',
+      );
+    }
+
+    debugPrint('Scheduled ${plans.length} future task/exam reminders');
+  }
+
+  Future<void> _cancelCourseRemindersOnly() async {
+    final pending = await _plugin.pendingNotificationRequests();
+    for (final request in pending) {
+      if (!(request.payload?.startsWith('task:') ?? false)) {
+        await _plugin.cancel(request.id);
+      }
+    }
+  }
+
+  Future<void> _cancelTaskRemindersOnly() async {
+    final pending = await _plugin.pendingNotificationRequests();
+    for (final request in pending) {
+      if (request.payload?.startsWith('task:') ?? false) {
+        await _plugin.cancel(request.id);
+      }
+    }
   }
 
   /// 取消所有通知

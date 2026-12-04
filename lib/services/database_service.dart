@@ -7,6 +7,7 @@ import 'package:path_provider/path_provider.dart';
 import 'package:sqflite/sqflite.dart';
 import 'package:uuid/uuid.dart';
 
+import '../models/ai/ai_action_plan.dart';
 import '../models/course.dart';
 import '../models/schedule_set.dart';
 import '../models/time_slot.dart';
@@ -55,11 +56,17 @@ class DatabaseService {
     );
   }
 
+  static const List<int> _sqliteMagicHeader = <int>[
+    0x53, 0x51, 0x4C, 0x69, 0x74, 0x65, 0x20, 0x66,
+    0x6F, 0x72, 0x6D, 0x61, 0x74, 0x20, 0x33, 0x00,
+  ];
+
   /// 解析跨平台安全持久化数据库路径：
   /// - Android：沿用标准 `getDatabasesPath()/schedule.db`；
   /// - Windows（非测试环境）：落盘到 `%APPDATA%\...\schedule.db`（`getApplicationSupportDirectory`），
   ///   避免独立 Release `.exe` 在只读安装目录或不同工作目录启动时丢失数据，
-  ///   并自动一次性迁移旧版 `.dart_tool/sqflite_common_ffi/databases/schedule.db`。
+  ///   并通过 `VACUUM INTO` + `PRAGMA integrity_check` + 同目录原子 `rename`
+  ///   无损迁移旧版数据库（绝不复制 `-shm` 共享内存索引，且自动隔离损坏或 0 字节的目标文件）。
   @visibleForTesting
   static Future<String> resolveDatabaseFilePath({
     Future<String> Function()? appSupportDirResolver,
@@ -84,25 +91,125 @@ class DatabaseService {
     final targetPath = join(dbDir.path, 'schedule.db');
     final targetFile = File(targetPath);
 
+    // 若目标库为空文件或 SQLite 文件已损坏，先隔离再尝试从旧库无损恢复
+    if (await targetFile.exists()) {
+      final targetLen = await targetFile.length();
+      final isCorruptTarget =
+          targetLen == 0 ||
+          (await _hasSqliteHeader(targetFile) &&
+              !await _verifySqliteIntegrity(targetPath));
+      if (isCorruptTarget) {
+        final quarantinePath =
+            '$targetPath.corrupt.${DateTime.now().millisecondsSinceEpoch}';
+        try {
+          await targetFile.rename(quarantinePath);
+          await _deleteFileQuietly('$targetPath-wal');
+          await _deleteFileQuietly('$targetPath-shm');
+          debugPrint(
+            'Quarantined corrupt Windows SQLite database to $quarantinePath',
+          );
+        } catch (e) {
+          debugPrint('Failed to quarantine corrupt DB: $e');
+        }
+      }
+    }
+
     if (!await targetFile.exists()) {
+      String? tempPath;
       try {
         final legacyDir = await (legacyDbDirResolver ?? getDatabasesPath)();
         final legacyFile = File(join(legacyDir, 'schedule.db'));
-        if (legacyFile.path != targetFile.path && await legacyFile.exists()) {
-          await legacyFile.copy(targetPath);
-          for (final suffix in const ['-wal', '-shm']) {
-            final sidecar = File('${legacyFile.path}$suffix');
-            if (await sidecar.exists()) {
-              await sidecar.copy('$targetPath$suffix');
+        final isSamePath =
+            normalize(legacyFile.path).toLowerCase() ==
+            normalize(targetFile.path).toLowerCase();
+        if (!isSamePath && await legacyFile.exists()) {
+          tempPath = join(
+            dbDir.path,
+            'schedule.db.migrating.${DateTime.now().microsecondsSinceEpoch}.tmp',
+          );
+          if (await _hasSqliteHeader(legacyFile)) {
+            final legacyDb = await openDatabase(
+              legacyFile.path,
+              singleInstance: false,
+            );
+            try {
+              final escapedTemp = tempPath.replaceAll("'", "''");
+              await legacyDb.execute("VACUUM INTO '$escapedTemp'");
+            } finally {
+              await legacyDb.close();
             }
+            final intact = await _verifySqliteIntegrity(tempPath);
+            if (!intact) {
+              throw StateError('迁移后的 SQLite 完整性校验失败');
+            }
+          } else {
+            // 非 SQLite 占位文件（如单元测试桩）：同样经临时文件原子重命名，且绝不拷贝 -shm
+            await legacyFile.copy(tempPath);
           }
-          debugPrint('Migrated Windows SQLite database to $targetPath');
+
+          await _deleteFileQuietly('$targetPath-wal');
+          await _deleteFileQuietly('$targetPath-shm');
+          await File(tempPath).rename(targetPath);
+          tempPath = null;
+          debugPrint('Atomically migrated Windows SQLite database to $targetPath');
         }
       } catch (e) {
+        if (tempPath != null) {
+          await _deleteFileQuietly(tempPath);
+          await _deleteFileQuietly('$tempPath-wal');
+          await _deleteFileQuietly('$tempPath-shm');
+        }
         debugPrint('Legacy Windows DB migration skipped: $e');
       }
     }
     return targetPath;
+  }
+
+  static Future<bool> _hasSqliteHeader(File file) async {
+    try {
+      if (await file.length() < _sqliteMagicHeader.length) return false;
+      final raf = await file.open();
+      try {
+        final bytes = await raf.read(_sqliteMagicHeader.length);
+        if (bytes.length < _sqliteMagicHeader.length) return false;
+        for (var i = 0; i < _sqliteMagicHeader.length; i++) {
+          if (bytes[i] != _sqliteMagicHeader[i]) return false;
+        }
+        return true;
+      } finally {
+        await raf.close();
+      }
+    } catch (_) {
+      return false;
+    }
+  }
+
+  static Future<bool> _verifySqliteIntegrity(String dbPath) async {
+    Database? db;
+    try {
+      db = await openDatabase(dbPath, readOnly: true, singleInstance: false);
+      final rows = await db.rawQuery('PRAGMA integrity_check');
+      if (rows.length != 1) return false;
+      final value = rows.first.values.first?.toString().trim().toLowerCase();
+      return value == 'ok';
+    } catch (_) {
+      return false;
+    } finally {
+      if (db != null) {
+        try {
+          await db.close();
+        } catch (_) {}
+      }
+    }
+  }
+
+  static Future<void> _deleteFileQuietly(String path) async {
+    try {
+      final f = File(path);
+      if (await f.exists()) {
+        await f.delete();
+      }
+    } catch (_) {}
   }
 
   @visibleForTesting
@@ -193,10 +300,10 @@ class DatabaseService {
 
   Future<void> setSyncMeta(String key, String value) async {
     final db = await database;
-    await db.insert('sync_meta', {
+    await WorkspaceDatabaseSchema.upsertRowSafe(db, 'sync_meta', {
       'key': key,
       'value': value,
-    }, conflictAlgorithm: ConflictAlgorithm.replace);
+    }, conflictColumn: 'key');
   }
 
   Future<String?> getCurrentOwnerId() => getSyncMeta('current_owner_id');
@@ -220,10 +327,10 @@ class DatabaseService {
         );
         updatedTotal += count;
       }
-      await txn.insert('sync_meta', {
+      await WorkspaceDatabaseSchema.upsertRowSafe(txn, 'sync_meta', {
         'key': 'current_owner_id',
         'value': ownerId,
-      }, conflictAlgorithm: ConflictAlgorithm.replace);
+      }, conflictColumn: 'key');
     });
 
     return updatedTotal;
@@ -325,11 +432,7 @@ class DatabaseService {
               table,
               rawRow,
             );
-            await txn.insert(
-              table,
-              normalized,
-              conflictAlgorithm: ConflictAlgorithm.replace,
-            );
+            await WorkspaceDatabaseSchema.upsertRowSafe(txn, table, normalized);
             appliedCount++;
           }
         }
@@ -368,10 +471,10 @@ class DatabaseService {
     final updated = semester.copyWith(
       sync: semester.sync.markDirty(ownerId: ownerId),
     );
-    await db.insert(
+    await WorkspaceDatabaseSchema.upsertRowSafe(
+      db,
       'semesters',
       updated.toMap(),
-      conflictAlgorithm: ConflictAlgorithm.replace,
     );
   }
 
@@ -490,10 +593,10 @@ class DatabaseService {
     final updated = subject.copyWith(
       sync: subject.sync.markDirty(ownerId: ownerId),
     );
-    await db.insert(
+    await WorkspaceDatabaseSchema.upsertRowSafe(
+      db,
       'subjects',
       updated.toMap(),
-      conflictAlgorithm: ConflictAlgorithm.replace,
     );
   }
 
@@ -580,10 +683,10 @@ class DatabaseService {
     final db = await database;
     final ownerId = slot.sync.ownerId ?? await getCurrentOwnerId();
     final updated = slot.copyWith(sync: slot.sync.markDirty(ownerId: ownerId));
-    await db.insert(
+    await WorkspaceDatabaseSchema.upsertRowSafe(
+      db,
       'schedule_slots',
       updated.toMap(),
-      conflictAlgorithm: ConflictAlgorithm.replace,
     );
   }
 
@@ -634,10 +737,10 @@ class DatabaseService {
     final updated = event.copyWith(
       sync: event.sync.markDirty(ownerId: ownerId),
     );
-    await db.insert(
+    await WorkspaceDatabaseSchema.upsertRowSafe(
+      db,
       'task_events',
       updated.toMap(),
-      conflictAlgorithm: ConflictAlgorithm.replace,
     );
   }
 
@@ -687,10 +790,10 @@ class DatabaseService {
     final db = await database;
     final ownerId = note.sync.ownerId ?? await getCurrentOwnerId();
     final updated = note.copyWith(sync: note.sync.markDirty(ownerId: ownerId));
-    await db.insert(
+    await WorkspaceDatabaseSchema.upsertRowSafe(
+      db,
       'course_notes',
       updated.toMap(),
-      conflictAlgorithm: ConflictAlgorithm.replace,
     );
   }
 
@@ -748,18 +851,16 @@ class DatabaseService {
     final db = await database;
     final ownerId = await getCurrentOwnerId();
     await db.transaction((txn) async {
-      final batch = txn.batch();
       for (final q in questions) {
         final updated = q.copyWith(
           sync: q.sync.markDirty(ownerId: q.sync.ownerId ?? ownerId),
         );
-        batch.insert(
+        await WorkspaceDatabaseSchema.upsertRowSafe(
+          txn,
           'quiz_questions',
           updated.toMap(),
-          conflictAlgorithm: ConflictAlgorithm.replace,
         );
       }
-      await batch.commit(noResult: true);
     });
   }
 
@@ -770,32 +871,34 @@ class DatabaseService {
   }) async {
     final db = await database;
     final ownerId = await getCurrentOwnerId();
-    final existing = await db.query(
-      'quiz_attempts',
-      where: 'question_id = ? AND deleted_at IS NULL',
-      whereArgs: [questionId],
-      limit: 1,
-    );
-    final QuizAttempt next;
-    if (existing.isEmpty) {
-      final now = (clock ?? DateTime.now()).toUtc();
-      next = QuizAttempt(
-        questionId: questionId,
-        isWrong: !correct,
-        wrongCount: correct ? 0 : 1,
-        correctCount: correct ? 1 : 0,
-        lastReviewedAt: now,
-        sync: SyncMetadata.now(ownerId: ownerId, clock: now),
+    await db.transaction((txn) async {
+      final existing = await txn.query(
+        'quiz_attempts',
+        where: 'question_id = ? AND deleted_at IS NULL',
+        whereArgs: [questionId],
+        limit: 1,
       );
-    } else {
-      final current = QuizAttempt.fromMap(existing.first);
-      next = current.recordResult(correct: correct, clock: clock);
-    }
-    await db.insert(
-      'quiz_attempts',
-      next.toMap(),
-      conflictAlgorithm: ConflictAlgorithm.replace,
-    );
+      final QuizAttempt next;
+      if (existing.isEmpty) {
+        final now = (clock ?? DateTime.now()).toUtc();
+        next = QuizAttempt(
+          questionId: questionId,
+          isWrong: !correct,
+          wrongCount: correct ? 0 : 1,
+          correctCount: correct ? 1 : 0,
+          lastReviewedAt: now,
+          sync: SyncMetadata.now(ownerId: ownerId, clock: now),
+        );
+      } else {
+        final current = QuizAttempt.fromMap(existing.first);
+        next = current.recordResult(correct: correct, clock: clock);
+      }
+      await WorkspaceDatabaseSchema.upsertRowSafe(
+        txn,
+        'quiz_attempts',
+        next.toMap(),
+      );
+    });
   }
 
   // ============ 原生 WakeUp .bin 导入（独立新建学期，不破坏旧数据） ============
@@ -817,13 +920,14 @@ class DatabaseService {
     );
 
     await db.transaction((txn) async {
-      await txn.insert(
+      await WorkspaceDatabaseSchema.upsertRowSafe(
+        txn,
         'semesters',
         semester.toMap(),
-        conflictAlgorithm: ConflictAlgorithm.replace,
       );
       for (final slot in result.timeSlots) {
-        await txn.insert(
+        await WorkspaceDatabaseSchema.upsertRowSafe(
+          txn,
           'semester_time_slots',
           SemesterTimeSlot(
             id: slot.id,
@@ -833,11 +937,11 @@ class DatabaseService {
             endTime: slot.endTime,
             sync: slot.sync.markDirty(ownerId: ownerId),
           ).toMap(),
-          conflictAlgorithm: ConflictAlgorithm.replace,
         );
       }
       for (final subject in result.subjects) {
-        await txn.insert(
+        await WorkspaceDatabaseSchema.upsertRowSafe(
+          txn,
           'subjects',
           subject
               .copyWith(
@@ -845,16 +949,15 @@ class DatabaseService {
                 sync: subject.sync.markDirty(ownerId: ownerId),
               )
               .toMap(),
-          conflictAlgorithm: ConflictAlgorithm.replace,
         );
       }
       for (final scheduleSlot in result.slots) {
-        await txn.insert(
+        await WorkspaceDatabaseSchema.upsertRowSafe(
+          txn,
           'schedule_slots',
           scheduleSlot
               .copyWith(sync: scheduleSlot.sync.markDirty(ownerId: ownerId))
               .toMap(),
-          conflictAlgorithm: ConflictAlgorithm.replace,
         );
       }
     });
@@ -901,10 +1004,10 @@ class DatabaseService {
       sync: sync,
     );
     await db.transaction((txn) async {
-      await txn.insert(
+      await WorkspaceDatabaseSchema.upsertRowSafe(
+        txn,
         'semesters',
         semester.toMap(),
-        conflictAlgorithm: ConflictAlgorithm.replace,
       );
       final existingSlots = await txn.query(
         'semester_time_slots',
@@ -914,7 +1017,8 @@ class DatabaseService {
       );
       if (existingSlots.isEmpty) {
         for (final slot in defaultTimeSlots) {
-          await txn.insert(
+          await WorkspaceDatabaseSchema.upsertRowSafe(
+            txn,
             'semester_time_slots',
             SemesterTimeSlot(
               id: const Uuid().v4(),
@@ -924,7 +1028,6 @@ class DatabaseService {
               endTime: slot.endTime,
               sync: sync,
             ).toMap(),
-            conflictAlgorithm: ConflictAlgorithm.replace,
           );
         }
       }
@@ -1067,10 +1170,10 @@ class DatabaseService {
           reminderMinutesBefore: course.reminderMinutesBefore,
           sync: sync,
         );
-        await txn.insert(
+        await WorkspaceDatabaseSchema.upsertRowSafe(
+          txn,
           'schedule_slots',
           slot.toMap(),
-          conflictAlgorithm: ConflictAlgorithm.replace,
         );
       }
     });
@@ -1099,7 +1202,8 @@ class DatabaseService {
           course: course,
           sync: sync,
         );
-        await txn.insert(
+        await WorkspaceDatabaseSchema.upsertRowSafe(
+          txn,
           'schedule_slots',
           ScheduleSlot(
             id: course.id,
@@ -1112,7 +1216,6 @@ class DatabaseService {
             reminderMinutesBefore: course.reminderMinutesBefore,
             sync: sync,
           ).toMap(),
-          conflictAlgorithm: ConflictAlgorithm.replace,
         );
         return;
       }
@@ -1343,10 +1446,10 @@ class DatabaseService {
       note: course.note.trim(),
       sync: sync,
     );
-    await txn.insert(
+    await WorkspaceDatabaseSchema.upsertRowSafe(
+      txn,
       'subjects',
       subject.toMap(),
-      conflictAlgorithm: ConflictAlgorithm.replace,
     );
     return subject.id;
   }
@@ -1383,39 +1486,41 @@ class DatabaseService {
     final ownerId = await getCurrentOwnerId();
     final now = DateTime.now().toUtc();
 
-    final existing = await db.query(
-      'semester_time_slots',
-      where: 'semester_id = ? AND period = ? AND deleted_at IS NULL',
-      whereArgs: [targetSemId, slot.period],
-      limit: 1,
-    );
-    if (existing.isNotEmpty) {
-      await db.update(
+    await db.transaction((txn) async {
+      final existing = await txn.query(
         'semester_time_slots',
-        {
-          'start_time': slot.startTime,
-          'end_time': slot.endTime,
-          'owner_id': existing.first['owner_id'] ?? ownerId,
-          'updated_at': now.toIso8601String(),
-          'sync_status': SyncStatus.dirty.code,
-        },
-        where: 'id = ?',
-        whereArgs: [existing.first['id']],
+        where: 'semester_id = ? AND period = ? AND deleted_at IS NULL',
+        whereArgs: [targetSemId, slot.period],
+        limit: 1,
       );
-    } else {
-      await db.insert(
-        'semester_time_slots',
-        SemesterTimeSlot(
-          id: const Uuid().v4(),
-          semesterId: targetSemId,
-          period: slot.period,
-          startTime: slot.startTime,
-          endTime: slot.endTime,
-          sync: SyncMetadata.now(ownerId: ownerId, clock: now),
-        ).toMap(),
-        conflictAlgorithm: ConflictAlgorithm.replace,
-      );
-    }
+      if (existing.isNotEmpty) {
+        await txn.update(
+          'semester_time_slots',
+          {
+            'start_time': slot.startTime,
+            'end_time': slot.endTime,
+            'owner_id': existing.first['owner_id'] ?? ownerId,
+            'updated_at': now.toIso8601String(),
+            'sync_status': SyncStatus.dirty.code,
+          },
+          where: 'id = ?',
+          whereArgs: [existing.first['id']],
+        );
+      } else {
+        await WorkspaceDatabaseSchema.upsertRowSafe(
+          txn,
+          'semester_time_slots',
+          SemesterTimeSlot(
+            id: const Uuid().v4(),
+            semesterId: targetSemId,
+            period: slot.period,
+            startTime: slot.startTime,
+            endTime: slot.endTime,
+            sync: SyncMetadata.now(ownerId: ownerId, clock: now),
+          ).toMap(),
+        );
+      }
+    });
   }
 
   Future<void> saveTimeSlots(List<TimeSlot> slots, {String? semesterId}) async {
@@ -1439,7 +1544,8 @@ class DatabaseService {
         whereArgs: [targetSemId],
       );
       for (final slot in slots) {
-        await txn.insert(
+        await WorkspaceDatabaseSchema.upsertRowSafe(
+          txn,
           'semester_time_slots',
           SemesterTimeSlot(
             id: const Uuid().v4(),
@@ -1449,7 +1555,6 @@ class DatabaseService {
             endTime: slot.endTime,
             sync: sync,
           ).toMap(),
-          conflictAlgorithm: ConflictAlgorithm.replace,
         );
       }
     });
@@ -1467,25 +1572,440 @@ class DatabaseService {
     return rows.first['id'] as String;
   }
 
-  // ============ JSON 导出 / 导入（兼容 v1.0 / v2.0） ============
+  // ============ JSON 导出 / 导入（v3.0 全量 8 表工作台 + 向下兼容 v1.0 / v2.0） ============
 
   Future<String> exportToJson({String? activeSemesterId}) async {
-    final courses = await getCourses();
-    final timeSlots = await getTimeSlots(semesterId: activeSemesterId);
-    final scheduleSets = await getScheduleSets();
-    final data = {
-      'version': '2.0',
-      'exportDate': DateTime.now().toIso8601String(),
-      'scheduleSets': scheduleSets.map((s) => s.toMap()).toList(),
-      'courses': courses.map((c) => c.toMap()).toList(),
-      'timeSlots': timeSlots.map((t) => t.toMap()).toList(),
+    final db = await database;
+    final semesterRows = await db.query(
+      'semesters',
+      where: 'deleted_at IS NULL',
+      orderBy: 'sort_order ASC, created_at ASC',
+    );
+    final activeSemIds = semesterRows.map((r) => r['id'] as String).toSet();
+
+    final rawTimeSlots = await db.query(
+      'semester_time_slots',
+      where: 'deleted_at IS NULL',
+      orderBy: 'semester_id ASC, period ASC',
+    );
+    final timeSlots = rawTimeSlots
+        .where((r) => activeSemIds.contains(r['semester_id']))
+        .map((r) => SemesterTimeSlot.fromMap(r))
+        .toList();
+
+    final rawSubjects = await db.query(
+      'subjects',
+      where: 'deleted_at IS NULL',
+      orderBy: 'semester_id ASC, name ASC',
+    );
+    final subjects = rawSubjects
+        .where((r) => activeSemIds.contains(r['semester_id']))
+        .map((r) => Subject.fromMap(r))
+        .toList();
+    final activeSubjectIds = subjects.map((s) => s.id).toSet();
+
+    final rawScheduleSlots = await db.query(
+      'schedule_slots',
+      where: 'deleted_at IS NULL',
+      orderBy: 'subject_id ASC, day ASC, start_period ASC',
+    );
+    final scheduleSlots = rawScheduleSlots
+        .where((r) => activeSubjectIds.contains(r['subject_id']))
+        .map((r) => ScheduleSlot.fromMap(r))
+        .toList();
+
+    final rawTasks = await db.query(
+      'task_events',
+      where: 'deleted_at IS NULL',
+      orderBy: 'semester_id ASC, due_at ASC',
+    );
+    final taskEvents = rawTasks
+        .where((r) => activeSemIds.contains(r['semester_id']))
+        .map((r) {
+          final task = TaskEvent.fromMap(r);
+          if (task.subjectId != null &&
+              !activeSubjectIds.contains(task.subjectId)) {
+            return task.copyWith(clearSubject: true);
+          }
+          return task;
+        })
+        .toList();
+
+    final rawNotes = await db.query(
+      'course_notes',
+      where: 'deleted_at IS NULL',
+      orderBy: 'subject_id ASC, is_pinned DESC, updated_at DESC',
+    );
+    final courseNotes = rawNotes
+        .where((r) => activeSubjectIds.contains(r['subject_id']))
+        .map((r) => CourseNote.fromMap(r))
+        .toList();
+
+    final rawQuestions = await db.query(
+      'quiz_questions',
+      where: 'deleted_at IS NULL',
+      orderBy: 'subject_id ASC, chapter ASC, created_at ASC',
+    );
+    final quizQuestions = rawQuestions
+        .where((r) => activeSubjectIds.contains(r['subject_id']))
+        .map((r) => QuizQuestion.fromMap(r))
+        .toList();
+    final activeQuestionIds = quizQuestions.map((q) => q.id).toSet();
+
+    final rawAttempts = await db.query(
+      'quiz_attempts',
+      where: 'deleted_at IS NULL',
+      orderBy: 'question_id ASC, last_reviewed_at DESC',
+    );
+    final seenAttemptQuestions = <String>{};
+    final quizAttempts = <QuizAttempt>[];
+    for (final row in rawAttempts) {
+      final qId = row['question_id'] as String?;
+      if (qId == null ||
+          !activeQuestionIds.contains(qId) ||
+          !seenAttemptQuestions.add(qId)) {
+        continue;
+      }
+      quizAttempts.add(QuizAttempt.fromMap(row));
+    }
+
+    final semesters = semesterRows.map(Semester.fromMap).toList();
+    final resolvedActiveSemId =
+        (activeSemesterId != null && activeSemIds.contains(activeSemesterId))
+            ? activeSemesterId
+            : (semesters.isNotEmpty ? semesters.first.id : null);
+
+    final data = <String, dynamic>{
+      'version': '3.0',
+      'exportDate': DateTime.now().toUtc().toIso8601String(),
+      'activeSemesterId': resolvedActiveSemId,
+      'semesters': semesters
+          .map(
+            (s) => {
+              'id': s.id,
+              'name': s.name,
+              'semester_start': s.semesterStart.toIso8601String(),
+              'max_weeks': s.maxWeeks,
+              'sort_order': s.sortOrder,
+              'created_at': s.sync.createdAt.toUtc().toIso8601String(),
+              'updated_at': s.sync.updatedAt.toUtc().toIso8601String(),
+            },
+          )
+          .toList(),
+      'semesterTimeSlots': timeSlots
+          .map(
+            (t) => {
+              'id': t.id,
+              'semester_id': t.semesterId,
+              'period': t.period,
+              'start_time': t.startTime,
+              'end_time': t.endTime,
+              'created_at': t.sync.createdAt.toUtc().toIso8601String(),
+              'updated_at': t.sync.updatedAt.toUtc().toIso8601String(),
+            },
+          )
+          .toList(),
+      'subjects': subjects
+          .map(
+            (s) => {
+              'id': s.id,
+              'semester_id': s.semesterId,
+              'name': s.name,
+              'teacher': s.teacher,
+              'color_value': s.colorValue,
+              'note': s.note,
+              'created_at': s.sync.createdAt.toUtc().toIso8601String(),
+              'updated_at': s.sync.updatedAt.toUtc().toIso8601String(),
+            },
+          )
+          .toList(),
+      'scheduleSlots': scheduleSlots
+          .map(
+            (sl) => {
+              'id': sl.id,
+              'subject_id': sl.subjectId,
+              'day': sl.day,
+              'start_period': sl.startPeriod,
+              'duration': sl.duration,
+              'room': sl.room,
+              'active_weeks': sl.activeWeeks,
+              'reminder_minutes_before': sl.reminderMinutesBefore,
+              'created_at': sl.sync.createdAt.toUtc().toIso8601String(),
+              'updated_at': sl.sync.updatedAt.toUtc().toIso8601String(),
+            },
+          )
+          .toList(),
+      'taskEvents': taskEvents
+          .map(
+            (t) => {
+              'id': t.id,
+              'semester_id': t.semesterId,
+              'subject_id': t.subjectId,
+              'kind': t.kind.value,
+              'title': t.title,
+              'due_at': t.dueAt.toUtc().toIso8601String(),
+              'location': t.location,
+              'note': t.note,
+              'is_done': t.isDone,
+              'reminder_minutes_before': t.reminderMinutesBefore,
+              'created_at': t.sync.createdAt.toUtc().toIso8601String(),
+              'updated_at': t.sync.updatedAt.toUtc().toIso8601String(),
+            },
+          )
+          .toList(),
+      'courseNotes': courseNotes
+          .map(
+            (n) => {
+              'id': n.id,
+              'subject_id': n.subjectId,
+              'title': n.title,
+              'markdown': n.markdown,
+              'is_pinned': n.isPinned,
+              'created_at': n.sync.createdAt.toUtc().toIso8601String(),
+              'updated_at': n.sync.updatedAt.toUtc().toIso8601String(),
+            },
+          )
+          .toList(),
+      'quizQuestions': quizQuestions
+          .map(
+            (q) => {
+              'id': q.id,
+              'subject_id': q.subjectId,
+              'chapter': q.chapter,
+              'kind': q.kind.value,
+              'stem': q.stem,
+              'options': q.options,
+              'answer': q.answer,
+              'explanation': q.explanation,
+              'created_at': q.sync.createdAt.toUtc().toIso8601String(),
+              'updated_at': q.sync.updatedAt.toUtc().toIso8601String(),
+            },
+          )
+          .toList(),
+      'quizAttempts': quizAttempts
+          .map(
+            (a) => {
+              'id': a.id,
+              'question_id': a.questionId,
+              'is_wrong': a.isWrong,
+              'wrong_count': a.wrongCount,
+              'correct_count': a.correctCount,
+              'last_reviewed_at': a.lastReviewedAt.toUtc().toIso8601String(),
+              'created_at': a.sync.createdAt.toUtc().toIso8601String(),
+              'updated_at': a.sync.updatedAt.toUtc().toIso8601String(),
+            },
+          )
+          .toList(),
     };
     return const JsonEncoder.withIndent('  ').convert(data);
   }
 
-  Future<Map<String, dynamic>> importFromJson(String jsonStr) async {
+  /// 覆盖导入前自动将当前全量工作台数据落盘为安全恢复点（最多保留最近 [keepLatest] 份）。
+  Future<String?> createAutoRestorePoint({
+    Future<String> Function()? restorePointDirResolver,
+    int keepLatest = 5,
+  }) async {
+    if (kIsWeb) return null;
+    if (restorePointDirResolver == null &&
+        (_injectedDb != null ||
+            Platform.environment.containsKey('FLUTTER_TEST'))) {
+      return null;
+    }
+
     try {
-      final imported = ScheduleDataValidator.parseBackupJson(jsonStr);
+      final baseDirPath =
+          await (restorePointDirResolver ??
+              () async => (await getApplicationSupportDirectory()).path)();
+      final backupDir = Directory(join(baseDirPath, 'backups'));
+      if (!await backupDir.exists()) {
+        await backupDir.create(recursive: true);
+      }
+
+      final now = DateTime.now();
+      final stamp =
+          '${now.year.toString().padLeft(4, '0')}'
+          '${now.month.toString().padLeft(2, '0')}'
+          '${now.day.toString().padLeft(2, '0')}_'
+          '${now.hour.toString().padLeft(2, '0')}'
+          '${now.minute.toString().padLeft(2, '0')}'
+          '${now.second.toString().padLeft(2, '0')}_'
+          '${now.millisecond.toString().padLeft(3, '0')}';
+      final targetPath = join(backupDir.path, 'auto_restore_point_$stamp.json');
+      final tempPath = '$targetPath.tmp';
+      final jsonStr = await exportToJson();
+      final tempFile = File(tempPath);
+      await tempFile.writeAsString(jsonStr, flush: true);
+      await tempFile.rename(targetPath);
+
+      // 滚动清理超出上限的旧恢复点
+      final existing = backupDir
+          .listSync()
+          .whereType<File>()
+          .where((f) => basename(f.path).startsWith('auto_restore_point_'))
+          .toList()
+        ..sort((a, b) => basename(b.path).compareTo(basename(a.path)));
+      if (existing.length > keepLatest) {
+        for (final stale in existing.sublist(keepLatest)) {
+          try {
+            await stale.delete();
+          } catch (_) {}
+        }
+      }
+      return targetPath;
+    } catch (e) {
+      debugPrint('Auto restore point skipped: $e');
+      return null;
+    }
+  }
+
+  Future<Map<String, dynamic>> importFromJson(
+    String jsonStr, {
+    Future<String> Function()? restorePointDirResolver,
+  }) async {
+    try {
+      final envelope = ScheduleDataValidator.parseAnyBackupJson(jsonStr);
+      final db = await database;
+      final ownerId = await getCurrentOwnerId();
+      final now = DateTime.now().toUtc();
+      final nowIso = now.toIso8601String();
+      final sync = SyncMetadata.now(ownerId: ownerId, clock: now);
+
+      if (envelope.isV3) {
+        final v3 = envelope.v3!;
+        final restorePointPath = await createAutoRestorePoint(
+          restorePointDirResolver: restorePointDirResolver,
+        );
+
+        await db.transaction((txn) async {
+          await _softDeleteAllActiveInTxn(txn, nowIso);
+
+          SyncMetadata restoredSync(SyncMetadata original) => SyncMetadata(
+            ownerId: ownerId,
+            createdAt: original.createdAt,
+            updatedAt: now,
+            deletedAt: null,
+            syncStatus: SyncStatus.dirty,
+          );
+
+          final semestersWithSlots = v3.semesterTimeSlots
+              .map((t) => t.semesterId)
+              .toSet();
+
+          for (final sem in v3.semesters) {
+            await WorkspaceDatabaseSchema.upsertRowSafe(
+              txn,
+              'semesters',
+              sem.copyWith(sync: restoredSync(sem.sync)).toMap(),
+            );
+            if (!semestersWithSlots.contains(sem.id)) {
+              for (final fallbackSlot in defaultTimeSlots) {
+                await WorkspaceDatabaseSchema.upsertRowSafe(
+                  txn,
+                  'semester_time_slots',
+                  SemesterTimeSlot(
+                    id: const Uuid().v4(),
+                    semesterId: sem.id,
+                    period: fallbackSlot.period,
+                    startTime: fallbackSlot.startTime,
+                    endTime: fallbackSlot.endTime,
+                    sync: sync,
+                  ).toMap(),
+                );
+              }
+            }
+          }
+
+          for (final slot in v3.semesterTimeSlots) {
+            await WorkspaceDatabaseSchema.upsertRowSafe(
+              txn,
+              'semester_time_slots',
+              SemesterTimeSlot(
+                id: slot.id,
+                semesterId: slot.semesterId,
+                period: slot.period,
+                startTime: slot.startTime,
+                endTime: slot.endTime,
+                sync: restoredSync(slot.sync),
+              ).toMap(),
+            );
+          }
+
+          for (final subj in v3.subjects) {
+            await WorkspaceDatabaseSchema.upsertRowSafe(
+              txn,
+              'subjects',
+              subj.copyWith(sync: restoredSync(subj.sync)).toMap(),
+            );
+          }
+
+          for (final slot in v3.scheduleSlots) {
+            await WorkspaceDatabaseSchema.upsertRowSafe(
+              txn,
+              'schedule_slots',
+              slot.copyWith(sync: restoredSync(slot.sync)).toMap(),
+            );
+          }
+
+          for (final task in v3.taskEvents) {
+            await WorkspaceDatabaseSchema.upsertRowSafe(
+              txn,
+              'task_events',
+              task.copyWith(sync: restoredSync(task.sync)).toMap(),
+            );
+          }
+
+          for (final note in v3.courseNotes) {
+            await WorkspaceDatabaseSchema.upsertRowSafe(
+              txn,
+              'course_notes',
+              note.copyWith(sync: restoredSync(note.sync)).toMap(),
+            );
+          }
+
+          for (final q in v3.quizQuestions) {
+            await WorkspaceDatabaseSchema.upsertRowSafe(
+              txn,
+              'quiz_questions',
+              q.copyWith(sync: restoredSync(q.sync)).toMap(),
+            );
+          }
+
+          for (final a in v3.quizAttempts) {
+            await WorkspaceDatabaseSchema.upsertRowSafe(
+              txn,
+              'quiz_attempts',
+              QuizAttempt(
+                id: a.id,
+                questionId: a.questionId,
+                isWrong: a.isWrong,
+                wrongCount: a.wrongCount,
+                correctCount: a.correctCount,
+                lastReviewedAt: a.lastReviewedAt,
+                sync: restoredSync(a.sync),
+              ).toMap(),
+            );
+          }
+        });
+
+        return {
+          'version': v3.version,
+          'isV3': true,
+          'setsCount': v3.semesters.length,
+          'semestersCount': v3.semesters.length,
+          'subjectsCount': v3.subjects.length,
+          'coursesCount': v3.scheduleSlots.length,
+          'timeSlotsCount': v3.semesterTimeSlots.length,
+          'tasksCount': v3.taskEvents.length,
+          'notesCount': v3.courseNotes.length,
+          'quizzesCount': v3.quizQuestions.length,
+          'attemptsCount': v3.quizAttempts.length,
+          'activeSemesterId': v3.activeSemesterId ?? v3.semesters.first.id,
+          'restorePointPath': restorePointPath,
+        };
+      }
+
+      // 向下兼容 v1.0 / v2.0 历史仅课表备份（覆盖前同样自动生成 v3 安全恢复点）
+      final imported = envelope.legacy!;
       if (imported.timeSlots.isEmpty) {
         final existingSlots = await getTimeSlots();
         ScheduleDataValidator.ensureCoursesFitTimeSlots(
@@ -1494,25 +2014,15 @@ class DatabaseService {
         );
       }
 
-      final db = await database;
-      final ownerId = await getCurrentOwnerId();
-      final now = DateTime.now().toUtc();
-      final nowIso = now.toIso8601String();
-      final sync = SyncMetadata.now(ownerId: ownerId, clock: now);
       final slotsToWrite = imported.timeSlots.isNotEmpty
           ? imported.timeSlots
           : await getTimeSlots();
+      final restorePointPath = await createAutoRestorePoint(
+        restorePointDirResolver: restorePointDirResolver,
+      );
 
       await db.transaction((txn) async {
-        // 软删除现有学期与课表，保持云端同步墓碑一致
-        final existingSemesters = await txn.query(
-          'semesters',
-          columns: ['id'],
-          where: 'deleted_at IS NULL',
-        );
-        for (final row in existingSemesters) {
-          await _softDeleteSemesterInTxn(txn, row['id'] as String, nowIso);
-        }
+        await _softDeleteAllActiveInTxn(txn, nowIso);
 
         final targetSemesters = imported.isLegacy
             ? [
@@ -1536,13 +2046,14 @@ class DatabaseService {
                   .toList();
 
         for (final sem in targetSemesters) {
-          await txn.insert(
+          await WorkspaceDatabaseSchema.upsertRowSafe(
+            txn,
             'semesters',
             sem.toMap(),
-            conflictAlgorithm: ConflictAlgorithm.replace,
           );
           for (final slot in slotsToWrite) {
-            await txn.insert(
+            await WorkspaceDatabaseSchema.upsertRowSafe(
+              txn,
               'semester_time_slots',
               SemesterTimeSlot(
                 id: const Uuid().v4(),
@@ -1552,7 +2063,6 @@ class DatabaseService {
                 endTime: slot.endTime,
                 sync: sync,
               ).toMap(),
-              conflictAlgorithm: ConflictAlgorithm.replace,
             );
           }
         }
@@ -1568,7 +2078,8 @@ class DatabaseService {
             course: course,
             sync: sync,
           );
-          await txn.insert(
+          await WorkspaceDatabaseSchema.upsertRowSafe(
+            txn,
             'schedule_slots',
             ScheduleSlot(
               id: course.id,
@@ -1581,16 +2092,25 @@ class DatabaseService {
               reminderMinutesBefore: course.reminderMinutesBefore,
               sync: sync,
             ).toMap(),
-            conflictAlgorithm: ConflictAlgorithm.replace,
           );
         }
       });
 
       return {
         'version': imported.version,
+        'isV3': false,
+        'setsCount': imported.isLegacy ? 1 : imported.scheduleSets.length,
+        'semestersCount': imported.isLegacy ? 1 : imported.scheduleSets.length,
         'coursesCount': imported.courses.length,
         'timeSlotsCount': imported.timeSlots.length,
-        'setsCount': imported.isLegacy ? 1 : imported.scheduleSets.length,
+        'tasksCount': 0,
+        'notesCount': 0,
+        'quizzesCount': 0,
+        'attemptsCount': 0,
+        'activeSemesterId': imported.isLegacy
+            ? defaultSetId
+            : imported.scheduleSets.first.id,
+        'restorePointPath': restorePointPath,
       };
     } on ScheduleDataValidationException catch (e) {
       throw Exception('备份校验失败：${e.message}');
@@ -1601,5 +2121,698 @@ class DatabaseService {
     } catch (e) {
       throw Exception('导入失败: $e');
     }
+  }
+
+  /// 按子表 → 父表顺序软删除全部未删除记录（用于全量覆盖导入前保持云同步墓碑一致）。
+  Future<void> _softDeleteAllActiveInTxn(
+    Transaction txn,
+    String nowIso,
+  ) async {
+    final dirtyDelete = {
+      'deleted_at': nowIso,
+      'updated_at': nowIso,
+      'sync_status': SyncStatus.dirty.code,
+    };
+    for (final table in WorkspaceDatabaseSchema.syncableTables.reversed) {
+      await txn.update(table, dirtyDelete, where: 'deleted_at IS NULL');
+    }
+  }
+
+  // ============ 全局 AI 跨模块原子事务写入与一键撤销 ============
+
+  Future<AiCommitResult> applyAiActionPlan(
+    AiActionPlan plan, {
+    String? ownerId,
+    DateTime? clock,
+  }) async {
+    final db = await database;
+    final resolvedOwnerId = ownerId ?? await getCurrentOwnerId();
+    final nowUtc = (clock ?? DateTime.now()).toUtc();
+    final committedAtIso = nowUtc.toIso8601String();
+    final sync = SyncMetadata.now(ownerId: resolvedOwnerId, clock: nowUtc);
+    const uuid = Uuid();
+
+    String? createdSemesterId;
+    final createdSubjectIds = <String>[];
+    final createdSlotIds = <String>[];
+    final createdTaskIds = <String>[];
+    final createdNoteIds = <String>[];
+    final createdQuestionIds = <String>[];
+    final previousSubjectById = <String, Map<String, dynamic>>{};
+    final previousSlotById = <String, Map<String, dynamic>>{};
+
+    var appliedSubjects = 0;
+    var appliedSlots = 0;
+    var appliedTasks = 0;
+    var appliedNotes = 0;
+    var appliedQuizzes = 0;
+    String? primarySubjectId;
+
+    await db.transaction((txn) async {
+      var targetSemesterId = plan.activeSemesterId;
+      final isCreatingNewSemester =
+          plan.targetSemesterMode == AiTargetSemesterMode.createNewSemester;
+
+      // 1. 如用户选择新建课表集，先在事务内建新学期并复制当前作息时间表
+      if (isCreatingNewSemester) {
+        final existingSemRows = await txn.query(
+          'semesters',
+          columns: ['sort_order'],
+          where: 'deleted_at IS NULL',
+        );
+        var maxOrder = 0;
+        for (final r in existingSemRows) {
+          final v = (r['sort_order'] as int?) ?? 0;
+          if (v > maxOrder) maxOrder = v;
+        }
+        final semId = uuid.v4();
+        final semName = plan.newSemesterName.trim().isEmpty
+            ? '${plan.activeSemesterName}（AI 导入）'
+            : plan.newSemesterName.trim();
+        final semester = Semester(
+          id: semId,
+          name: semName,
+          semesterStart: normalizeSemesterStart(
+            plan.newSemesterStart ?? defaultSemesterStart,
+          ),
+          sortOrder: maxOrder + 1,
+          sync: sync,
+        );
+        await WorkspaceDatabaseSchema.upsertRowSafe(
+          txn,
+          'semesters',
+          semester.toMap(),
+        );
+
+        final sourceSlots = await txn.query(
+          'semester_time_slots',
+          where: 'semester_id = ? AND deleted_at IS NULL',
+          whereArgs: [plan.activeSemesterId],
+          orderBy: 'period ASC',
+        );
+        if (sourceSlots.isNotEmpty) {
+          for (final rawSlot in sourceSlots) {
+            final slot = SemesterTimeSlot.fromMap(rawSlot);
+            await WorkspaceDatabaseSchema.upsertRowSafe(
+              txn,
+              'semester_time_slots',
+              SemesterTimeSlot(
+                id: uuid.v4(),
+                semesterId: semId,
+                period: slot.period,
+                startTime: slot.startTime,
+                endTime: slot.endTime,
+                sync: sync,
+              ).toMap(),
+            );
+          }
+        } else {
+          for (final slot in defaultTimeSlots) {
+            await WorkspaceDatabaseSchema.upsertRowSafe(
+              txn,
+              'semester_time_slots',
+              SemesterTimeSlot(
+                id: uuid.v4(),
+                semesterId: semId,
+                period: slot.period,
+                startTime: slot.startTime,
+                endTime: slot.endTime,
+                sync: sync,
+              ).toMap(),
+            );
+          }
+        }
+        targetSemesterId = semId;
+        createdSemesterId = semId;
+      }
+
+      // 维护本次事务内 resolutionKey -> 真实已落库 subjectId 的映射，保证外键完整性
+      final ensuredSubjectIdByKey = <String, String>{};
+      final resolutionByKey = {
+        for (final r in plan.subjectResolutions) r.key: r,
+      };
+      final stagedSubjectByKey = {
+        for (final s in plan.subjects) s.resolutionKey: s,
+      };
+
+      Future<String> ensureSubjectInTxn(String resolutionKey) async {
+        final cached = ensuredSubjectIdByKey[resolutionKey];
+        if (cached != null) return cached;
+
+        final staged = stagedSubjectByKey[resolutionKey];
+        final res = resolutionByKey[resolutionKey];
+
+        if (!isCreatingNewSemester && res != null && !res.createNew) {
+          final existingRows = await txn.query(
+            'subjects',
+            where: 'id = ? AND deleted_at IS NULL',
+            whereArgs: [res.assignedSubjectId],
+            limit: 1,
+          );
+          if (existingRows.isNotEmpty) {
+            ensuredSubjectIdByKey[resolutionKey] = res.assignedSubjectId;
+            return res.assignedSubjectId;
+          }
+        }
+
+        final nextId = isCreatingNewSemester
+            ? uuid.v4()
+            : (staged?.subjectId ?? res?.assignedSubjectId ?? uuid.v4());
+        final subj = Subject(
+          id: nextId,
+          semesterId: targetSemesterId,
+          name: (staged?.name ?? res?.proposedName ?? '未命名课程').trim(),
+          teacher: (staged?.teacher ?? res?.proposedTeacher ?? '').trim(),
+          colorValue:
+              staged?.colorValue ??
+              res?.proposedColorValue ??
+              presetColors.first,
+          note: (staged?.note ?? res?.proposedNote ?? '').trim(),
+          sync: sync,
+        );
+        await WorkspaceDatabaseSchema.upsertRowSafe(
+          txn,
+          'subjects',
+          subj.toMap(),
+        );
+        createdSubjectIds.add(nextId);
+        ensuredSubjectIdByKey[resolutionKey] = nextId;
+        return nextId;
+      }
+
+      // 2. 应用已勾选的科目新建或备注更新
+      for (final s in plan.subjects) {
+        if (!s.selected || !s.isValid) continue;
+        if (isCreatingNewSemester || s.isNew) {
+          final id = await ensureSubjectInTxn(s.resolutionKey);
+          primarySubjectId ??= id;
+          appliedSubjects++;
+        } else {
+          final rows = await txn.query(
+            'subjects',
+            where: 'id = ? AND deleted_at IS NULL',
+            whereArgs: [s.subjectId],
+            limit: 1,
+          );
+          if (rows.isEmpty) {
+            final id = await ensureSubjectInTxn(s.resolutionKey);
+            primarySubjectId ??= id;
+            appliedSubjects++;
+            continue;
+          }
+          final current = Subject.fromMap(rows.first);
+          previousSubjectById.putIfAbsent(
+            current.id,
+            () => Map<String, dynamic>.from(rows.first),
+          );
+          final mergedNote = s.note.trim().isEmpty
+              ? current.note
+              : (current.note.trim().isEmpty
+                    ? s.note.trim()
+                    : '${current.note.trim()}\n${s.note.trim()}');
+          final mergedTeacher = current.teacher.trim().isEmpty &&
+                  s.teacher.trim().isNotEmpty
+              ? s.teacher.trim()
+              : current.teacher;
+          final updated = current.copyWith(
+            teacher: mergedTeacher,
+            note: mergedNote,
+            sync: current.sync.markDirty(
+              ownerId: resolvedOwnerId,
+              clock: nowUtc,
+            ),
+          );
+          await WorkspaceDatabaseSchema.upsertRowSafe(
+            txn,
+            'subjects',
+            updated.toMap(),
+          );
+          ensuredSubjectIdByKey[s.resolutionKey] = current.id;
+          primarySubjectId ??= current.id;
+          appliedSubjects++;
+        }
+      }
+
+      // 3. 应用已勾选的排课与调课拆分
+      for (final slotOp in plan.scheduleSlots) {
+        if (!slotOp.selected || !slotOp.isValid) continue;
+        final subjectId = await ensureSubjectInTxn(slotOp.resolutionKey);
+        primarySubjectId ??= subjectId;
+
+        if (!isCreatingNewSemester &&
+            slotOp.splitOriginalSlotId != null &&
+            slotOp.splitRemainingWeeks != null) {
+          final origRows = await txn.query(
+            'schedule_slots',
+            where: 'id = ? AND deleted_at IS NULL',
+            whereArgs: [slotOp.splitOriginalSlotId],
+            limit: 1,
+          );
+          if (origRows.isNotEmpty) {
+            final orig = ScheduleSlot.fromMap(origRows.first);
+            final alreadySplitInTxn = previousSlotById.containsKey(orig.id);
+            previousSlotById.putIfAbsent(
+              orig.id,
+              () => Map<String, dynamic>.from(origRows.first),
+            );
+            final remainingWeeks = alreadySplitInTxn
+                ? orig.activeWeeks
+                      .where((w) => slotOp.splitRemainingWeeks!.contains(w))
+                      .toList()
+                : List<int>.from(slotOp.splitRemainingWeeks!);
+            if (remainingWeeks.isEmpty) {
+              await txn.update(
+                'schedule_slots',
+                {
+                  'deleted_at': committedAtIso,
+                  'updated_at': committedAtIso,
+                  'sync_status': SyncStatus.dirty.code,
+                },
+                where: 'id = ?',
+                whereArgs: [orig.id],
+              );
+            } else {
+              final updatedOrig = orig.copyWith(
+                activeWeeks: remainingWeeks,
+                sync: orig.sync.markDirty(
+                  ownerId: resolvedOwnerId,
+                  clock: nowUtc,
+                ),
+              );
+              await WorkspaceDatabaseSchema.upsertRowSafe(
+                txn,
+                'schedule_slots',
+                updatedOrig.toMap(),
+              );
+            }
+          }
+        }
+
+        final newSlot = ScheduleSlot(
+          id: slotOp.slotId,
+          subjectId: subjectId,
+          day: slotOp.day,
+          startPeriod: slotOp.startPeriod,
+          duration: slotOp.duration,
+          room: slotOp.room,
+          activeWeeks: slotOp.activeWeeks,
+          sync: sync,
+        );
+        await WorkspaceDatabaseSchema.upsertRowSafe(
+          txn,
+          'schedule_slots',
+          newSlot.toMap(),
+        );
+        createdSlotIds.add(newSlot.id);
+        appliedSlots++;
+      }
+
+      // 4. 应用已勾选的 DDL / 考试
+      for (final taskOp in plan.taskEvents) {
+        if (!taskOp.selected || !taskOp.isValid) continue;
+        String? subjectId;
+        if (taskOp.resolutionKey != null && taskOp.resolutionKey!.isNotEmpty) {
+          subjectId = await ensureSubjectInTxn(taskOp.resolutionKey!);
+          primarySubjectId ??= subjectId;
+        }
+        final event = taskOp.event.copyWith(
+          semesterId: targetSemesterId,
+          subjectId: subjectId,
+          clearSubject: subjectId == null,
+          sync: sync,
+        );
+        await WorkspaceDatabaseSchema.upsertRowSafe(
+          txn,
+          'task_events',
+          event.toMap(),
+        );
+        createdTaskIds.add(event.id);
+        appliedTasks++;
+      }
+
+      // 5. 应用已勾选的课程 Markdown 速记
+      for (final noteOp in plan.courseNotes) {
+        if (!noteOp.selected || !noteOp.isValid) continue;
+        final subjectId = await ensureSubjectInTxn(noteOp.resolutionKey);
+        primarySubjectId ??= subjectId;
+        final note = noteOp.note.copyWith(
+          subjectId: subjectId,
+          sync: sync,
+        );
+        await WorkspaceDatabaseSchema.upsertRowSafe(
+          txn,
+          'course_notes',
+          note.toMap(),
+        );
+        createdNoteIds.add(note.id);
+        appliedNotes++;
+      }
+
+      // 6. 应用已勾选的测验题库
+      for (final quizOp in plan.quizQuestions) {
+        if (!quizOp.selected || !quizOp.isValid) continue;
+        final subjectId = await ensureSubjectInTxn(quizOp.resolutionKey);
+        primarySubjectId ??= subjectId;
+        final q = quizOp.question.copyWith(
+          subjectId: subjectId,
+          sync: sync,
+        );
+        await WorkspaceDatabaseSchema.upsertRowSafe(
+          txn,
+          'quiz_questions',
+          q.toMap(),
+        );
+        createdQuestionIds.add(q.id);
+        appliedQuizzes++;
+      }
+    });
+
+    final previousSubjectRows = previousSubjectById.values.toList();
+    final previousSlotRows = previousSlotById.values.toList();
+
+    final snapshot = AiUndoSnapshot(
+      summaryLabel: plan.summary,
+      committedAtIso: committedAtIso,
+      createdSemesterId: createdSemesterId,
+      createdSubjectIds: createdSubjectIds,
+      createdSlotIds: createdSlotIds,
+      createdTaskIds: createdTaskIds,
+      createdNoteIds: createdNoteIds,
+      createdQuestionIds: createdQuestionIds,
+      previousSubjectRows: previousSubjectRows,
+      previousSlotRows: previousSlotRows,
+      previousActiveSemesterId: plan.activeSemesterId,
+    );
+
+    final touchedScheduleTables =
+        createdSemesterId != null ||
+        createdSubjectIds.isNotEmpty ||
+        createdSlotIds.isNotEmpty ||
+        previousSubjectRows.isNotEmpty ||
+        previousSlotRows.isNotEmpty;
+
+    return AiCommitResult(
+      subjectCount: appliedSubjects,
+      slotCount: appliedSlots,
+      taskCount: appliedTasks,
+      noteCount: appliedNotes,
+      quizCount: appliedQuizzes,
+      undoSnapshot: snapshot,
+      touchedScheduleTables: touchedScheduleTables,
+      createdSemesterId: createdSemesterId,
+      primarySubjectId: primarySubjectId,
+    );
+  }
+
+  /// 一键撤销某次全局 AI 写入（单事务、带版本校验）：
+  /// - 仅撤销 `updated_at` 仍与提交版本一致的记录，绝不覆盖用户事后手动修改或云端合并的新版本；
+  /// - 撤销新建题目时同步软删除关联 `quiz_attempts`；
+  /// - 还原已修改科目/排课仅原位 `UPDATE` AI 改动字段（绝不使用 `REPLACE`）。
+  Future<AiUndoResult> rollbackAiUndoSnapshot(
+    AiUndoSnapshot snapshot, {
+    DateTime? clock,
+  }) async {
+    if (snapshot.isEmpty) {
+      return const AiUndoResult(revertedCount: 0, skippedModifiedCount: 0);
+    }
+    final db = await database;
+    final nowIso = (clock ?? DateTime.now()).toUtc().toIso8601String();
+    final dirtyDelete = {
+      'deleted_at': nowIso,
+      'updated_at': nowIso,
+      'sync_status': SyncStatus.dirty.code,
+    };
+
+    bool matchesCommitVersion(Map<String, dynamic> row) {
+      if (snapshot.committedAtIso.isEmpty) return true;
+      return (row['updated_at'] as String?) == snapshot.committedAtIso;
+    }
+
+    var revertedCount = 0;
+    var skippedModifiedCount = 0;
+    final skippedLabels = <String>[];
+
+    await db.transaction((txn) async {
+      // 子表 → 父表顺序软删除新建记录（仅删除未被事后编辑的记录）
+      for (final id in snapshot.createdQuestionIds) {
+        final rows = await txn.query(
+          'quiz_questions',
+          columns: ['id', 'updated_at'],
+          where: 'id = ? AND deleted_at IS NULL',
+          whereArgs: [id],
+          limit: 1,
+        );
+        if (rows.isEmpty) continue;
+        if (!matchesCommitVersion(rows.first)) {
+          skippedModifiedCount++;
+          skippedLabels.add('题目');
+          continue;
+        }
+        await txn.update(
+          'quiz_attempts',
+          dirtyDelete,
+          where: 'question_id = ? AND deleted_at IS NULL',
+          whereArgs: [id],
+        );
+        await txn.update(
+          'quiz_questions',
+          dirtyDelete,
+          where: 'id = ?',
+          whereArgs: [id],
+        );
+        revertedCount++;
+      }
+
+      for (final id in snapshot.createdNoteIds) {
+        final rows = await txn.query(
+          'course_notes',
+          columns: ['id', 'title', 'updated_at'],
+          where: 'id = ? AND deleted_at IS NULL',
+          whereArgs: [id],
+          limit: 1,
+        );
+        if (rows.isEmpty) continue;
+        if (!matchesCommitVersion(rows.first)) {
+          skippedModifiedCount++;
+          skippedLabels.add('速记「${rows.first['title'] ?? ''}」');
+          continue;
+        }
+        await txn.update(
+          'course_notes',
+          dirtyDelete,
+          where: 'id = ?',
+          whereArgs: [id],
+        );
+        revertedCount++;
+      }
+
+      for (final id in snapshot.createdTaskIds) {
+        final rows = await txn.query(
+          'task_events',
+          columns: ['id', 'title', 'updated_at'],
+          where: 'id = ? AND deleted_at IS NULL',
+          whereArgs: [id],
+          limit: 1,
+        );
+        if (rows.isEmpty) continue;
+        if (!matchesCommitVersion(rows.first)) {
+          skippedModifiedCount++;
+          skippedLabels.add('任务「${rows.first['title'] ?? ''}」');
+          continue;
+        }
+        await txn.update(
+          'task_events',
+          dirtyDelete,
+          where: 'id = ?',
+          whereArgs: [id],
+        );
+        revertedCount++;
+      }
+
+      for (final id in snapshot.createdSlotIds) {
+        final rows = await txn.query(
+          'schedule_slots',
+          columns: ['id', 'updated_at'],
+          where: 'id = ? AND deleted_at IS NULL',
+          whereArgs: [id],
+          limit: 1,
+        );
+        if (rows.isEmpty) continue;
+        if (!matchesCommitVersion(rows.first)) {
+          skippedModifiedCount++;
+          skippedLabels.add('排课槽位');
+          continue;
+        }
+        await txn.update(
+          'schedule_slots',
+          dirtyDelete,
+          where: 'id = ?',
+          whereArgs: [id],
+        );
+        revertedCount++;
+      }
+
+      for (final id in snapshot.createdSubjectIds) {
+        final rows = await txn.query(
+          'subjects',
+          columns: ['id', 'name', 'updated_at'],
+          where: 'id = ? AND deleted_at IS NULL',
+          whereArgs: [id],
+          limit: 1,
+        );
+        if (rows.isEmpty) continue;
+        final hasRemainingChildren =
+            await _subjectHasActiveChildrenInTxn(txn, id);
+        if (!matchesCommitVersion(rows.first) || hasRemainingChildren) {
+          skippedModifiedCount++;
+          skippedLabels.add('课程「${rows.first['name'] ?? ''}」');
+          continue;
+        }
+        await txn.update(
+          'subjects',
+          dirtyDelete,
+          where: 'id = ?',
+          whereArgs: [id],
+        );
+        revertedCount++;
+      }
+
+      if (snapshot.createdSemesterId != null) {
+        final semId = snapshot.createdSemesterId!;
+        final rows = await txn.query(
+          'semesters',
+          columns: ['id', 'name', 'updated_at'],
+          where: 'id = ? AND deleted_at IS NULL',
+          whereArgs: [semId],
+          limit: 1,
+        );
+        if (rows.isNotEmpty) {
+          final hasRemainingSemChildren =
+              await _semesterHasActiveChildrenInTxn(txn, semId);
+          if (!matchesCommitVersion(rows.first) || hasRemainingSemChildren) {
+            skippedModifiedCount++;
+            skippedLabels.add('学期「${rows.first['name'] ?? ''}」');
+          } else {
+            await txn.update(
+              'semester_time_slots',
+              dirtyDelete,
+              where: 'semester_id = ? AND deleted_at IS NULL',
+              whereArgs: [semId],
+            );
+            await txn.update(
+              'semesters',
+              dirtyDelete,
+              where: 'id = ?',
+              whereArgs: [semId],
+            );
+            revertedCount++;
+          }
+        }
+      }
+
+      // 原位局部还原被修改的旧科目与旧排课槽位（校验版本未被事后改动，绝不使用 REPLACE）
+      for (final row in snapshot.previousSubjectRows) {
+        final id = row['id'] as String?;
+        if (id == null || id.isEmpty) continue;
+        final currentRows = await txn.query(
+          'subjects',
+          columns: ['id', 'name', 'updated_at'],
+          where: 'id = ?',
+          whereArgs: [id],
+          limit: 1,
+        );
+        if (currentRows.isEmpty) continue;
+        if (!matchesCommitVersion(currentRows.first)) {
+          skippedModifiedCount++;
+          skippedLabels.add('课程「${currentRows.first['name'] ?? ''}」');
+          continue;
+        }
+        await txn.update(
+          'subjects',
+          {
+            'teacher': row['teacher'],
+            'note': row['note'],
+            'updated_at': nowIso,
+            'sync_status': SyncStatus.dirty.code,
+          },
+          where: 'id = ?',
+          whereArgs: [id],
+        );
+        revertedCount++;
+      }
+
+      for (final row in snapshot.previousSlotRows) {
+        final id = row['id'] as String?;
+        if (id == null || id.isEmpty) continue;
+        final currentRows = await txn.query(
+          'schedule_slots',
+          columns: ['id', 'updated_at'],
+          where: 'id = ?',
+          whereArgs: [id],
+          limit: 1,
+        );
+        if (currentRows.isEmpty) continue;
+        if (!matchesCommitVersion(currentRows.first)) {
+          skippedModifiedCount++;
+          skippedLabels.add('原排课槽位');
+          continue;
+        }
+        await txn.update(
+          'schedule_slots',
+          {
+            'active_weeks': row['active_weeks'],
+            'deleted_at': row['deleted_at'],
+            'updated_at': nowIso,
+            'sync_status': SyncStatus.dirty.code,
+          },
+          where: 'id = ?',
+          whereArgs: [id],
+        );
+        revertedCount++;
+      }
+    });
+
+    return AiUndoResult(
+      revertedCount: revertedCount,
+      skippedModifiedCount: skippedModifiedCount,
+      skippedLabels: skippedLabels,
+    );
+  }
+
+  Future<bool> _subjectHasActiveChildrenInTxn(
+    Transaction txn,
+    String subjectId,
+  ) async {
+    for (final table in const [
+      'schedule_slots',
+      'course_notes',
+      'quiz_questions',
+      'task_events',
+    ]) {
+      final count = Sqflite.firstIntValue(
+        await txn.rawQuery(
+          'SELECT COUNT(*) FROM $table WHERE subject_id = ? AND deleted_at IS NULL',
+          [subjectId],
+        ),
+      );
+      if ((count ?? 0) > 0) return true;
+    }
+    return false;
+  }
+
+  Future<bool> _semesterHasActiveChildrenInTxn(
+    Transaction txn,
+    String semesterId,
+  ) async {
+    for (final table in const ['subjects', 'task_events']) {
+      final count = Sqflite.firstIntValue(
+        await txn.rawQuery(
+          'SELECT COUNT(*) FROM $table WHERE semester_id = ? AND deleted_at IS NULL',
+          [semesterId],
+        ),
+      );
+      if ((count ?? 0) > 0) return true;
+    }
+    return false;
   }
 }

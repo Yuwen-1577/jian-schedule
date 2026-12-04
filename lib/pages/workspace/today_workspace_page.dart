@@ -11,6 +11,7 @@ import '../../theme/app_theme.dart';
 import '../../theme/responsive.dart';
 import '../../utils/constants.dart';
 import '../../utils/time_utils.dart';
+import '../../widgets/ai_assistant_sheet.dart';
 import '../../widgets/app_toast.dart';
 import '../../widgets/desktop_window_bar.dart';
 import '../course_detail_sheet.dart';
@@ -28,10 +29,12 @@ class TodayWorkspacePage extends StatefulWidget {
     super.key,
     this.onOpenSubject,
     this.onOpenSchedule,
+    this.onOpenAiAssistant,
   });
 
   final ValueChanged<String>? onOpenSubject;
   final VoidCallback? onOpenSchedule;
+  final VoidCallback? onOpenAiAssistant;
 
   @override
   State<TodayWorkspacePage> createState() => _TodayWorkspacePageState();
@@ -706,19 +709,40 @@ class _TodayWorkspacePageState extends State<TodayWorkspacePage> {
                   ),
                 ),
                 if (!isToday)
-                  TextButton.icon(
+                  TextButton(
                     onPressed: () => schedule.setSelectedDate(today),
-                    icon: const Icon(Icons.today_outlined, size: 17),
-                    label: const Text('回今天'),
+                    style: TextButton.styleFrom(
+                      visualDensity: VisualDensity.compact,
+                      padding: const EdgeInsets.symmetric(horizontal: 6),
+                    ),
+                    child: const Text('今天', style: TextStyle(fontSize: 12.5)),
                   ),
+                IconButton(
+                  tooltip: '全局 AI 助手',
+                  visualDensity: VisualDensity.compact,
+                  icon: Icon(Icons.auto_awesome_outlined, color: cs.primary),
+                  onPressed: widget.onOpenAiAssistant ??
+                      () => AiAssistantSheet.show(
+                        context,
+                        onOpenAiSettings: () => Navigator.of(context).push(
+                          MaterialPageRoute(
+                            builder: (_) => const SettingsPage(),
+                          ),
+                        ),
+                      ),
+                ),
                 FilledButton.tonalIcon(
                   onPressed: () => _createTask(context),
-                  icon: const Icon(Icons.add_task_outlined, size: 18),
-                  label: const Text('记 DDL'),
+                  style: FilledButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                    padding: const EdgeInsets.symmetric(horizontal: 10),
+                  ),
+                  icon: const Icon(Icons.add_task_outlined, size: 17),
+                  label: const Text('记 DDL', style: TextStyle(fontSize: 12.5)),
                 ),
-                const SizedBox(width: Gap.xs),
                 IconButton(
                   tooltip: '设置',
+                  visualDensity: VisualDensity.compact,
                   icon: const Icon(Icons.settings_outlined),
                   onPressed: () => Navigator.of(context).push(
                     MaterialPageRoute(builder: (_) => const SettingsPage()),

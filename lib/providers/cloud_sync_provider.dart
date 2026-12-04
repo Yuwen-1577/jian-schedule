@@ -4,6 +4,7 @@ import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../services/database_service.dart';
+import '../services/secure_credential_storage.dart';
 import '../services/server_contracts.dart';
 import '../services/supabase_cloud_service.dart';
 
@@ -27,9 +28,11 @@ class CloudSyncProvider extends ChangeNotifier {
     DatabaseService? db,
     AuthGateway? authGateway,
     RemoteSyncGateway? syncGateway,
+    SecureCredentialStorage? secureStorage,
   }) : _db = db ?? DatabaseService(),
        _injectedAuthGateway = authGateway,
-       _injectedSyncGateway = syncGateway;
+       _injectedSyncGateway = syncGateway,
+       _secureStorage = secureStorage ?? SecureCredentialStorage();
 
   static const _prefSessionKey = 'cloud_auth_session_v1';
   static const _prefCursorKey = 'cloud_sync_cursor_v1';
@@ -37,6 +40,7 @@ class CloudSyncProvider extends ChangeNotifier {
   final DatabaseService _db;
   final AuthGateway? _injectedAuthGateway;
   final RemoteSyncGateway? _injectedSyncGateway;
+  final SecureCredentialStorage _secureStorage;
 
   SharedPreferences? _prefs;
   AuthSession? _session;
@@ -77,8 +81,10 @@ class CloudSyncProvider extends ChangeNotifier {
     _supabaseAnonKey = supabaseAnonKey.trim();
     _prefs = await SharedPreferences.getInstance();
 
-    final rawSession = _prefs?.getString(_prefSessionKey);
-    if (rawSession != null && rawSession.isNotEmpty) {
+    final rawSession = _prefs == null
+        ? ''
+        : await _secureStorage.read(_prefs!, _prefSessionKey);
+    if (rawSession.isNotEmpty) {
       try {
         final map = jsonDecode(rawSession) as Map<String, dynamic>;
         final token = (map['accessToken'] ?? '').toString();
@@ -300,7 +306,9 @@ class CloudSyncProvider extends ChangeNotifier {
 
   Future<void> _persistSession(AuthSession session) async {
     _session = session;
-    await _prefs?.setString(
+    if (_prefs == null) return;
+    await _secureStorage.write(
+      _prefs!,
       _prefSessionKey,
       jsonEncode({
         'userId': session.userId,

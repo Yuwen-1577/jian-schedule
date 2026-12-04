@@ -2,12 +2,18 @@ import 'package:flutter/material.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../services/ai_gateway_service.dart';
+import '../services/secure_credential_storage.dart';
 import '../services/server_contracts.dart';
 
 class SettingsProvider extends ChangeNotifier {
+  SettingsProvider({SecureCredentialStorage? secureStorage})
+    : _secureStorage = secureStorage ?? SecureCredentialStorage();
+
   static const String defaultAiApiUrl =
       'https://api.deepseek.com/chat/completions';
   static const String defaultAiModelName = 'deepseek-chat';
+
+  final SecureCredentialStorage _secureStorage;
 
   /// 支持在正式打包时通过 `--dart-define=SUPABASE_URL=...` 与
   /// `--dart-define=SUPABASE_ANON_KEY=...` 注入官方云端地址，不将真实密钥硬编码进仓库。
@@ -62,7 +68,7 @@ class SettingsProvider extends ChangeNotifier {
     _themeMode = ThemeMode.values[themeIndex.clamp(0, ThemeMode.values.length - 1)];
     _showWeekends = _prefs!.getBool('showWeekends') ?? true;
     _ocrApiUrl = _prefs!.getString('ocrApiUrl') ?? defaultAiApiUrl;
-    _ocrApiKey = _prefs!.getString('ocrApiKey') ?? '';
+    _ocrApiKey = await _secureStorage.read(_prefs!, 'ocrApiKey');
     _ocrModelName = _prefs!.getString('ocrModelName') ?? defaultAiModelName;
 
     final savedSupabaseUrl = _prefs!.getString('supabaseUrl') ?? '';
@@ -122,7 +128,9 @@ class SettingsProvider extends ChangeNotifier {
 
   Future<void> setOcrApiKey(String key) async {
     _ocrApiKey = key;
-    await _prefs?.setString('ocrApiKey', key);
+    if (_prefs != null) {
+      await _secureStorage.write(_prefs!, 'ocrApiKey', key);
+    }
     notifyListeners();
   }
 

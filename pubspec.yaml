@@ -25,6 +25,9 @@ dependencies:
   package_info_plus: ^8.0.2
   sqflite_common_ffi: ^2.4.0+3
   http: ^1.2.1
+  archive: ^4.7.1
+  xml: ^7.0.1
+  syncfusion_flutter_pdf: ^35.1.43
 dev_dependencies:
   flutter_test:
     sdk: flutter

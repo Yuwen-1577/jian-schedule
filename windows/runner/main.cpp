@@ -1,5 +1,6 @@
 #include <flutter/dart_project.h>
 #include <flutter/flutter_view_controller.h>
+#include <ole2.h>
 #include <windows.h>
 
 #include "flutter_window.h"
@@ -31,9 +32,8 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
     return EXIT_SUCCESS;
   }
 
-  // Initialize COM, so that it is available for use in the library and/or
-  // plugins.
-  ::CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+  // Initialize OLE/COM so plugins and Win32 IDropTarget drag-and-drop work.
+  ::OleInitialize(nullptr);
 
   flutter::DartProject project(L"data");
 
@@ -59,7 +59,7 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
     ::DispatchMessage(&msg);
   }
 
-  ::CoUninitialize();
+  ::OleUninitialize();
   if (single_instance_mutex != nullptr) {
     ::ReleaseMutex(single_instance_mutex);
     ::CloseHandle(single_instance_mutex);

@@ -1,20 +1,26 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 
+import '../models/ai/ai_action_plan.dart';
 import '../providers/cloud_sync_provider.dart';
 import '../providers/schedule_provider.dart';
 import '../providers/workspace_provider.dart';
+import '../services/platform_share_service.dart';
 import '../services/wakeup_bin_import_helper.dart';
 import '../theme/app_theme.dart';
 import '../theme/responsive.dart';
 import '../utils/constants.dart';
+import '../widgets/ai_assistant_sheet.dart';
 import '../widgets/app_toast.dart';
 import '../widgets/desktop_command_palette.dart';
 import '../widgets/desktop_window_bar.dart';
 import 'course_edit_page.dart';
 import 'desktop/desktop_settings_view.dart';
 import 'schedule_page.dart';
+import 'settings_page.dart';
 import 'workspace/account_auth_dialog.dart';
 import 'workspace/subject_space_view.dart';
 import 'workspace/subjects_hub_page.dart';
@@ -37,6 +43,46 @@ class _HomePageState extends State<HomePage> {
   int _lastWorkspaceIndex = 1;
   DesktopSettingsTab _settingsTab = DesktopSettingsTab.general;
 
+  StreamSubscription<List<String>>? _dropFilesSub;
+  StreamSubscription<IncomingSharePayload>? _shareSub;
+
+  @override
+  void initState() {
+    super.initState();
+    _dropFilesSub = DesktopWindowService.instance.onFilesDropped.listen((paths) {
+      if (!mounted || AiAssistantSheet.isOpen || paths.isEmpty) return;
+      _openAiAssistant(
+        isDesktop: isDesktopLayout(MediaQuery.sizeOf(context).width),
+        initialFilePaths: paths,
+      );
+    });
+    _shareSub = PlatformShareService.instance.onShare.listen((payload) {
+      if (!mounted || payload.isEmpty) return;
+      _openAiAssistant(
+        isDesktop: isDesktopLayout(MediaQuery.sizeOf(context).width),
+        initialFilePaths: payload.filePaths,
+        initialPrompt: payload.text,
+      );
+    });
+    WidgetsBinding.instance.addPostFrameCallback((_) async {
+      final initial = await PlatformShareService.instance
+          .consumeInitialPayload();
+      if (!mounted || initial == null || initial.isEmpty) return;
+      _openAiAssistant(
+        isDesktop: isDesktopLayout(MediaQuery.sizeOf(context).width),
+        initialFilePaths: initial.filePaths,
+        initialPrompt: initial.text,
+      );
+    });
+  }
+
+  @override
+  void dispose() {
+    _dropFilesSub?.cancel();
+    _shareSub?.cancel();
+    super.dispose();
+  }
+
   void _selectDesktopTab(int index) {
     setState(() {
       if (index != 3) _lastWorkspaceIndex = index;
@@ -54,12 +100,37 @@ class _HomePageState extends State<HomePage> {
     });
   }
 
+  void _openAiAssistant({
+    required bool isDesktop,
+    List<String> initialFilePaths = const [],
+    String initialPrompt = '',
+    AiWorkflowKind? initialWorkflow,
+  }) {
+    AiAssistantSheet.show(
+      context,
+      initialFilePaths: initialFilePaths,
+      initialPrompt: initialPrompt,
+      initialWorkflow: initialWorkflow,
+      onOpenAiSettings: isDesktop
+          ? () => _openDesktopSettings(DesktopSettingsTab.ai)
+          : () => Navigator.of(
+              context,
+            ).push(MaterialPageRoute(builder: (_) => const SettingsPage())),
+      onOpenSubject: (id) =>
+          _openSubjectFromAnywhere(id, isDesktop: isDesktop),
+    );
+  }
+
   void _openCommandPalette() {
     DesktopCommandPalette.show(
       context,
       onSelectTab: _selectDesktopTab,
       onSelectSubject: (id) => _openSubjectFromAnywhere(id, isDesktop: true),
       onOpenSettingsTab: _openDesktopSettings,
+      onOpenAiAssistant: (prompt) => _openAiAssistant(
+        isDesktop: true,
+        initialPrompt: prompt,
+      ),
     );
   }
 
@@ -190,57 +261,134 @@ class _HomePageState extends State<HomePage> {
                   () => _openDesktopSettings(),
               const SingleActivator(LogicalKeyboardKey.keyK, control: true):
                   _openCommandPalette,
+              const SingleActivator(LogicalKeyboardKey.keyJ, control: true):
+                  () => _openAiAssistant(isDesktop: true),
               const SingleActivator(LogicalKeyboardKey.keyN, control: true):
                   () => CourseEditBottomSheet.show(context),
             },
             child: Focus(
               autofocus: true,
               child: Scaffold(
-                body: Row(
+                body: Stack(
                   children: [
-                    _DesktopSidebar(
-                      currentIndex: _currentIndex,
-                      pendingTaskCount: pendingTasks,
-                      onSelectTab: (index) {
-                        if (index == 2 && _currentIndex == 2) {
-                          ws.selectSubject(null);
-                        }
-                        _selectDesktopTab(index);
+                    Row(
+                      children: [
+                        _DesktopSidebar(
+                          currentIndex: _currentIndex,
+                          pendingTaskCount: pendingTasks,
+                          onSelectTab: (index) {
+                            if (index == 2 && _currentIndex == 2) {
+                              ws.selectSubject(null);
+                            }
+                            _selectDesktopTab(index);
+                          },
+                          onSelectSubject: (id) =>
+                              _openSubjectFromAnywhere(id, isDesktop: true),
+                          onCreateSubject: () =>
+                              _showQuickCreateSubject(context),
+                          onOpenCommandPalette: _openCommandPalette,
+                          onOpenAiAssistant: () =>
+                              _openAiAssistant(isDesktop: true),
+                          onOpenSettings: () => _openDesktopSettings(),
+                          onOpenSettingsTab: (tab) => _openDesktopSettings(tab),
+                        ),
+                        VerticalDivider(
+                          width: 1,
+                          color: WorkspaceColors.of(context).subtleBorder,
+                        ),
+                        Expanded(
+                          child: IndexedStack(
+                            index: _currentIndex,
+                            children: [
+                              TodayWorkspacePage(
+                                onOpenSubject: (id) =>
+                                    _openSubjectFromAnywhere(
+                                      id,
+                                      isDesktop: true,
+                                    ),
+                                onOpenSchedule: () => _selectDesktopTab(1),
+                                onOpenAiAssistant: () =>
+                                    _openAiAssistant(isDesktop: true),
+                              ),
+                              SchedulePage(
+                                onOpenSubject: (id) =>
+                                    _openSubjectFromAnywhere(
+                                      id,
+                                      isDesktop: true,
+                                    ),
+                                onOpenSettingsTab: (tab) =>
+                                    _openDesktopSettings(tab),
+                                onOpenAiAssistant: () =>
+                                    _openAiAssistant(isDesktop: true),
+                              ),
+                              SubjectsHubPage(
+                                onOpenAiAssistant: () =>
+                                    _openAiAssistant(isDesktop: true),
+                              ),
+                              DesktopSettingsView(
+                                initialTab: _settingsTab,
+                                onClose: () =>
+                                    _selectDesktopTab(_lastWorkspaceIndex),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ],
+                    ),
+                    // Windows 全局文件拖放虚线遮罩（松手即弹出全局 AI 工作台）
+                    ValueListenableBuilder<bool>(
+                      valueListenable: DesktopWindowService.instance.isFileDragging,
+                      builder: (context, dragging, _) {
+                        if (!dragging) return const SizedBox.shrink();
+                        final cs = Theme.of(context).colorScheme;
+                        return Positioned.fill(
+                          child: IgnorePointer(
+                            child: Container(
+                              color: cs.surface.withValues(alpha: 0.86),
+                              padding: const EdgeInsets.all(28),
+                              child: DecoratedBox(
+                                decoration: BoxDecoration(
+                                  color: cs.primary.withValues(alpha: 0.07),
+                                  borderRadius: BorderRadius.circular(16),
+                                  border: Border.all(
+                                    color: cs.primary,
+                                    width: 2,
+                                  ),
+                                ),
+                                child: Center(
+                                  child: Column(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      Icon(
+                                        Icons.auto_awesome,
+                                        size: 40,
+                                        color: cs.primary,
+                                      ),
+                                      const SizedBox(height: 12),
+                                      Text(
+                                        '松开以交给全局 AI 工作台解析',
+                                        style: TextStyle(
+                                          fontSize: 18,
+                                          fontWeight: FontWeight.w700,
+                                          color: cs.onSurface,
+                                        ),
+                                      ),
+                                      const SizedBox(height: 6),
+                                      Text(
+                                        '支持课程大纲 (PDF/DOCX)、课件 (PPTX)、表格 (XLSX)、笔记 (MD/TXT) 或课表/通知截图',
+                                        style: TextStyle(
+                                          fontSize: 13,
+                                          color: cs.onSurfaceVariant,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+                        );
                       },
-                      onSelectSubject: (id) =>
-                          _openSubjectFromAnywhere(id, isDesktop: true),
-                      onCreateSubject: () => _showQuickCreateSubject(context),
-                      onOpenCommandPalette: _openCommandPalette,
-                      onOpenSettings: () => _openDesktopSettings(),
-                      onOpenSettingsTab: (tab) => _openDesktopSettings(tab),
-                    ),
-                    VerticalDivider(
-                      width: 1,
-                      color: WorkspaceColors.of(context).subtleBorder,
-                    ),
-                    Expanded(
-                      child: IndexedStack(
-                        index: _currentIndex,
-                        children: [
-                          TodayWorkspacePage(
-                            onOpenSubject: (id) =>
-                                _openSubjectFromAnywhere(id, isDesktop: true),
-                            onOpenSchedule: () => _selectDesktopTab(1),
-                          ),
-                          SchedulePage(
-                            onOpenSubject: (id) =>
-                                _openSubjectFromAnywhere(id, isDesktop: true),
-                            onOpenSettingsTab: (tab) =>
-                                _openDesktopSettings(tab),
-                          ),
-                          const SubjectsHubPage(),
-                          DesktopSettingsView(
-                            initialTab: _settingsTab,
-                            onClose: () =>
-                                _selectDesktopTab(_lastWorkspaceIndex),
-                          ),
-                        ],
-                      ),
                     ),
                   ],
                 ),
@@ -262,12 +410,19 @@ class _HomePageState extends State<HomePage> {
                       onOpenSubject: (id) =>
                           _openSubjectFromAnywhere(id, isDesktop: false),
                       onOpenSchedule: () => setState(() => _currentIndex = 1),
+                      onOpenAiAssistant: () =>
+                          _openAiAssistant(isDesktop: false),
                     ),
                     SchedulePage(
                       onOpenSubject: (id) =>
                           _openSubjectFromAnywhere(id, isDesktop: false),
+                      onOpenAiAssistant: () =>
+                          _openAiAssistant(isDesktop: false),
                     ),
-                    const SubjectsHubPage(),
+                    SubjectsHubPage(
+                      onOpenAiAssistant: () =>
+                          _openAiAssistant(isDesktop: false),
+                    ),
                   ],
                 ),
               ),
@@ -328,6 +483,7 @@ class _DesktopSidebar extends StatelessWidget {
     required this.onSelectSubject,
     required this.onCreateSubject,
     required this.onOpenCommandPalette,
+    required this.onOpenAiAssistant,
     required this.onOpenSettings,
     required this.onOpenSettingsTab,
   });
@@ -338,6 +494,7 @@ class _DesktopSidebar extends StatelessWidget {
   final ValueChanged<String> onSelectSubject;
   final VoidCallback onCreateSubject;
   final VoidCallback onOpenCommandPalette;
+  final VoidCallback onOpenAiAssistant;
   final VoidCallback onOpenSettings;
   final ValueChanged<DesktopSettingsTab> onOpenSettingsTab;
 
@@ -508,6 +665,61 @@ class _DesktopSidebar extends StatelessWidget {
                           fontSize: 10,
                           fontWeight: FontWeight.w600,
                           color: cs.onSurfaceVariant.withValues(alpha: 0.65),
+                          fontFeatures: tabularFigureFeatures,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
+
+          // 全局 AI 工作台触发条（点击打开或直接将文件拖入窗口）
+          Padding(
+            padding: const EdgeInsets.fromLTRB(8, 0, 8, 6),
+            child: Material(
+              color: cs.primary.withValues(alpha: 0.08),
+              borderRadius: BorderRadius.circular(6),
+              child: InkWell(
+                borderRadius: BorderRadius.circular(6),
+                onTap: onOpenAiAssistant,
+                child: Container(
+                  height: 30,
+                  padding: const EdgeInsets.symmetric(horizontal: 8),
+                  decoration: BoxDecoration(
+                    borderRadius: BorderRadius.circular(6),
+                    border: Border.all(
+                      color: cs.primary.withValues(alpha: 0.24),
+                      width: 0.75,
+                    ),
+                  ),
+                  child: Row(
+                    children: [
+                      Icon(
+                        Icons.auto_awesome,
+                        size: 13.5,
+                        color: cs.primary,
+                      ),
+                      const SizedBox(width: 6),
+                      Expanded(
+                        child: Text(
+                          'AI 助手 · 拖入文档',
+                          style: TextStyle(
+                            fontSize: 12,
+                            fontWeight: FontWeight.w600,
+                            color: cs.primary,
+                          ),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ),
+                      Text(
+                        'Ctrl J',
+                        style: TextStyle(
+                          fontSize: 10,
+                          fontWeight: FontWeight.w600,
+                          color: cs.primary.withValues(alpha: 0.72),
                           fontFeatures: tabularFigureFeatures,
                         ),
                       ),

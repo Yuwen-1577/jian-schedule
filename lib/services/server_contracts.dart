@@ -1,3 +1,5 @@
+import 'package:flutter/foundation.dart';
+
 import '../models/workspace/sync_metadata.dart';
 
 /// 已登录的云端账号会话。
@@ -69,12 +71,105 @@ abstract class RemoteSyncGateway {
 /// AI 请求模式：支持服务端托管免费配额（DeepSeek Key 保存在服务端，不进客户端）或用户自带 Key。
 enum AiRouteMode { serverManaged, customApiKey }
 
-/// 统一 AI 网关契约（同时服务：课表识图、课程 Markdown 提纲生成题库、复习辅助）。
+/// 多图视觉输入载体。
+class AiImagePayload {
+  const AiImagePayload({
+    required this.bytes,
+    this.mimeType = 'image/jpeg',
+    this.label = '',
+  });
+
+  final List<int> bytes;
+  final String mimeType;
+  final String label;
+}
+
+/// AI 请求主动取消令牌（中止在途 HTTP/SSE 连接）。
+class AiCancelToken {
+  bool _cancelled = false;
+  final List<VoidCallback> _listeners = [];
+
+  bool get isCancelled => _cancelled;
+
+  void addCancelListener(VoidCallback listener) {
+    if (_cancelled) {
+      listener();
+      return;
+    }
+    _listeners.add(listener);
+  }
+
+  void removeCancelListener(VoidCallback listener) {
+    _listeners.remove(listener);
+  }
+
+  void cancel() {
+    if (_cancelled) return;
+    _cancelled = true;
+    final copy = List<VoidCallback>.from(_listeners);
+    _listeners.clear();
+    for (final fn in copy) {
+      try {
+        fn();
+      } catch (_) {}
+    }
+  }
+}
+
+/// 请求被用户主动取消时抛出的受控异常。
+class AiCancelledException implements Exception {
+  const AiCancelledException([this.message = '已取消本次 AI 任务']);
+
+  final String message;
+
+  @override
+  String toString() => message;
+}
+
+/// 官方托管 AI 每日配额状态（由 `ai-proxy` 响应透传）。
+@immutable
+class AiQuotaInfo {
+  const AiQuotaInfo({
+    required this.dailyQuota,
+    required this.remainingQuota,
+    required this.updatedAt,
+  });
+
+  final int dailyQuota;
+  final int remainingQuota;
+  final DateTime updatedAt;
+}
+
+/// 全局共享的最新配额通知器，供设置页与全局 AI 工作台实时展示剩余免费次数。
+class AiQuotaStore {
+  AiQuotaStore._();
+
+  static final AiQuotaStore instance = AiQuotaStore._();
+
+  final ValueNotifier<AiQuotaInfo?> quota = ValueNotifier<AiQuotaInfo?>(null);
+
+  void update({required int dailyQuota, required int remainingQuota}) {
+    quota.value = AiQuotaInfo(
+      dailyQuota: dailyQuota,
+      remainingQuota: remainingQuota.clamp(0, dailyQuota),
+      updatedAt: DateTime.now(),
+    );
+  }
+
+  void clear() {
+    quota.value = null;
+  }
+}
+
+/// 统一 AI 网关契约（同时服务：课表识图、课程 Markdown 提纲生成题库、全局文档编排与复习辅助）。
 abstract class AiGateway {
   Future<String> complete({
     required String systemPrompt,
     required String userPrompt,
     List<int>? imageBytes,
     String? imageMimeType,
+    List<AiImagePayload>? extraImages,
+    AiCancelToken? cancelToken,
+    ValueChanged<String>? onDelta,
   });
 }

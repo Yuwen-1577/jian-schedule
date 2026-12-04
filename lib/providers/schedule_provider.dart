@@ -152,8 +152,8 @@ class ScheduleProvider extends ChangeNotifier {
     _maxPeriod = _timeSlots.isNotEmpty ? _timeSlots.last.period : 12;
     recalculateWeek();
     _initialized = true;
-    notifyListeners();
     _syncAll();
+    notifyListeners();
   }
 
   Future<void> _loadCoursesForActiveSet() async {
@@ -303,9 +303,15 @@ class ScheduleProvider extends ChangeNotifier {
   Future<String> exportJson() =>
       _db.exportToJson(activeSemesterId: _activeSetId);
 
-  // 导入 JSON
+  // 导入 JSON（v3.0 全量工作台或 v1.0/v2.0 历史备份）
   Future<Map<String, dynamic>> importJson(String jsonStr) async {
     final result = await _db.importFromJson(jsonStr);
+    final activeSemId = result['activeSemesterId'] as String?;
+    if (activeSemId != null && activeSemId.isNotEmpty) {
+      _prefs ??= await SharedPreferences.getInstance();
+      await _prefs?.setString('activeSetId', activeSemId);
+      _activeSetId = activeSemId;
+    }
     await loadData();
     return result;
   }

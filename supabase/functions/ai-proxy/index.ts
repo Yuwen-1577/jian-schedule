@@ -14,12 +14,18 @@ const corsHeaders: Record<string, string> = {
   "Access-Control-Allow-Methods": "POST, OPTIONS",
 };
 
+interface ProxyImageItem {
+  base64?: string;
+  mimeType?: string;
+}
+
 interface ProxyRequestBody {
   systemPrompt?: string;
   userPrompt?: string;
   temperature?: number;
   imageBase64?: string;
   imageMimeType?: string;
+  imagesBase64?: ProxyImageItem[];
 }
 
 function jsonResponse(payload: Record<string, unknown>, status = 200): Response {
@@ -71,8 +77,30 @@ Deno.serve(async (req: Request): Promise<Response> => {
     const body = (await req.json()) as ProxyRequestBody;
     const systemPrompt = (body.systemPrompt ?? "").trim();
     const userPrompt = (body.userPrompt ?? "").trim();
-    const hasImage =
-      typeof body.imageBase64 === "string" && body.imageBase64.trim().length > 0;
+    const rawImages: Array<{ base64: string; mimeType: string }> = [];
+    if (Array.isArray(body.imagesBase64) && body.imagesBase64.length > 0) {
+      for (const item of body.imagesBase64.slice(0, 3)) {
+        if (typeof item?.base64 === "string" && item.base64.trim().length > 0) {
+          rawImages.push({
+            base64: item.base64.trim(),
+            mimeType: item.mimeType || "image/jpeg",
+          });
+        }
+      }
+    } else if (
+      typeof body.imageBase64 === "string" &&
+      body.imageBase64.trim().length > 0
+    ) {
+      rawImages.push({
+        base64: body.imageBase64.trim(),
+        mimeType: body.imageMimeType ?? "image/jpeg",
+      });
+    }
+    const hasImage = rawImages.length > 0;
+    const totalImageBase64Len = rawImages.reduce(
+      (sum, item) => sum + item.base64.length,
+      0,
+    );
     const temperature =
       typeof body.temperature === "number"
         ? Math.min(Math.max(body.temperature, 0), 1.2)
@@ -81,8 +109,8 @@ Deno.serve(async (req: Request): Promise<Response> => {
     if (!userPrompt || userPrompt.length > 24000) {
       return jsonResponse({ error: "请求内容为空或超过长度限制" }, 400);
     }
-    if (hasImage && body.imageBase64!.length > 8 * 1024 * 1024) {
-      return jsonResponse({ error: "上传图片过大，请裁剪后重试" }, 400);
+    if (hasImage && totalImageBase64Len > 8 * 1024 * 1024) {
+      return jsonResponse({ error: "上传图片总大小过大，请裁剪或减少页数后重试" }, 400);
     }
 
     // 3. 按自然日检查每日免费额度
@@ -142,12 +170,12 @@ Deno.serve(async (req: Request): Promise<Response> => {
     const userContent = hasImage
       ? [
           { type: "text", text: userPrompt },
-          {
+          ...rawImages.map((img) => ({
             type: "image_url",
             image_url: {
-              url: `data:${body.imageMimeType ?? "image/jpeg"};base64,${body.imageBase64}`,
+              url: `data:${img.mimeType};base64,${img.base64}`,
             },
-          },
+          })),
         ]
       : userPrompt;
 

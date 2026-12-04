@@ -27,6 +27,185 @@ class WorkspaceDatabaseSchema {
     'quiz_attempts',
   ];
 
+  /// 各表允许写入的合法列白名单（供安全原位 Upsert 与云端下发字段过滤使用）。
+  static const Map<String, Set<String>> allowedColumnsByTable = {
+    'sync_meta': {'key', 'value'},
+    'semesters': {
+      'id',
+      'name',
+      'semester_start',
+      'max_weeks',
+      'sort_order',
+      'owner_id',
+      'created_at',
+      'updated_at',
+      'deleted_at',
+      'sync_status',
+    },
+    'semester_time_slots': {
+      'id',
+      'semester_id',
+      'period',
+      'start_time',
+      'end_time',
+      'owner_id',
+      'created_at',
+      'updated_at',
+      'deleted_at',
+      'sync_status',
+    },
+    'subjects': {
+      'id',
+      'semester_id',
+      'name',
+      'teacher',
+      'color_value',
+      'note',
+      'owner_id',
+      'created_at',
+      'updated_at',
+      'deleted_at',
+      'sync_status',
+    },
+    'schedule_slots': {
+      'id',
+      'subject_id',
+      'day',
+      'start_period',
+      'duration',
+      'room',
+      'active_weeks',
+      'reminder_minutes_before',
+      'owner_id',
+      'created_at',
+      'updated_at',
+      'deleted_at',
+      'sync_status',
+    },
+    'task_events': {
+      'id',
+      'semester_id',
+      'subject_id',
+      'kind',
+      'title',
+      'due_at',
+      'location',
+      'note',
+      'is_done',
+      'reminder_minutes_before',
+      'owner_id',
+      'created_at',
+      'updated_at',
+      'deleted_at',
+      'sync_status',
+    },
+    'course_notes': {
+      'id',
+      'subject_id',
+      'title',
+      'markdown',
+      'is_pinned',
+      'owner_id',
+      'created_at',
+      'updated_at',
+      'deleted_at',
+      'sync_status',
+    },
+    'quiz_questions': {
+      'id',
+      'subject_id',
+      'chapter',
+      'kind',
+      'stem',
+      'options',
+      'answer',
+      'explanation',
+      'owner_id',
+      'created_at',
+      'updated_at',
+      'deleted_at',
+      'sync_status',
+    },
+    'quiz_attempts': {
+      'id',
+      'question_id',
+      'is_wrong',
+      'wrong_count',
+      'correct_count',
+      'last_reviewed_at',
+      'owner_id',
+      'created_at',
+      'updated_at',
+      'deleted_at',
+      'sync_status',
+    },
+  };
+
+  /// 安全原位 Upsert（严禁使用 SQLite `INSERT OR REPLACE` / `ConflictAlgorithm.replace`）：
+  ///
+  /// 在 `PRAGMA foreign_keys = ON` + `ON DELETE CASCADE` / `ON DELETE SET NULL`
+  /// 约束下，`INSERT OR REPLACE` 会先物理删除父表行从而静默级联清空所有子表记录。
+  /// 本方法改为「事务内原位 `UPDATE` → 0 行受影响时 `INSERT (abort)`」，
+  /// 既彻底规避级联误删，又兼容全版本 SQLite（含低版本 Android SQLite < 3.24）。
+  static Future<void> upsertRowSafe(
+    DatabaseExecutor executor,
+    String table,
+    Map<String, dynamic> row, {
+    String conflictColumn = 'id',
+  }) async {
+    final allowed = allowedColumnsByTable[table];
+    if (allowed == null) {
+      throw ArgumentError.value(table, 'table', '不支持的表名');
+    }
+    if (!allowed.contains(conflictColumn)) {
+      throw ArgumentError.value(conflictColumn, 'conflictColumn', '无效的主键列');
+    }
+
+    final filtered = <String, dynamic>{};
+    for (final entry in row.entries) {
+      if (allowed.contains(entry.key)) {
+        filtered[entry.key] = entry.value;
+      }
+    }
+
+    final conflictValue = filtered[conflictColumn];
+    if (conflictValue == null) {
+      throw ArgumentError('写入 $table 缺少主键列 $conflictColumn');
+    }
+
+    Future<void> run(DatabaseExecutor exec) async {
+      final updateValues = Map<String, dynamic>.from(filtered)
+        ..remove(conflictColumn);
+      if (updateValues.isEmpty) {
+        await exec.insert(
+          table,
+          filtered,
+          conflictAlgorithm: ConflictAlgorithm.ignore,
+        );
+        return;
+      }
+      final updated = await exec.update(
+        table,
+        updateValues,
+        where: '$conflictColumn = ?',
+        whereArgs: [conflictValue],
+      );
+      if (updated == 0) {
+        await exec.insert(
+          table,
+          filtered,
+          conflictAlgorithm: ConflictAlgorithm.abort,
+        );
+      }
+    }
+
+    if (executor is Database) {
+      await executor.transaction((txn) => run(txn));
+    } else {
+      await run(executor);
+    }
+  }
+
   static const String _syncColumns = '''
     owner_id TEXT,
     created_at TEXT NOT NULL,
@@ -196,11 +375,7 @@ class WorkspaceDatabaseSchema {
       sortOrder: 0,
       sync: sync,
     );
-    await db.insert(
-      'semesters',
-      semester.toMap(),
-      conflictAlgorithm: ConflictAlgorithm.replace,
-    );
+    await upsertRowSafe(db, 'semesters', semester.toMap());
     for (final slot in defaultTimeSlots) {
       final item = SemesterTimeSlot(
         id: 'slot_${defaultSetId}_${slot.period}',
@@ -210,11 +385,7 @@ class WorkspaceDatabaseSchema {
         endTime: slot.endTime,
         sync: sync,
       );
-      await db.insert(
-        'semester_time_slots',
-        item.toMap(),
-        conflictAlgorithm: ConflictAlgorithm.replace,
-      );
+      await upsertRowSafe(db, 'semester_time_slots', item.toMap());
     }
   }
 
@@ -249,11 +420,7 @@ class WorkspaceDatabaseSchema {
         sortOrder: 0,
         sync: sync,
       );
-      await db.insert(
-        'semesters',
-        fallback.toMap(),
-        conflictAlgorithm: ConflictAlgorithm.replace,
-      );
+      await upsertRowSafe(db, 'semesters', fallback.toMap());
       semesterIds.add(fallback.id);
     } else {
       for (final row in legacySets) {
@@ -270,11 +437,7 @@ class WorkspaceDatabaseSchema {
           sortOrder: row['sortOrder'] as int? ?? 0,
           sync: sync,
         );
-        await db.insert(
-          'semesters',
-          semester.toMap(),
-          conflictAlgorithm: ConflictAlgorithm.replace,
-        );
+        await upsertRowSafe(db, 'semesters', semester.toMap());
         semesterIds.add(semId);
       }
     }
@@ -297,11 +460,7 @@ class WorkspaceDatabaseSchema {
           endTime: slot.endTime,
           sync: sync,
         );
-        await db.insert(
-          'semester_time_slots',
-          item.toMap(),
-          conflictAlgorithm: ConflictAlgorithm.replace,
-        );
+        await upsertRowSafe(db, 'semester_time_slots', item.toMap());
       }
     }
 
@@ -334,11 +493,7 @@ class WorkspaceDatabaseSchema {
             note: course.note.trim(),
             sync: sync,
           );
-          await db.insert(
-            'subjects',
-            subject.toMap(),
-            conflictAlgorithm: ConflictAlgorithm.replace,
-          );
+          await upsertRowSafe(db, 'subjects', subject.toMap());
         }
 
         final slotId = course.id.trim().isEmpty ? uuid.v4() : course.id.trim();
@@ -355,11 +510,7 @@ class WorkspaceDatabaseSchema {
           reminderMinutesBefore: course.reminderMinutesBefore,
           sync: sync,
         );
-        await db.insert(
-          'schedule_slots',
-          slot.toMap(),
-          conflictAlgorithm: ConflictAlgorithm.replace,
-        );
+        await upsertRowSafe(db, 'schedule_slots', slot.toMap());
       }
     }
 
@@ -368,10 +519,10 @@ class WorkspaceDatabaseSchema {
     if (hasLegacySets) await db.execute('DROP TABLE IF EXISTS schedule_sets');
     if (hasLegacySlots) await db.execute('DROP TABLE IF EXISTS time_slots');
 
-    await db.insert('sync_meta', {
+    await upsertRowSafe(db, 'sync_meta', {
       'key': 'migrated_from_v4_at',
       'value': now.toIso8601String(),
-    }, conflictAlgorithm: ConflictAlgorithm.replace);
+    }, conflictColumn: 'key');
   }
 
   static Future<bool> _tableExists(DatabaseExecutor db, String name) async {
@@ -382,12 +533,18 @@ class WorkspaceDatabaseSchema {
     return rows.isNotEmpty;
   }
 
-  /// 辅助方法：规范化 JSON 字段中的数组/对象列（用于服务端同步数据落库）。
+  /// 辅助方法：规范化 JSON 字段中的数组/对象列并按白名单过滤未知列（用于服务端同步数据落库）。
   static Map<String, dynamic> normalizeRemoteRow(
     String table,
     Map<String, dynamic> row,
   ) {
-    final normalized = Map<String, dynamic>.from(row);
+    final allowed = allowedColumnsByTable[table];
+    final normalized = <String, dynamic>{};
+    for (final entry in row.entries) {
+      if (allowed == null || allowed.contains(entry.key)) {
+        normalized[entry.key] = entry.value;
+      }
+    }
     normalized['sync_status'] = SyncStatus.synced.code;
     if (table == 'schedule_slots' && normalized['active_weeks'] is List) {
       normalized['active_weeks'] = jsonEncode(normalized['active_weeks']);

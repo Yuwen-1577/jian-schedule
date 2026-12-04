@@ -58,17 +58,20 @@ class DesktopCommandPalette extends StatefulWidget {
     required this.onSelectTab,
     required this.onSelectSubject,
     required this.onOpenSettingsTab,
+    this.onOpenAiAssistant,
   });
 
   final ValueChanged<int> onSelectTab;
   final ValueChanged<String> onSelectSubject;
   final ValueChanged<DesktopSettingsTab> onOpenSettingsTab;
+  final ValueChanged<String>? onOpenAiAssistant;
 
   static Future<void> show(
     BuildContext context, {
     required ValueChanged<int> onSelectTab,
     required ValueChanged<String> onSelectSubject,
     required ValueChanged<DesktopSettingsTab> onOpenSettingsTab,
+    ValueChanged<String>? onOpenAiAssistant,
   }) {
     return showDialog<void>(
       context: context,
@@ -83,6 +86,7 @@ class DesktopCommandPalette extends StatefulWidget {
               onSelectTab: onSelectTab,
               onSelectSubject: onSelectSubject,
               onOpenSettingsTab: onOpenSettingsTab,
+              onOpenAiAssistant: onOpenAiAssistant,
             ),
           ),
         ),
@@ -133,6 +137,19 @@ class _DesktopCommandPaletteState extends State<DesktopCommandPalette> {
 
     // 1. 常用快捷动作
     actions.addAll([
+      if (widget.onOpenAiAssistant != null)
+        _PaletteAction(
+          group: '快捷操作',
+          title: '全局 AI 工作台（文档 / 调课 / 出题）',
+          subtitle: '拖入课程大纲、PPT、课表截图或输入自然语言，预览确认后写入',
+          icon: Icons.auto_awesome_outlined,
+          shortcutHint: 'Ctrl+J',
+          keywords: 'ai assistant syllabus pdf ppt docx quiz ddl 助手 大纲 出题 调课',
+          onRun: () {
+            nav.pop();
+            widget.onOpenAiAssistant!('');
+          },
+        ),
       _PaletteAction(
         group: '快捷操作',
         title: '新建课程排课',
@@ -425,6 +442,23 @@ class _DesktopCommandPaletteState extends State<DesktopCommandPalette> {
     final query = _queryCtrl.text.trim();
     final all = _buildAllActions(context);
     final filtered = all.where((a) => a.matches(query)).toList();
+    if (query.isNotEmpty && widget.onOpenAiAssistant != null) {
+      final nav = Navigator.of(context);
+      filtered.add(
+        _PaletteAction(
+          group: '全局 AI 工作台',
+          title: '使用全局 AI 处理「$query」',
+          subtitle: '自动识别调课、DDL、考试、大纲速记或错题复盘，并先预览确认',
+          icon: Icons.auto_awesome,
+          accentColor: cs.primary,
+          shortcutHint: 'Enter',
+          onRun: () {
+            nav.pop();
+            widget.onOpenAiAssistant!(query);
+          },
+        ),
+      );
+    }
 
     if (_activeIndex >= filtered.length) {
       _activeIndex = filtered.isEmpty ? 0 : filtered.length - 1;

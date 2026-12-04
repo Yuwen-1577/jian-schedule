@@ -13,6 +13,7 @@ import '../services/wakeup_bin_import_helper.dart';
 import '../theme/app_theme.dart';
 import '../theme/responsive.dart';
 import '../utils/constants.dart';
+import '../widgets/ai_assistant_sheet.dart';
 import '../widgets/app_toast.dart';
 import '../widgets/desktop_window_bar.dart';
 import '../widgets/today_courses.dart';
@@ -27,10 +28,16 @@ import 'workspace/subject_space_view.dart';
 import 'workspace/task_event_sheet.dart';
 
 class SchedulePage extends StatefulWidget {
-  const SchedulePage({super.key, this.onOpenSubject, this.onOpenSettingsTab});
+  const SchedulePage({
+    super.key,
+    this.onOpenSubject,
+    this.onOpenSettingsTab,
+    this.onOpenAiAssistant,
+  });
 
   final ValueChanged<String>? onOpenSubject;
   final ValueChanged<DesktopSettingsTab>? onOpenSettingsTab;
+  final VoidCallback? onOpenAiAssistant;
 
   @override
   State<SchedulePage> createState() => _SchedulePageState();
@@ -580,6 +587,20 @@ class _SchedulePageState extends State<SchedulePage> {
           subtitle: '第$viewedWeek周 · ${_formatWeekRange(viewedMonday)}',
         ),
         actions: [
+          IconButton(
+            icon: Icon(
+              Icons.auto_awesome_outlined,
+              color: Theme.of(context).colorScheme.primary,
+            ),
+            tooltip: '全局 AI 助手',
+            onPressed: widget.onOpenAiAssistant ??
+                () => AiAssistantSheet.show(
+                  context,
+                  onOpenAiSettings: () => Navigator.of(context).push(
+                    MaterialPageRoute(builder: (_) => const SettingsPage()),
+                  ),
+                ),
+          ),
           IconButton(
             icon: const Icon(Icons.add),
             tooltip: '添加课程',

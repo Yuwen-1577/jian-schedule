@@ -1,4 +1,3 @@
-import 'dart:convert';
 import 'dart:io';
 
 import 'package:file_picker/file_picker.dart';
@@ -16,6 +15,7 @@ import '../../providers/settings_provider.dart';
 import '../../providers/workspace_provider.dart';
 import '../../services/ai_gateway_service.dart';
 import '../../services/schedule_backup_file_service.dart';
+import '../../services/schedule_data_validator.dart';
 import '../../services/server_contracts.dart';
 import '../../services/wakeup_bin_import_helper.dart';
 import '../../theme/app_theme.dart';
@@ -1184,33 +1184,120 @@ class _DataPane extends StatelessWidget {
       final path = result?.files.first.path;
       if (path == null || !context.mounted) return;
       final content = await File(path).readAsString();
-      final decoded = jsonDecode(content) as Map<String, dynamic>;
-      final count = (decoded['courses'] as List?)?.length ?? 0;
+      final envelope = ScheduleDataValidator.parseAnyBackupJson(content);
       if (!context.mounted) return;
       final ok = await showDialog<bool>(
         context: context,
-        builder: (ctx) => AlertDialog(
-          title: const Text('确认覆盖导入？'),
-          content: Text('检测到备份包含 $count 条排课记录，继续将替换现有课表数据。'),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(ctx, false),
-              child: const Text('取消'),
+        builder: (ctx) {
+          if (envelope.isV3) {
+            final v3 = envelope.v3!;
+            return AlertDialog(
+              title: const Text('确认覆盖导入全量备份 (v3.0)？'),
+              content: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    '包含 ${v3.semesters.length} 个学期、${v3.subjects.length} 门课程、'
+                    '${v3.scheduleSlots.length} 条排课、${v3.semesterTimeSlots.length} 条作息时间段。',
+                  ),
+                  const SizedBox(height: 6),
+                  Text(
+                    '同时包含 ${v3.taskEvents.length} 条 DDL/考试、'
+                    '${v3.courseNotes.length} 篇课程速记、'
+                    '${v3.quizQuestions.length} 道题库题目与 '
+                    '${v3.quizAttempts.length} 条作答记录。',
+                  ),
+                  const SizedBox(height: 10),
+                  Text(
+                    '导入将覆盖当前工作台数据；写入前会自动在应用数据目录生成一份当前数据的安全恢复点。',
+                    style: TextStyle(
+                      fontSize: 12,
+                      color: Theme.of(ctx).colorScheme.onSurfaceVariant,
+                    ),
+                  ),
+                ],
+              ),
+              actions: [
+                TextButton(
+                  onPressed: () => Navigator.pop(ctx, false),
+                  child: const Text('取消'),
+                ),
+                FilledButton(
+                  onPressed: () => Navigator.pop(ctx, true),
+                  child: const Text('确认导入'),
+                ),
+              ],
+            );
+          }
+          final legacy = envelope.legacy!;
+          return AlertDialog(
+            title: Text('确认覆盖导入旧版备份 (v${legacy.version})？'),
+            content: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  '检测到旧版仅课表备份：${legacy.courses.length} 条排课、'
+                  '${legacy.isLegacy ? 1 : legacy.scheduleSets.length} 个课表集。',
+                ),
+                const SizedBox(height: 10),
+                Text(
+                  '注意：该旧版备份不包含 DDL、课程笔记与刷题题库，继续覆盖将清空这些学习资料（执行前会自动创建当前数据的 v3 安全恢复点）。',
+                  style: TextStyle(
+                    fontSize: 12,
+                    color: Theme.of(ctx).colorScheme.error,
+                  ),
+                ),
+              ],
             ),
-            FilledButton(
-              onPressed: () => Navigator.pop(ctx, true),
-              child: const Text('确认导入'),
-            ),
-          ],
-        ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(ctx, false),
+                child: const Text('取消'),
+              ),
+              FilledButton(
+                onPressed: () => Navigator.pop(ctx, true),
+                style: FilledButton.styleFrom(
+                  backgroundColor: Theme.of(ctx).colorScheme.error,
+                  foregroundColor: Theme.of(ctx).colorScheme.onError,
+                ),
+                child: const Text('确认覆盖导入'),
+              ),
+            ],
+          );
+        },
       );
       if (ok != true || !context.mounted) return;
+      WorkspaceProvider? workspace;
+      CloudSyncProvider? cloud;
+      try {
+        workspace = context.read<WorkspaceProvider>();
+      } on ProviderNotFoundException {
+        workspace = null;
+      }
+      try {
+        cloud = context.read<CloudSyncProvider>();
+      } on ProviderNotFoundException {
+        cloud = null;
+      }
       final res = await provider.importJson(content);
+      await workspace?.refresh();
+      await cloud?.refreshPendingDirtyCount();
       if (context.mounted) {
+        final isV3 = res['isV3'] == true;
         AppToast.show(
           context,
-          '已导入 ${res['coursesCount'] ?? 0} 条排课、${res['setsCount'] ?? 0} 个学期',
+          isV3
+              ? '已恢复 ${res['semestersCount'] ?? 0} 学期、${res['subjectsCount'] ?? 0} 课程、'
+                    '${res['tasksCount'] ?? 0} DDL、${res['notesCount'] ?? 0} 笔记、'
+                    '${res['quizzesCount'] ?? 0} 题目'
+              : '已导入 ${res['coursesCount'] ?? 0} 条排课、${res['setsCount'] ?? 0} 个学期',
         );
+      }
+    } on ScheduleDataValidationException catch (e) {
+      if (context.mounted) {
+        AppToast.show(context, '备份校验失败：${e.message}', isError: true);
       }
     } catch (e) {
       if (context.mounted) AppToast.show(context, '导入失败：$e', isError: true);
@@ -1276,8 +1363,8 @@ class _DataPane extends StatelessWidget {
               ),
             ),
             _PrefRow(
-              title: '导出本地备份 (JSON)',
-              subtitle: '导出所有学期、课程与上课时间表',
+              title: '导出全量本地备份 (JSON v3.0)',
+              subtitle: '导出全部学期、课程、作息、DDL/考试、笔记与刷题题库',
               trailing: OutlinedButton(
                 onPressed: () => _exportJson(context, provider),
                 child: const Text('导出 JSON'),
@@ -1285,7 +1372,7 @@ class _DataPane extends StatelessWidget {
             ),
             _PrefRow(
               title: '从 JSON 备份恢复',
-              subtitle: '覆盖恢复历史导出的 JSON 备份文件',
+              subtitle: '支持 v3.0 全量与旧版课表恢复（覆盖前自动保存本地安全恢复点）',
               trailing: OutlinedButton(
                 onPressed: () => _importJson(context, provider),
                 child: const Text('选择备份'),

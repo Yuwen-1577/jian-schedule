@@ -1,11 +1,13 @@
-import 'dart:convert';
 import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:intl/intl.dart';
+import '../../providers/cloud_sync_provider.dart';
 import '../../providers/schedule_provider.dart';
+import '../../providers/workspace_provider.dart';
 import '../../services/schedule_backup_file_service.dart';
+import '../../services/schedule_data_validator.dart';
 import '../../services/wakeup_bin_import_helper.dart';
 import 'settings_widgets.dart';
 
@@ -37,8 +39,8 @@ class DataSection extends StatelessWidget {
   void _importData(BuildContext context, ScheduleProvider provider) async {
     try {
       final result = await FilePicker.platform.pickFiles(
-        type: FileType.custom,
-        allowedExtensions: ['json'],
+        type: Platform.isAndroid ? FileType.any : FileType.custom,
+        allowedExtensions: Platform.isAndroid ? null : ['json'],
       );
       if (result == null || result.files.isEmpty) return;
 
@@ -61,16 +63,25 @@ class DataSection extends StatelessWidget {
 
       if (!context.mounted) return;
 
+      final workspace = _tryReadWorkspace(context);
+      final cloud = _tryReadCloud(context);
       final importResult = await provider.importJson(jsonStr);
+      await workspace?.refresh();
+      await cloud?.refreshPendingDirtyCount();
       if (context.mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(
-              '导入成功: ${importResult['coursesCount'] ?? 0} 门课程, '
-              '${importResult['setsCount'] ?? 0} 个课表集',
-            ),
-          ),
-        );
+        final isV3 = importResult['isV3'] == true;
+        final msg = isV3
+            ? '导入成功：${importResult['semestersCount'] ?? 0} 学期、'
+                  '${importResult['subjectsCount'] ?? 0} 门课程、'
+                  '${importResult['coursesCount'] ?? 0} 条排课、'
+                  '${importResult['tasksCount'] ?? 0} 条 DDL/考试、'
+                  '${importResult['notesCount'] ?? 0} 篇笔记、'
+                  '${importResult['quizzesCount'] ?? 0} 道题'
+            : '导入成功: ${importResult['coursesCount'] ?? 0} 门课程, '
+                  '${importResult['setsCount'] ?? 0} 个课表集';
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text(msg)));
       }
     } catch (e) {
       if (!context.mounted) return;
@@ -78,84 +89,188 @@ class DataSection extends StatelessWidget {
     }
   }
 
+  WorkspaceProvider? _tryReadWorkspace(BuildContext context) {
+    try {
+      return context.read<WorkspaceProvider>();
+    } on ProviderNotFoundException {
+      return null;
+    }
+  }
+
+  CloudSyncProvider? _tryReadCloud(BuildContext context) {
+    try {
+      return context.read<CloudSyncProvider>();
+    } on ProviderNotFoundException {
+      return null;
+    }
+  }
+
   Future<bool?> _showImportPreview(BuildContext context, String jsonStr) async {
     try {
-      final decoded = json.decode(jsonStr) as Map<String, dynamic>;
-      final version = decoded['version'] ?? '1.0';
-      final courses = decoded['courses'] as List? ?? [];
-      final sets = decoded['scheduleSets'] as List? ?? [];
-      final coursesCount = courses.length;
-      final setsCount = sets.length;
-      final courseNames = courses
+      final envelope = ScheduleDataValidator.parseAnyBackupJson(jsonStr);
+      if (!context.mounted) return false;
+
+      if (envelope.isV3) {
+        final v3 = envelope.v3!;
+        final previewNames = v3.previewSubjectNames;
+        return showDialog<bool>(
+          context: context,
+          builder: (ctx) => AlertDialog(
+            title: const Text('全量备份导入预览 (v3.0)'),
+            content: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text('学期：${v3.semesters.length} 个'),
+                  Text('课程：${v3.subjects.length} 门 · 排课：${v3.scheduleSlots.length} 条'),
+                  Text('作息时间段：${v3.semesterTimeSlots.length} 条'),
+                  Text('DDL 与考试：${v3.taskEvents.length} 条'),
+                  Text('课程笔记：${v3.courseNotes.length} 篇'),
+                  Text(
+                    '刷题题库：${v3.quizQuestions.length} 道 · 作答记录：${v3.quizAttempts.length} 条',
+                  ),
+                  if (previewNames.isNotEmpty) ...[
+                    const SizedBox(height: 12),
+                    const Text(
+                      '课程预览:',
+                      style: TextStyle(fontWeight: FontWeight.bold),
+                    ),
+                    const SizedBox(height: 4),
+                    for (final name in previewNames)
+                      Padding(
+                        padding: const EdgeInsets.only(left: 8, top: 2),
+                        child: Text('• $name'),
+                      ),
+                    if (v3.subjects.length > 5)
+                      Padding(
+                        padding: const EdgeInsets.only(left: 8, top: 2),
+                        child: Text(
+                          '... 等共 ${v3.subjects.length} 门',
+                          style: TextStyle(
+                            color: Colors.grey[600],
+                            fontSize: 12,
+                          ),
+                        ),
+                      ),
+                  ],
+                  const SizedBox(height: 12),
+                  Container(
+                    padding: const EdgeInsets.all(8),
+                    decoration: BoxDecoration(
+                      color: Colors.orange.withValues(alpha: 0.1),
+                      borderRadius: BorderRadius.circular(8),
+                    ),
+                    child: Row(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        const Icon(
+                          Icons.shield_outlined,
+                          size: 16,
+                          color: Colors.orange,
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Text(
+                            '导入将替换当前全部工作台数据；执行前会自动保存一份当前数据的本地安全恢复点。',
+                            style: TextStyle(
+                              fontSize: 12,
+                              color: Colors.orange[800],
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(ctx, false),
+                child: const Text('取消'),
+              ),
+              FilledButton(
+                onPressed: () => Navigator.pop(ctx, true),
+                child: const Text('确认覆盖导入'),
+              ),
+            ],
+          ),
+        );
+      }
+
+      final legacy = envelope.legacy!;
+      final courseNames = legacy.courses
           .take(5)
-          .map((c) => (c as Map<String, dynamic>)['name']?.toString() ?? '')
+          .map((c) => c.name)
           .where((n) => n.isNotEmpty)
           .toList();
-
-      if (!context.mounted) return false;
 
       return showDialog<bool>(
         context: context,
         builder: (ctx) => AlertDialog(
-          title: const Text('导入预览'),
-          content: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text('版本: $version'),
-              const SizedBox(height: 4),
-              Text('课程数量: $coursesCount 门'),
-              Text('课表集: $setsCount 个'),
-              Text('时间段: ${(decoded['timeSlots'] as List?)?.length ?? 0} 个'),
-              if (courseNames.isNotEmpty) ...[
-                const SizedBox(height: 12),
-                const Text(
-                  '课程预览:',
-                  style: TextStyle(fontWeight: FontWeight.bold),
-                ),
+          title: Text('旧版备份导入预览 (v${legacy.version})'),
+          content: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text('版本: v${legacy.version}（仅含课表）'),
                 const SizedBox(height: 4),
-                for (final name in courseNames)
-                  Padding(
-                    padding: const EdgeInsets.only(left: 8, top: 2),
-                    child: Text('• $name'),
+                Text('排课数量: ${legacy.courses.length} 条'),
+                Text('课表集: ${legacy.isLegacy ? 1 : legacy.scheduleSets.length} 个'),
+                Text('时间段: ${legacy.timeSlots.length} 个'),
+                if (courseNames.isNotEmpty) ...[
+                  const SizedBox(height: 12),
+                  const Text(
+                    '课程预览:',
+                    style: TextStyle(fontWeight: FontWeight.bold),
                   ),
-                if (courses.length > 5)
-                  Padding(
-                    padding: const EdgeInsets.only(left: 8, top: 2),
-                    child: Text(
-                      '... 等共 ${courses.length} 门',
-                      style: TextStyle(color: Colors.grey[600], fontSize: 12),
+                  const SizedBox(height: 4),
+                  for (final name in courseNames)
+                    Padding(
+                      padding: const EdgeInsets.only(left: 8, top: 2),
+                      child: Text('• $name'),
                     ),
-                  ),
-              ],
-              const SizedBox(height: 12),
-              Container(
-                padding: const EdgeInsets.all(8),
-                decoration: BoxDecoration(
-                  color: Colors.orange.withValues(alpha: 0.1),
-                  borderRadius: BorderRadius.circular(8),
-                ),
-                child: Row(
-                  children: [
-                    const Icon(
-                      Icons.warning_amber,
-                      size: 16,
-                      color: Colors.orange,
-                    ),
-                    const SizedBox(width: 8),
-                    Expanded(
+                  if (legacy.courses.length > 5)
+                    Padding(
+                      padding: const EdgeInsets.only(left: 8, top: 2),
                       child: Text(
-                        '导入将替换当前所有数据',
-                        style: TextStyle(
-                          fontSize: 12,
-                          color: Colors.orange[800],
-                        ),
+                        '... 等共 ${legacy.courses.length} 条',
+                        style: TextStyle(color: Colors.grey[600], fontSize: 12),
                       ),
                     ),
-                  ],
+                ],
+                const SizedBox(height: 12),
+                Container(
+                  padding: const EdgeInsets.all(8),
+                  decoration: BoxDecoration(
+                    color: Colors.red.withValues(alpha: 0.1),
+                    borderRadius: BorderRadius.circular(8),
+                  ),
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      const Icon(
+                        Icons.warning_amber,
+                        size: 16,
+                        color: Colors.red,
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          '该旧版备份不包含 DDL、课程笔记与刷题题库，继续覆盖将清空这些学习数据（执行前会自动创建当前数据的 v3 安全恢复点）。',
+                          style: TextStyle(
+                            fontSize: 12,
+                            color: Colors.red[800],
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
                 ),
-              ),
-            ],
+              ],
+            ),
           ),
           actions: [
             TextButton(
@@ -164,11 +279,15 @@ class DataSection extends StatelessWidget {
             ),
             TextButton(
               onPressed: () => Navigator.pop(ctx, true),
-              child: const Text('确认导入'),
+              style: TextButton.styleFrom(foregroundColor: Colors.red),
+              child: const Text('确认覆盖导入'),
             ),
           ],
         ),
       );
+    } on ScheduleDataValidationException catch (e) {
+      _showError(context, '备份校验失败：${e.message}');
+      return false;
     } catch (e) {
       _showError(context, 'JSON 格式错误，无法预览: $e');
       return false;
@@ -227,8 +346,8 @@ class DataSection extends StatelessWidget {
             children: [
               ListTile(
                 leading: const Icon(Icons.file_upload_outlined),
-                title: const Text('导出数据'),
-                subtitle: const Text('将所有数据导出为 JSON 文件'),
+                title: const Text('导出全量数据 (v3.0)'),
+                subtitle: const Text('导出全部学期、课程、作息、DDL、笔记与题库为 JSON'),
                 trailing: const Icon(Icons.chevron_right),
                 onTap: () => _exportData(context, provider),
               ),
@@ -236,7 +355,7 @@ class DataSection extends StatelessWidget {
               ListTile(
                 leading: const Icon(Icons.file_download_outlined),
                 title: const Text('导入数据'),
-                subtitle: const Text('从 JSON 文件恢复数据 (将覆盖现有数据)'),
+                subtitle: const Text('从 JSON 备份恢复（覆盖前自动保存本地安全恢复点）'),
                 trailing: const Icon(Icons.chevron_right),
                 onTap: () => _importData(context, provider),
               ),
