@@ -1,5 +1,9 @@
 # 简课表 V3 架构文档
 
+> 当前版本：`v3.0.0-alpha.1`
+> 当前阶段：Windows V3 便携预览版 + 后端稳定
+> Android V3 暂缓，保留回归门禁，待 Windows 与后端统一收口后恢复
+
 ## 1. 总体架构
 
 简课表 V3 采用 **Local-First + 可选云同步**：
@@ -168,6 +172,9 @@ ORDER BY updated_at ASC, id ASC
 用户指令 + 附件
       │
       ▼
+隐私告知 / 首次授权 / 上下文精简开关
+      │
+      ▼
 DocumentExtractService
       │
       ▼
@@ -188,7 +195,7 @@ DatabaseService.applyAiActionPlan（单事务）
       │
       ├── Provider 刷新
       ├── 通知/Widget 同步
-      └── 一键撤销快照
+      └── 版本保护撤销快照
 ```
 
 ### 5.1 Edge Function
@@ -225,7 +232,7 @@ public.finalize_ai_quota(p_log_id uuid, p_status text)
 
 ## 6. 备份与恢复
 
-备份用于本地迁移和用户导出，必须覆盖完整 V3 工作台：
+V3 已实现完整工作台备份与自动恢复点，覆盖：
 
 - 学期；
 - 课程与排课；
@@ -236,20 +243,38 @@ public.finalize_ai_quota(p_log_id uuid, p_status text)
 - 答题/错题记录；
 - 稳定 ID 和外键关系。
 
-恢复前应生成恢复点，并在单事务内完成。旧版 v1/v2 课表备份只能恢复课表投影，不能替代完整 V3 备份。
+恢复前自动生成恢复点，正式写入在单事务内完成。旧版 v1/v2 课表备份只能恢复课表投影，不能替代完整 V3 备份。
 
 ## 7. 安全边界
 
-- Android 凭证：Android Keystore AES-256-GCM。
-- Windows 凭证：DPAPI。
-- 其他平台安全存储仍属实验性，不应静默假设与 Android/Windows 等价。
+- Windows 凭证使用 DPAPI；安全存储失败时 fail-closed，不会静默回退明文。
+- Android 凭证保留 Android Keystore AES-256-GCM 实现；Android V3 暂缓期间不扩展专项能力。
 - Supabase anon key 可以公开；service role 和模型密钥只能保存在服务端。
-- AI 输入可能离开设备，发送前应明确展示接收方和数据类别。
-- 文档解析必须限制解压量、页数、像素和文本预算，避免 OOM/ANR。
+- AI 输入可能离开设备，首次发送前必须完成隐私告知和授权确认。
+- 用户可切换上下文精简模式或重置 AI 授权。
+- 文档解析限制解压量、页数、像素、文本预算和 WakeUp 结构规模，避免 OOM/ANR。
+- Windows Release 启用 MSVC CFG，并对窗口消息、拖放 COM、剪贴板和注册表边界做防御性校验。
 
-## 8. 平台说明
+## 8. CI 与后端自检
 
-- Android：主要发布平台，通知、小部件、分享和 Keystore 链路最完整。
-- Windows：桌面工作台，支持 DPAPI、拖放、命令面板和 Release 构建。
+GitHub Actions `Flutter CI` 包含：
+
+- `quality`：Ubuntu Flutter 分析、测试、Debug APK；
+- `windows`：Windows Flutter 分析、测试、Release EXE；
+- `edge-function`：Deno 类型检查和 AI proxy 单元测试；
+- `security`：跟踪文件秘密扫描。
+
+Supabase 提供无痕自检脚本：
+
+```text
+supabase/tests/v3_hardening_smoke.sql
+```
+
+脚本在单事务中验证复合主键、复合外键、部分唯一索引、CHECK、服务端触发器、RLS、同步 RPC 和配额 RPC，最终 `ROLLBACK`。
+
+## 9. 平台说明
+
+- Windows：当前主推平台，`v3.0.0-alpha.1` x64 便携预览版已发布。
+- Android：V3 专项暂缓，保留回归门禁；签名、Release APK 和 P1-19 分享/PDF 加固待统一收口。
 - iOS/macOS/Linux：实验性，需要单独验证通知、Keychain、文件选择和打包。
 - Web：当前不建议发布，数据层和文件处理仍依赖 `dart:io` / SQLite。

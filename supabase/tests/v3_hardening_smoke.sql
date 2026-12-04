@@ -1,0 +1,411 @@
+-- 简课表 V3 Supabase 加固自检
+-- 用法：在 Supabase SQL Editor 或本地 PostgreSQL 以 postgres/service_role 运行。
+-- 脚本开启单事务并最终 ROLLBACK，不保留测试用户、业务数据或配额记录。
+
+begin;
+
+create or replace function pg_temp.assert_true(condition boolean, message text)
+returns void
+language plpgsql
+as $$
+begin
+  if condition is distinct from true then
+    raise exception 'ASSERTION_FAILED: %', message;
+  end if;
+end;
+$$;
+
+-- 0. 创建两个固定测试账号；ROLLBACK 后自动消失。
+insert into auth.users (id, email, aud, role, created_at, updated_at)
+values
+  ('00000000-0000-4000-8000-0000000000a1', 'track-a2-a@example.invalid', 'authenticated', 'authenticated', now(), now()),
+  ('00000000-0000-4000-8000-0000000000b2', 'track-a2-b@example.invalid', 'authenticated', 'authenticated', now(), now())
+on conflict (id) do nothing;
+
+-- 1. 复合主键：不同 owner 可使用相同 id='default'。
+set local role authenticated;
+set local request.jwt.claim.sub = '00000000-0000-4000-8000-0000000000a1';
+set local request.jwt.claims = '{"sub":"00000000-0000-4000-8000-0000000000a1","role":"authenticated"}';
+
+do $$
+begin
+  insert into public.semesters (
+    owner_id, id, name, semester_start, max_weeks, sort_order
+  ) values
+    (auth.uid(), 'default', 'A 默认学期', '2026-09-01T00:00:00Z', 25, 0),
+    (auth.uid(), 'sem-only-a', '仅属于 A 的学期', '2026-09-01T00:00:00Z', 25, 1);
+end;
+$$;
+
+set local request.jwt.claim.sub = '00000000-0000-4000-8000-0000000000b2';
+set local request.jwt.claims = '{"sub":"00000000-0000-4000-8000-0000000000b2","role":"authenticated"}';
+
+do $$
+begin
+  insert into public.semesters (
+    owner_id, id, name, semester_start, max_weeks, sort_order
+  ) values (
+    auth.uid(), 'default', 'B 默认学期', '2026-09-01T00:00:00Z', 25, 0
+  );
+
+  perform pg_temp.assert_true(
+    exists (
+      select 1 from public.semesters
+      where owner_id = auth.uid() and id = 'default'
+    ),
+    'owner B 无法创建 id=default 的学期'
+  );
+end;
+$$;
+
+reset role;
+
+-- 2. 跨账号子表外键必须被拒绝（B 引用 A 真实存在的 sem-only-a 学期）。
+set local role authenticated;
+set local request.jwt.claim.sub = '00000000-0000-4000-8000-0000000000b2';
+set local request.jwt.claims = '{"sub":"00000000-0000-4000-8000-0000000000b2","role":"authenticated"}';
+
+do $$
+begin
+  begin
+    insert into public.subjects (
+      owner_id, id, semester_id, name
+    ) values (
+      auth.uid(), 'cross-owner-subject',
+      'sem-only-a',
+      '跨账号课程'
+    );
+    raise exception 'EXPECTED_FOREIGN_KEY_VIOLATION';
+  exception when foreign_key_violation then
+    null;
+  end;
+end;
+$$;
+
+reset role;
+
+-- 3. 准备同账号多学期数据，验证任务复合外键。
+set local role authenticated;
+set local request.jwt.claim.sub = '00000000-0000-4000-8000-0000000000a1';
+set local request.jwt.claims = '{"sub":"00000000-0000-4000-8000-0000000000a1","role":"authenticated"}';
+
+do $$
+begin
+  insert into public.semesters (
+    owner_id, id, name, semester_start, max_weeks, sort_order
+  ) values
+    (auth.uid(), 'sem-a1', 'A1', '2026-09-01T00:00:00Z', 25, 1),
+    (auth.uid(), 'sem-a2', 'A2', '2027-02-01T00:00:00Z', 25, 2);
+
+  insert into public.subjects (
+    owner_id, id, semester_id, name
+  ) values (
+    auth.uid(), 'subject-a1', 'sem-a1', 'A1 课程'
+  );
+end;
+$$;
+
+do $$
+begin
+  begin
+    insert into public.task_events (
+      owner_id, id, semester_id, subject_id, kind, title, due_at
+    ) values (
+      auth.uid(), 'task-cross-semester', 'sem-a2', 'subject-a1',
+      'ddl', '跨学期任务', now()
+    );
+    raise exception 'EXPECTED_FOREIGN_KEY_VIOLATION';
+  exception when foreign_key_violation then
+    null;
+  end;
+
+  insert into public.task_events (
+    owner_id, id, semester_id, subject_id, kind, title, due_at
+  ) values (
+    auth.uid(), 'task-null-subject', 'sem-a2', null,
+    'ddl', '无课程任务', now()
+  );
+
+  perform pg_temp.assert_true(
+    exists (
+      select 1 from public.task_events
+      where owner_id = auth.uid() and id = 'task-null-subject' and subject_id is null
+    ),
+    'subject_id IS NULL 的跨学期任务应被允许'
+  );
+end;
+$$;
+
+reset role;
+
+-- 4. 活动记录部分唯一索引：重复拒绝，软删除后允许重建。
+set local role authenticated;
+set local request.jwt.claim.sub = '00000000-0000-4000-8000-0000000000a1';
+set local request.jwt.claims = '{"sub":"00000000-0000-4000-8000-0000000000a1","role":"authenticated"}';
+
+do $$
+begin
+  insert into public.semester_time_slots (
+    owner_id, id, semester_id, period, start_time, end_time
+  ) values (
+    auth.uid(), 'ts-a1-1', 'sem-a1', 1, '08:00', '08:45'
+  );
+
+  begin
+    insert into public.semester_time_slots (
+      owner_id, id, semester_id, period, start_time, end_time
+    ) values (
+      auth.uid(), 'ts-a1-1-duplicate', 'sem-a1', 1, '08:00', '08:45'
+    );
+    raise exception 'EXPECTED_UNIQUE_VIOLATION';
+  exception when unique_violation then
+    null;
+  end;
+
+  update public.semester_time_slots
+  set deleted_at = now()
+  where owner_id = auth.uid() and id = 'ts-a1-1';
+
+  insert into public.semester_time_slots (
+    owner_id, id, semester_id, period, start_time, end_time
+  ) values (
+    auth.uid(), 'ts-a1-1-rebuilt', 'sem-a1', 1, '08:00', '08:45'
+  );
+
+  perform pg_temp.assert_true(
+    exists (
+      select 1 from public.semester_time_slots
+      where owner_id = auth.uid() and id = 'ts-a1-1-rebuilt' and deleted_at is null
+    ),
+    '软删除后应允许重建同节次时间段'
+  );
+end;
+$$;
+
+do $$
+begin
+  insert into public.quiz_questions (
+    owner_id, id, subject_id, kind, stem, options, answer
+  ) values (
+    auth.uid(), 'question-a1', 'subject-a1', 'single', '测试题', '{"A":"正确"}', 'A'
+  );
+
+  insert into public.quiz_attempts (
+    owner_id, id, question_id, is_wrong, wrong_count, correct_count, last_reviewed_at
+  ) values (
+    auth.uid(), 'attempt-a1', 'question-a1', false, 0, 1, now()
+  );
+
+  begin
+    insert into public.quiz_attempts (
+      owner_id, id, question_id, is_wrong, wrong_count, correct_count, last_reviewed_at
+    ) values (
+      auth.uid(), 'attempt-a1-duplicate', 'question-a1', false, 0, 1, now()
+    );
+    raise exception 'EXPECTED_UNIQUE_VIOLATION';
+  exception when unique_violation then
+    null;
+  end;
+
+  update public.quiz_attempts
+  set deleted_at = now()
+  where owner_id = auth.uid() and id = 'attempt-a1';
+
+  insert into public.quiz_attempts (
+    owner_id, id, question_id, is_wrong, wrong_count, correct_count, last_reviewed_at
+  ) values (
+    auth.uid(), 'attempt-a1-rebuilt', 'question-a1', false, 0, 1, now()
+  );
+
+  perform pg_temp.assert_true(
+    exists (
+      select 1 from public.quiz_attempts
+      where owner_id = auth.uid() and id = 'attempt-a1-rebuilt' and deleted_at is null
+    ),
+    '软删除后应允许重建同题 attempt'
+  );
+end;
+$$;
+
+-- 5. CHECK 约束。
+do $$
+begin
+  begin
+    insert into public.schedule_slots (
+      owner_id, id, subject_id, day, start_period, duration, active_weeks
+    ) values (
+      auth.uid(), 'slot-invalid-day', 'subject-a1', 8, 1, 1, '[1]'::jsonb
+    );
+    raise exception 'EXPECTED_CHECK_VIOLATION';
+  exception when check_violation then
+    null;
+  end;
+
+  begin
+    insert into public.schedule_slots (
+      owner_id, id, subject_id, day, start_period, duration, active_weeks
+    ) values (
+      auth.uid(), 'slot-invalid-range', 'subject-a1', 1, 47, 2, '[1]'::jsonb
+    );
+    raise exception 'EXPECTED_CHECK_VIOLATION';
+  exception when check_violation then
+    null;
+  end;
+
+  begin
+    insert into public.schedule_slots (
+      owner_id, id, subject_id, day, start_period, duration, active_weeks
+    ) values (
+      auth.uid(), 'slot-invalid-weeks', 'subject-a1', 1, 1, 1, '{}'::jsonb
+    );
+    raise exception 'EXPECTED_CHECK_VIOLATION';
+  exception when check_violation then
+    null;
+  end;
+
+  begin
+    insert into public.semester_time_slots (
+      owner_id, id, semester_id, period, start_time, end_time
+    ) values (
+      auth.uid(), 'ts-invalid-time', 'sem-a1', 2, '10:00', '09:00'
+    );
+    raise exception 'EXPECTED_CHECK_VIOLATION';
+  exception when check_violation then
+    null;
+  end;
+end;
+$$;
+
+-- 6. 服务端 updated_at 触发器：忽略客户端旧/未来时间并单调递增。
+do $$
+declare
+  v_first timestamptz;
+  v_second timestamptz;
+begin
+  insert into public.semesters (
+    owner_id, id, name, semester_start, max_weeks, sort_order, updated_at
+  ) values (
+    auth.uid(), 'sem-trigger', '触发器测试', '2026-09-01T00:00:00Z', 25, 3,
+    '2000-01-01T00:00:00Z'
+  )
+  returning updated_at into v_first;
+
+  perform pg_temp.assert_true(
+    v_first between now() - interval '1 minute' and now() + interval '1 minute',
+    'INSERT 时 updated_at 应使用服务端当前时间'
+  );
+
+  update public.semesters
+  set name = '触发器测试更新', updated_at = '2099-01-01T00:00:00Z'
+  where owner_id = auth.uid() and id = 'sem-trigger'
+  returning updated_at into v_second;
+
+  perform pg_temp.assert_true(
+    v_second > v_first and v_second between now() - interval '1 minute' and now() + interval '1 minute',
+    'UPDATE 时 updated_at 应忽略客户端未来时间并单调递增'
+  );
+end;
+$$;
+
+-- 7. authenticated 无物理 DELETE 权限。
+do $$
+begin
+  begin
+    delete from public.semesters
+    where owner_id = auth.uid() and id = 'sem-trigger';
+    raise exception 'EXPECTED_INSUFFICIENT_PRIVILEGE';
+  exception when insufficient_privilege then
+    null;
+  end;
+end;
+$$;
+
+-- 8. sync_push_batch：applied / conflict_stale / created_at 兜底 / sync_status=0。
+do $$
+declare
+  r record;
+  r2 record;
+  v_created timestamptz;
+  v_sync integer;
+begin
+  select * into r
+  from public.sync_push_batch(
+    'semesters',
+    jsonb_build_array(jsonb_build_object(
+      'id', 'rpc-default',
+      'name', 'RPC 学期',
+      'semester_start', '2026-09-01T00:00:00Z',
+      'max_weeks', 25,
+      'sort_order', 4,
+      'updated_at', '2099-01-01T00:00:00Z',
+      'sync_status', 1
+    ))
+  );
+
+  perform pg_temp.assert_true(r.status = 'applied', 'sync_push_batch 新记录应返回 applied');
+  perform pg_temp.assert_true(r.server_updated_at is not null, 'sync_push_batch 应返回服务端时间戳');
+
+  select created_at, sync_status into v_created, v_sync
+  from public.semesters
+  where owner_id = auth.uid() and id = 'rpc-default';
+
+  perform pg_temp.assert_true(v_created is not null, 'created_at 缺省兜底失败');
+  perform pg_temp.assert_true(v_sync = 0, 'sync_status 应统一写为 0');
+
+  select * into r2
+  from public.sync_push_batch(
+    'semesters',
+    jsonb_build_array(jsonb_build_object(
+      'id', 'rpc-default',
+      'name', 'RPC 旧版本',
+      'semester_start', '2026-09-01T00:00:00Z',
+      'max_weeks', 25,
+      'sort_order', 4,
+      'base_updated_at', (r.server_updated_at - interval '1 day')::text
+    ))
+  );
+
+  perform pg_temp.assert_true(r2.status = 'conflict_stale', '过旧 base_updated_at 应返回 conflict_stale');
+  perform pg_temp.assert_true(r2.server_updated_at = r.server_updated_at, '冲突响应应返回最新服务端时间戳');
+end;
+$$;
+
+reset role;
+
+-- 9. AI 配额：上限、幂等和退款释放。
+do $$
+declare
+  r1 record;
+  r2 record;
+  r3 record;
+  r4 record;
+begin
+  select * into r1
+  from public.reserve_ai_quota(
+    '00000000-0000-4000-8000-0000000000a1', 'text', 'test-model', 1, 'smoke-request-1'
+  );
+  perform pg_temp.assert_true(r1.allowed and r1.used_count = 1, '首次配额预占应允许');
+
+  select * into r2
+  from public.reserve_ai_quota(
+    '00000000-0000-4000-8000-0000000000a1', 'text', 'test-model', 1, 'smoke-request-1'
+  );
+  perform pg_temp.assert_true(r2.allowed and r2.used_count = 1 and r2.log_id = r1.log_id, 'request_id 应幂等且不重复扣额');
+
+  select * into r3
+  from public.reserve_ai_quota(
+    '00000000-0000-4000-8000-0000000000a1', 'text', 'test-model', 1, 'smoke-request-2'
+  );
+  perform pg_temp.assert_true(not r3.allowed and r3.remaining_quota = 0, '达到上限应返回 allowed=false');
+
+  perform public.finalize_ai_quota(r1.log_id, 'refunded');
+
+  select * into r4
+  from public.reserve_ai_quota(
+    '00000000-0000-4000-8000-0000000000a1', 'text', 'test-model', 1, 'smoke-request-3'
+  );
+  perform pg_temp.assert_true(r4.allowed and r4.used_count = 1, '退款后额度应正确释放');
+end;
+$$;
+
+rollback;
