@@ -36,9 +36,22 @@ class SettingsProvider extends ChangeNotifier {
   bool _aiConsentCustomApiKey = false;
   bool _aiShareWorkspaceContext = true;
   bool _initialized = false;
+  bool _disposed = false;
   // 克制的编辑感赤陶暖棕作为默认主强调色（用户可在设置里随时切换）
   Color _seedColor = const Color(0xFFC6613F);
   SharedPreferences? _prefs;
+
+  void _safeNotify() {
+    if (!_disposed) {
+      notifyListeners();
+    }
+  }
+
+  @override
+  void dispose() {
+    _disposed = true;
+    super.dispose();
+  }
 
   ThemeMode get themeMode => _themeMode;
   bool get showWeekends => _showWeekends;
@@ -92,73 +105,86 @@ class SettingsProvider extends ChangeNotifier {
   }
 
   Future<void> init() async {
-    _prefs = await SharedPreferences.getInstance();
-    final themeIndex = _prefs!.getInt('themeMode') ?? 0;
-    _themeMode = ThemeMode.values[themeIndex.clamp(0, ThemeMode.values.length - 1)];
-    _showWeekends = _prefs!.getBool('showWeekends') ?? true;
-    _ocrApiUrl = _prefs!.getString('ocrApiUrl') ?? defaultAiApiUrl;
-    _ocrApiKey = await _secureStorage.read(_prefs!, 'ocrApiKey');
-    _ocrModelName = _prefs!.getString('ocrModelName') ?? defaultAiModelName;
+    try {
+      _prefs = await SharedPreferences.getInstance();
+      final themeIndex = _prefs!.getInt('themeMode') ?? 0;
+      _themeMode =
+          ThemeMode.values[themeIndex.clamp(0, ThemeMode.values.length - 1)];
+      _showWeekends = _prefs!.getBool('showWeekends') ?? true;
+      _ocrApiUrl = _prefs!.getString('ocrApiUrl') ?? defaultAiApiUrl;
+      try {
+        _ocrApiKey = await _secureStorage.read(_prefs!, 'ocrApiKey');
+      } catch (e) {
+        debugPrint('SettingsProvider secure key read degraded: $e');
+        _ocrApiKey = '';
+      }
+      _ocrModelName = _prefs!.getString('ocrModelName') ?? defaultAiModelName;
 
-    final savedSupabaseUrl = _prefs!.getString('supabaseUrl') ?? '';
-    final savedSupabaseKey = _prefs!.getString('supabaseAnonKey') ?? '';
-    _supabaseUrl = savedSupabaseUrl.isNotEmpty ? savedSupabaseUrl : envSupabaseUrl;
-    _supabaseAnonKey =
-        savedSupabaseKey.isNotEmpty ? savedSupabaseKey : envSupabaseAnonKey;
+      final savedSupabaseUrl = _prefs!.getString('supabaseUrl') ?? '';
+      final savedSupabaseKey = _prefs!.getString('supabaseAnonKey') ?? '';
+      _supabaseUrl = savedSupabaseUrl.isNotEmpty
+          ? savedSupabaseUrl
+          : envSupabaseUrl;
+      _supabaseAnonKey = savedSupabaseKey.isNotEmpty
+          ? savedSupabaseKey
+          : envSupabaseAnonKey;
 
-    final savedMode = _prefs!.getString('aiRouteMode');
-    if (savedMode == AiRouteMode.serverManaged.name) {
-      _aiRouteMode = AiRouteMode.serverManaged;
-    } else if (savedMode == AiRouteMode.customApiKey.name) {
-      _aiRouteMode = AiRouteMode.customApiKey;
-    } else {
-      _aiRouteMode = hasCloudServerConfig
-          ? AiRouteMode.serverManaged
-          : AiRouteMode.customApiKey;
+      final savedMode = _prefs!.getString('aiRouteMode');
+      if (savedMode == AiRouteMode.serverManaged.name) {
+        _aiRouteMode = AiRouteMode.serverManaged;
+      } else if (savedMode == AiRouteMode.customApiKey.name) {
+        _aiRouteMode = AiRouteMode.customApiKey;
+      } else {
+        _aiRouteMode = hasCloudServerConfig
+            ? AiRouteMode.serverManaged
+            : AiRouteMode.customApiKey;
+      }
+
+      final seedColorValue = _prefs!.getInt('seedColor');
+      if (seedColorValue != null) {
+        _seedColor = Color(seedColorValue);
+      }
+      _aiConsentServerManaged =
+          _prefs!.getBool('aiConsentServerManaged') ?? false;
+      _aiConsentCustomApiKey =
+          _prefs!.getBool('aiConsentCustomApiKey') ?? false;
+      _aiShareWorkspaceContext =
+          _prefs!.getBool('aiShareWorkspaceContext') ?? true;
+    } catch (e) {
+      debugPrint('SettingsProvider.init degraded to defaults: $e');
     }
-
-    final seedColorValue = _prefs!.getInt('seedColor');
-    if (seedColorValue != null) {
-      _seedColor = Color(seedColorValue);
-    }
-    _aiConsentServerManaged =
-        _prefs!.getBool('aiConsentServerManaged') ?? false;
-    _aiConsentCustomApiKey =
-        _prefs!.getBool('aiConsentCustomApiKey') ?? false;
-    _aiShareWorkspaceContext =
-        _prefs!.getBool('aiShareWorkspaceContext') ?? true;
     _initialized = true;
-    notifyListeners();
+    _safeNotify();
   }
 
   Future<void> setThemeMode(ThemeMode mode) async {
     _themeMode = mode;
     await _prefs?.setInt('themeMode', mode.index);
-    notifyListeners();
+    _safeNotify();
   }
 
   Future<void> setShowWeekends(bool show) async {
     _showWeekends = show;
     await _prefs?.setBool('showWeekends', show);
-    notifyListeners();
+    _safeNotify();
   }
 
   Future<void> setSeedColor(Color color) async {
     _seedColor = color;
     await _prefs?.setInt('seedColor', color.toARGB32());
-    notifyListeners();
+    _safeNotify();
   }
 
   Future<void> setAiRouteMode(AiRouteMode mode) async {
     _aiRouteMode = mode;
     await _prefs?.setString('aiRouteMode', mode.name);
-    notifyListeners();
+    _safeNotify();
   }
 
   Future<void> setOcrApiUrl(String url) async {
     _ocrApiUrl = url;
     await _prefs?.setString('ocrApiUrl', url);
-    notifyListeners();
+    _safeNotify();
   }
 
   Future<void> setOcrApiKey(String key) async {
@@ -166,13 +192,13 @@ class SettingsProvider extends ChangeNotifier {
       await _secureStorage.write(_prefs!, 'ocrApiKey', key);
     }
     _ocrApiKey = key;
-    notifyListeners();
+    _safeNotify();
   }
 
   Future<void> setOcrModelName(String name) async {
     _ocrModelName = name;
     await _prefs?.setString('ocrModelName', name);
-    notifyListeners();
+    _safeNotify();
   }
 
   Future<void> setCloudServerConfig({
@@ -183,7 +209,7 @@ class SettingsProvider extends ChangeNotifier {
     _supabaseAnonKey = anonKey.trim();
     await _prefs?.setString('supabaseUrl', _supabaseUrl);
     await _prefs?.setString('supabaseAnonKey', _supabaseAnonKey);
-    notifyListeners();
+    _safeNotify();
   }
 
   Future<void> setAiDataConsent(AiRouteMode mode, bool consented) async {
@@ -194,13 +220,13 @@ class SettingsProvider extends ChangeNotifier {
       _aiConsentCustomApiKey = consented;
       await _prefs?.setBool('aiConsentCustomApiKey', consented);
     }
-    notifyListeners();
+    _safeNotify();
   }
 
   Future<void> setAiShareWorkspaceContext(bool share) async {
     _aiShareWorkspaceContext = share;
     await _prefs?.setBool('aiShareWorkspaceContext', share);
-    notifyListeners();
+    _safeNotify();
   }
 
   Future<void> resetAiDataConsents() async {
@@ -208,6 +234,6 @@ class SettingsProvider extends ChangeNotifier {
     _aiConsentCustomApiKey = false;
     await _prefs?.setBool('aiConsentServerManaged', false);
     await _prefs?.setBool('aiConsentCustomApiKey', false);
-    notifyListeners();
+    _safeNotify();
   }
 }

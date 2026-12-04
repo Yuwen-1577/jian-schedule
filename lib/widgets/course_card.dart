@@ -76,21 +76,34 @@ class _CourseCardState extends State<CourseCard> {
         onEnter: (_) => setState(() => _hovered = true),
         onExit: (_) => setState(() => _hovered = false),
         child: Semantics(
+          container: true,
           button: widget.onTap != null,
+          selected: widget.selected,
+          onTap: widget.onTap,
           label: [
             widget.course.name,
+            weekdayNames[(widget.course.day - 1).clamp(0, 6)],
+            '第${widget.course.startPeriod}到${widget.course.endPeriod}节',
+            if (widget.course.formattedWeeks.isNotEmpty)
+              widget.course.formattedWeeks,
             if (widget.course.room.isNotEmpty) widget.course.room,
             if (widget.course.teacher.isNotEmpty) widget.course.teacher,
+            if (widget.stackCount != null && widget.stackCount! > 1)
+              '另有${widget.stackCount! - 1}门重叠课程',
           ].join('，'),
-          child: Material(
-            color: Colors.transparent,
-            child: InkWell(
-              onTap: widget.onTap,
-              onSecondaryTapDown: widget.onSecondaryTap != null
-                  ? (details) => widget.onSecondaryTap!(details.globalPosition)
-                  : null,
-              borderRadius: BorderRadius.circular(ScheduleDim.courseCardRadius),
-              child: content,
+          child: ExcludeSemantics(
+            child: Material(
+              color: Colors.transparent,
+              child: InkWell(
+                onTap: widget.onTap,
+                onSecondaryTapDown: widget.onSecondaryTap != null
+                    ? (details) => widget.onSecondaryTap!(details.globalPosition)
+                    : null,
+                borderRadius: BorderRadius.circular(
+                  ScheduleDim.courseCardRadius,
+                ),
+                child: content,
+              ),
             ),
           ),
         ),

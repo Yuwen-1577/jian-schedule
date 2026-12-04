@@ -49,6 +49,8 @@ class _SchedulePageState extends State<SchedulePage> {
   late final ScrollController _weekScrollController;
   String? _scheduleContextSignature;
 
+  static const double _weekChipExtent = 42.0;
+
   // 桌面端右侧检查器（Inspector）：选中课程显示详情与快捷入口，未选中时展示近期 DDL
   String? _selectedCourseId;
   bool _showInspector = true;
@@ -59,7 +61,10 @@ class _SchedulePageState extends State<SchedulePage> {
     final viewedWeek = context.read<ScheduleProvider>().viewedWeek;
     _pageController = PageController(initialPage: viewedWeek - 1);
     _weekScrollController = ScrollController(
-      initialScrollOffset: (viewedWeek - 1) * 48.0,
+      initialScrollOffset: ((viewedWeek - 1) * _weekChipExtent).clamp(
+        0.0,
+        double.infinity,
+      ),
     );
   }
 
@@ -75,6 +80,37 @@ class _SchedulePageState extends State<SchedulePage> {
     final provider = context.watch<ScheduleProvider>();
 
     if (!provider.initialized) {
+      if (provider.loadError != null) {
+        return Scaffold(
+          body: Center(
+            child: Padding(
+              padding: const EdgeInsets.all(24),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(
+                    Icons.storage_outlined,
+                    size: 36,
+                    color: Theme.of(context).colorScheme.error,
+                  ),
+                  const SizedBox(height: 12),
+                  Text(
+                    provider.loadError!,
+                    textAlign: TextAlign.center,
+                    style: const TextStyle(fontSize: 13),
+                  ),
+                  const SizedBox(height: 14),
+                  FilledButton.tonalIcon(
+                    onPressed: provider.loadData,
+                    icon: const Icon(Icons.refresh, size: 16),
+                    label: const Text('重试加载本地课表'),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        );
+      }
       return const Scaffold(body: Center(child: CircularProgressIndicator()));
     }
 
@@ -786,7 +822,10 @@ class _SchedulePageState extends State<SchedulePage> {
   void _syncWeekScroll(int week) {
     if (!_weekScrollController.hasClients) return;
     final maxOffset = _weekScrollController.position.maxScrollExtent;
-    final target = ((week - 1) * 48.0 - 96).clamp(0.0, maxOffset);
+    final target = ((week - 1) * _weekChipExtent - _weekChipExtent * 2).clamp(
+      0.0,
+      maxOffset,
+    );
     if (MediaQuery.disableAnimationsOf(context)) {
       _weekScrollController.jumpTo(target);
     } else {
@@ -877,14 +916,12 @@ class _DesktopScheduleInspector extends StatelessWidget {
                       iconSize: 17,
                       icon: const Icon(Icons.add),
                       onPressed: () async {
-                        final res = await TaskEventEditorSheet.show(
+                        await TaskEventEditorSheet.show(
                           context,
                           semesterId: provider.activeSetId,
                           subjects: ws!.subjects.map((s) => s.subject).toList(),
+                          onSave: ws.saveTaskEvent,
                         );
-                        if (res != null && context.mounted) {
-                          await ws.saveTaskEvent(res);
-                        }
                       },
                     ),
                 ],
@@ -937,17 +974,15 @@ class _DesktopScheduleInspector extends StatelessWidget {
                           compact: true,
                           onToggleDone: () => ws!.toggleTaskDone(task),
                           onTap: () async {
-                            final res = await TaskEventEditorSheet.show(
+                            await TaskEventEditorSheet.show(
                               context,
                               semesterId: provider.activeSetId,
                               subjects: ws!.subjects
                                   .map((s) => s.subject)
                                   .toList(),
                               existing: task,
+                              onSave: ws.saveTaskEvent,
                             );
-                            if (res != null && context.mounted) {
-                              await ws.saveTaskEvent(res);
-                            }
                           },
                           onDelete: () =>
                               deleteTaskEventWithUndo(context, ws!, task),
@@ -1211,15 +1246,13 @@ class _DesktopScheduleInspector extends StatelessWidget {
                                                   .toList(),
                                               initialSubjectId:
                                                   summary.subject.id,
+                                              onSave: activeWs.saveTaskEvent,
                                             );
                                         if (res != null && context.mounted) {
-                                          await activeWs.saveTaskEvent(res);
-                                          if (context.mounted) {
-                                            AppToast.show(
-                                              context,
-                                              '已添加「${res.title}」',
-                                            );
-                                          }
+                                          AppToast.show(
+                                            context,
+                                            '已添加「${res.title}」',
+                                          );
                                         }
                                       },
                                 style: OutlinedButton.styleFrom(
@@ -1292,17 +1325,15 @@ class _DesktopScheduleInspector extends StatelessWidget {
                       compact: true,
                       onToggleDone: () => activeWs.toggleTaskDone(task),
                       onTap: () async {
-                        final res = await TaskEventEditorSheet.show(
+                        await TaskEventEditorSheet.show(
                           context,
                           semesterId: provider.activeSetId,
                           subjects: activeWs.subjects
                               .map((s) => s.subject)
                               .toList(),
                           existing: task,
+                          onSave: activeWs.saveTaskEvent,
                         );
-                        if (res != null && context.mounted) {
-                          await activeWs.saveTaskEvent(res);
-                        }
                       },
                       onDelete: () =>
                           deleteTaskEventWithUndo(context, activeWs, task),
@@ -1573,6 +1604,7 @@ class _WeekSelector extends StatelessWidget {
             child: ListView.builder(
               controller: controller,
               scrollDirection: Axis.horizontal,
+              itemExtent: 42.0,
               itemCount: maxWeekCount,
               itemBuilder: (context, index) {
                 final week = index + 1;

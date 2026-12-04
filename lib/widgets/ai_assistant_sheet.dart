@@ -53,8 +53,10 @@ class AiAssistantSheet extends StatefulWidget {
   /// 测试用：即使传入 `gatewayOverride`，也强制触发首次外发隐私确认弹窗（P1-20）。
   final bool forceConsentCheck;
 
-  /// 标记工作台当前是否已打开，避免窗口拖放事件重复弹出多个 Dialog。
+  /// 标记工作台当前是否已打开，防止重复触发（拖放/系统分享/快捷键）叠加多个弹窗（P2-4.2）。
   static bool isOpen = false;
+  static void Function(List<String> files, String prompt)?
+  _activeIncomingHandler;
 
   static Future<AiCommitResult?> show(
     BuildContext context, {
@@ -67,6 +69,13 @@ class AiAssistantSheet extends StatefulWidget {
     DatabaseService? dbOverride,
     bool forceConsentCheck = false,
   }) async {
+    if (isOpen) {
+      // 已打开时将新传入的分享/拖放内容合入当前实例，绝不叠加第二个 Sheet/Dialog
+      if (initialFilePaths.isNotEmpty || initialPrompt.trim().isNotEmpty) {
+        _activeIncomingHandler?.call(initialFilePaths, initialPrompt);
+      }
+      return null;
+    }
     final rootContext = context;
     final wide = isDesktopLayout(MediaQuery.sizeOf(context).width);
     final child = AiAssistantSheet(
@@ -228,10 +237,31 @@ class _AiAssistantSheetState extends State<AiAssistantSheet> {
       }
       _addFilePaths(paths);
     });
+    AiAssistantSheet._activeIncomingHandler = _acceptIncomingPayload;
+  }
+
+  void _acceptIncomingPayload(List<String> paths, String prompt) {
+    if (!mounted) return;
+    if (_stage == _WorkbenchStage.preview) {
+      setState(() => _stage = _WorkbenchStage.input);
+    }
+    final incomingPrompt = prompt.trim();
+    if (incomingPrompt.isNotEmpty) {
+      final current = _promptCtrl.text.trim();
+      _promptCtrl.text = current.isEmpty
+          ? incomingPrompt
+          : '$current\n$incomingPrompt';
+    }
+    if (paths.isNotEmpty) {
+      _addFilePaths(paths);
+    }
   }
 
   @override
   void dispose() {
+    if (identical(AiAssistantSheet._activeIncomingHandler, _acceptIncomingPayload)) {
+      AiAssistantSheet._activeIncomingHandler = null;
+    }
     _cancelToken?.cancel();
     _dropSub?.cancel();
     _promptCtrl.dispose();
@@ -645,6 +675,8 @@ class _AiAssistantSheetState extends State<AiAssistantSheet> {
                     fontWeight: FontWeight.w700,
                     letterSpacing: -0.2,
                   ),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
                 ),
                 Text(
                   switch (_stage) {
@@ -683,23 +715,31 @@ class _AiAssistantSheetState extends State<AiAssistantSheet> {
                 label = 'BYOK · ${cfg.modelName}';
                 badgeColor = cs.onSurfaceVariant;
               }
-              return Container(
-                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-                decoration: BoxDecoration(
-                  color: badgeColor.withValues(alpha: 0.10),
-                  borderRadius: BorderRadius.circular(6),
-                  border: Border.all(
-                    color: badgeColor.withValues(alpha: 0.25),
-                    width: 0.75,
+              return ConstrainedBox(
+                constraints: BoxConstraints(maxWidth: wide ? 200 : 96),
+                child: Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 8,
+                    vertical: 4,
                   ),
-                ),
-                child: Text(
-                  label,
-                  style: TextStyle(
-                    fontSize: 11,
-                    fontWeight: FontWeight.w600,
-                    color: badgeColor,
-                    fontFeatures: tabularFigureFeatures,
+                  decoration: BoxDecoration(
+                    color: badgeColor.withValues(alpha: 0.10),
+                    borderRadius: BorderRadius.circular(6),
+                    border: Border.all(
+                      color: badgeColor.withValues(alpha: 0.25),
+                      width: 0.75,
+                    ),
+                  ),
+                  child: Text(
+                    label,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 11,
+                      fontWeight: FontWeight.w600,
+                      color: badgeColor,
+                      fontFeatures: tabularFigureFeatures,
+                    ),
                   ),
                 ),
               );
@@ -1973,54 +2013,79 @@ class _AiAssistantSheetState extends State<AiAssistantSheet> {
         vertical: 11,
       ),
       child: switch (_stage) {
-        _WorkbenchStage.input => Row(
+        _WorkbenchStage.input => Wrap(
+          alignment: WrapAlignment.spaceBetween,
+          runAlignment: WrapAlignment.end,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          spacing: 8,
+          runSpacing: 8,
           children: [
             if (wide)
               Text(
                 'Ctrl+Enter 开始分析 · 预览确认后再落库',
                 style: TextStyle(fontSize: 11.5, color: cs.onSurfaceVariant),
-              ),
-            const Spacer(),
-            TextButton(
-              onPressed: () => Navigator.of(context).pop(),
-              child: const Text('取消'),
-            ),
-            const SizedBox(width: 8),
-            FilledButton.icon(
-              onPressed: _extractingFiles ? null : _startAnalyze,
-              icon: const Icon(Icons.auto_awesome, size: 16),
-              label: const Text('开始分析预览'),
+              )
+            else
+              const SizedBox.shrink(),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                TextButton(
+                  onPressed: () => Navigator.of(context).pop(),
+                  child: const Text('取消'),
+                ),
+                FilledButton.icon(
+                  onPressed: _extractingFiles ? null : _startAnalyze,
+                  icon: const Icon(Icons.auto_awesome, size: 16),
+                  label: const Text('开始分析预览'),
+                ),
+              ],
             ),
           ],
         ),
-        _WorkbenchStage.analyzing => Row(
+        _WorkbenchStage.analyzing => Wrap(
+          alignment: WrapAlignment.spaceBetween,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          spacing: 8,
+          runSpacing: 8,
           children: [
             Text(
               '可随时中止请求，不会写入任何数据',
               style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant),
             ),
-            const Spacer(),
             TextButton(
               onPressed: () => _cancelToken?.cancel(),
               child: const Text('取消'),
             ),
           ],
         ),
-        _WorkbenchStage.preview => Row(
+        _WorkbenchStage.preview => Wrap(
+          alignment: WrapAlignment.spaceBetween,
+          runAlignment: WrapAlignment.end,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          spacing: 8,
+          runSpacing: 8,
           children: [
-            TextButton.icon(
-              onPressed: _committing
-                  ? null
-                  : () => setState(() => _stage = _WorkbenchStage.input),
-              icon: const Icon(Icons.arrow_back, size: 15),
-              label: const Text('返回修改'),
+            Wrap(
+              spacing: 6,
+              runSpacing: 6,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                TextButton.icon(
+                  onPressed: _committing
+                      ? null
+                      : () => setState(() => _stage = _WorkbenchStage.input),
+                  icon: const Icon(Icons.arrow_back, size: 15),
+                  label: const Text('返回修改'),
+                ),
+                OutlinedButton(
+                  onPressed: _committing ? null : _startAnalyze,
+                  child: const Text('重新生成'),
+                ),
+              ],
             ),
-            const SizedBox(width: 4),
-            OutlinedButton(
-              onPressed: _committing ? null : _startAnalyze,
-              child: const Text('重新生成'),
-            ),
-            const Spacer(),
             FilledButton.icon(
               onPressed:
                   (_committing ||

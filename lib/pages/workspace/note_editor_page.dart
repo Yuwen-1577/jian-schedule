@@ -17,11 +17,15 @@ class NoteEditorPage extends StatefulWidget {
     required this.subjectId,
     required this.subjectName,
     this.existing,
+    this.onSave,
   });
 
   final String subjectId;
   final String subjectName;
   final CourseNote? existing;
+
+  /// 若提供 `onSave`，将在关闭编辑页前先落库，持久化失败时保留页面和草稿（P2-4.2）。
+  final Future<void> Function(CourseNote note)? onSave;
 
   @override
   State<NoteEditorPage> createState() => _NoteEditorPageState();
@@ -36,6 +40,7 @@ class _NoteEditorPageState extends State<NoteEditorPage> {
   late bool _isPinned;
   late bool _previewMode;
   bool _allowPop = false;
+  bool _saving = false;
 
   @override
   void initState() {
@@ -67,7 +72,8 @@ class _NoteEditorPageState extends State<NoteEditorPage> {
     super.dispose();
   }
 
-  void _saveAndClose() {
+  Future<void> _saveAndClose() async {
+    if (_saving) return;
     final title = _titleController.text.trim();
     final body = _bodyController.text.trimRight();
     if (title.isEmpty && body.isEmpty) {
@@ -90,6 +96,18 @@ class _NoteEditorPageState extends State<NoteEditorPage> {
             markdown: body,
             isPinned: _isPinned,
           );
+    if (widget.onSave != null) {
+      setState(() => _saving = true);
+      try {
+        await widget.onSave!(note);
+      } catch (e) {
+        if (!mounted) return;
+        setState(() => _saving = false);
+        AppToast.show(context, '保存失败，草稿已保留：$e', isError: true);
+        return;
+      }
+      if (!mounted) return;
+    }
     _allowPop = true;
     Navigator.of(context).pop(note);
   }
@@ -273,8 +291,8 @@ class _NoteEditorPageState extends State<NoteEditorPage> {
                     SizedBox(
                       height: 28,
                       child: FilledButton(
-                        onPressed: _saveAndClose,
-                        child: const Text('保存 (Ctrl+S)'),
+                        onPressed: _saving ? null : _saveAndClose,
+                        child: Text(_saving ? '保存中…' : '保存 (Ctrl+S)'),
                       ),
                     ),
                   ],
@@ -427,8 +445,8 @@ class _NoteEditorPageState extends State<NoteEditorPage> {
             Padding(
               padding: const EdgeInsets.only(right: Gap.md),
               child: FilledButton(
-                onPressed: _saveAndClose,
-                child: const Text('保存'),
+                onPressed: _saving ? null : _saveAndClose,
+                child: Text(_saving ? '保存中…' : '保存'),
               ),
             ),
           ],

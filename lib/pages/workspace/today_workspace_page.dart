@@ -44,6 +44,7 @@ class _TodayWorkspacePageState extends State<TodayWorkspacePage> {
   final TextEditingController _quickAddCtrl = TextEditingController();
   TaskEventKind _quickKind = TaskEventKind.ddl;
   bool _showCompleted = true;
+  bool _submittingQuickTask = false;
 
   @override
   void dispose() {
@@ -66,15 +67,15 @@ class _TodayWorkspacePageState extends State<TodayWorkspacePage> {
               dueAt: DateTime.now().add(const Duration(days: 1)),
             )
           : null,
+      onSave: ws.saveTaskEvent,
     );
     if (event != null && context.mounted) {
-      await ws.saveTaskEvent(event);
-      if (!context.mounted) return;
       AppToast.show(context, '已添加「${event.title}」');
     }
   }
 
   Future<void> _submitQuickTask(BuildContext context) async {
+    if (_submittingQuickTask) return;
     final title = _quickAddCtrl.text.trim();
     if (title.isEmpty) return;
     final schedule = context.read<ScheduleProvider>();
@@ -87,17 +88,30 @@ class _TodayWorkspacePageState extends State<TodayWorkspacePage> {
       23,
       59,
     ).add(const Duration(days: 1));
-    await ws.saveTaskEvent(
-      TaskEvent(
-        semesterId: schedule.activeSetId,
-        kind: _quickKind,
-        title: title,
-        dueAt: defaultDue,
-      ),
-    );
-    _quickAddCtrl.clear();
-    if (!context.mounted) return;
-    AppToast.show(context, '已创建「$title」');
+    setState(() => _submittingQuickTask = true);
+    try {
+      await ws.saveTaskEvent(
+        TaskEvent(
+          semesterId: schedule.activeSetId,
+          kind: _quickKind,
+          title: title,
+          dueAt: defaultDue,
+        ),
+      );
+      if (!mounted) return;
+      _quickAddCtrl.clear();
+      if (context.mounted) {
+        AppToast.show(context, '已创建「$title」');
+      }
+    } catch (e) {
+      if (context.mounted) {
+        AppToast.show(context, '创建任务失败：$e', isError: true);
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _submittingQuickTask = false);
+      }
+    }
   }
 
   Future<void> _editTask(BuildContext context, TaskEvent task) async {
@@ -108,10 +122,9 @@ class _TodayWorkspacePageState extends State<TodayWorkspacePage> {
       semesterId: schedule.activeSetId,
       subjects: ws.subjects.map((s) => s.subject).toList(),
       existing: task,
+      onSave: ws.saveTaskEvent,
     );
     if (updated != null && context.mounted) {
-      await ws.saveTaskEvent(updated);
-      if (!context.mounted) return;
       AppToast.show(context, '已更新「${updated.title}」');
     }
   }
@@ -147,6 +160,35 @@ class _TodayWorkspacePageState extends State<TodayWorkspacePage> {
     final ws = context.watch<WorkspaceProvider>();
 
     if (!schedule.initialized) {
+      if (schedule.loadError != null) {
+        return Center(
+          child: Padding(
+            padding: const EdgeInsets.all(24),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(
+                  Icons.storage_outlined,
+                  size: 36,
+                  color: Theme.of(context).colorScheme.error,
+                ),
+                const SizedBox(height: 12),
+                Text(
+                  schedule.loadError!,
+                  textAlign: TextAlign.center,
+                  style: const TextStyle(fontSize: 13),
+                ),
+                const SizedBox(height: 14),
+                FilledButton.tonalIcon(
+                  onPressed: schedule.loadData,
+                  icon: const Icon(Icons.refresh, size: 16),
+                  label: const Text('重试加载本地数据'),
+                ),
+              ],
+            ),
+          ),
+        );
+      }
       return const Center(child: CircularProgressIndicator());
     }
 
@@ -555,12 +597,22 @@ class _TodayWorkspacePageState extends State<TodayWorkspacePage> {
                               ),
                             ),
                             IconButton(
-                              tooltip: '回车添加',
+                              tooltip: _submittingQuickTask ? '保存中…' : '回车添加',
                               visualDensity: VisualDensity.compact,
                               iconSize: 17,
                               color: cs.primary,
-                              icon: const Icon(Icons.keyboard_return),
-                              onPressed: () => _submitQuickTask(context),
+                              icon: _submittingQuickTask
+                                  ? const SizedBox(
+                                      width: 14,
+                                      height: 14,
+                                      child: CircularProgressIndicator(
+                                        strokeWidth: 2,
+                                      ),
+                                    )
+                                  : const Icon(Icons.keyboard_return),
+                              onPressed: _submittingQuickTask
+                                  ? null
+                                  : () => _submitQuickTask(context),
                             ),
                           ],
                         ),
@@ -1592,19 +1644,16 @@ class _DesktopStudyFocusSection extends StatelessWidget {
                       return InkWell(
                         borderRadius: BorderRadius.circular(7),
                         onTap: () async {
-                          final saved = await Navigator.of(context)
-                              .push<CourseNote>(
-                                MaterialPageRoute(
-                                  builder: (_) => NoteEditorPage(
-                                    subjectId: note.subjectId,
-                                    subjectName: subject?.name ?? '课程速记',
-                                    existing: note,
-                                  ),
-                                ),
-                              );
-                          if (saved != null && context.mounted) {
-                            await ws.saveNote(saved);
-                          }
+                          await Navigator.of(context).push<CourseNote>(
+                            MaterialPageRoute(
+                              builder: (_) => NoteEditorPage(
+                                subjectId: note.subjectId,
+                                subjectName: subject?.name ?? '课程速记',
+                                existing: note,
+                                onSave: ws.saveNote,
+                              ),
+                            ),
+                          );
                         },
                         child: Padding(
                           padding: const EdgeInsets.symmetric(

@@ -30,21 +30,56 @@ class DatabaseService {
   static final DatabaseService _instance = DatabaseService._internal();
 
   factory DatabaseService() => _instance;
-  DatabaseService._internal() : _injectedDb = null;
+  DatabaseService._internal() : _injectedDb = null, _openDbOverride = null;
 
   /// 测试专用构造：直接注入内存 SQLite 数据库，不触碰本机磁盘。
   @visibleForTesting
-  DatabaseService.withDatabase(Database db) : _injectedDb = db;
+  DatabaseService.withDatabase(Database db)
+    : _injectedDb = db,
+      _openDbOverride = null;
+
+  /// 测试专用构造：自定义异步建库回调，用于验证初始化失败后可自动清缓存并重试（P2-4.4）。
+  @visibleForTesting
+  DatabaseService.withOpener(Future<Database> Function() openDbOverride)
+    : _injectedDb = null,
+      _openDbOverride = openDbOverride;
 
   final Database? _injectedDb;
+  final Future<Database> Function()? _openDbOverride;
+  Database? _instanceDb;
   Future<Database>? _initDbFuture;
 
   Future<Database> get database async {
     if (_injectedDb != null) return _injectedDb;
-    if (_sharedDatabase != null) return _sharedDatabase!;
-    _initDbFuture ??= _initDatabase();
-    _sharedDatabase = await _initDbFuture!;
-    return _sharedDatabase!;
+    if (_openDbOverride != null) {
+      if (_instanceDb != null && _instanceDb!.isOpen) return _instanceDb!;
+      final future = _initDbFuture ??= _openDbOverride();
+      try {
+        final db = await future;
+        _instanceDb = db;
+        return db;
+      } catch (_) {
+        if (identical(_initDbFuture, future)) {
+          _initDbFuture = null;
+        }
+        rethrow;
+      }
+    }
+    if (_sharedDatabase != null && _sharedDatabase!.isOpen) {
+      return _sharedDatabase!;
+    }
+    final future = _initDbFuture ??= _initDatabase();
+    try {
+      final db = await future;
+      _sharedDatabase = db;
+      return db;
+    } catch (_) {
+      // 初始化失败必须清除失败 Future 缓存，确保后续操作可重试恢复（P2-4.4）
+      if (identical(_initDbFuture, future)) {
+        _initDbFuture = null;
+      }
+      rethrow;
+    }
   }
 
   Future<Database> _initDatabase() async {
@@ -55,7 +90,13 @@ class DatabaseService {
       onConfigure: onConfigure,
       onCreate: onCreate,
       onUpgrade: onUpgrade,
+      onOpen: onOpen,
     );
+  }
+
+  @visibleForTesting
+  Future<void> onOpen(Database db) async {
+    await WorkspaceDatabaseSchema.ensureUniqueConstraints(db);
   }
 
   static const List<int> _sqliteMagicHeader = <int>[
@@ -558,10 +599,44 @@ class DatabaseService {
               table,
               rawRow,
             );
+            if (!WorkspaceDatabaseSchema.isValidRemoteRow(table, normalized)) {
+              continue;
+            }
             if (activeOwnerId != null &&
                 (normalized['owner_id'] == null ||
                     (normalized['owner_id'] as String).isEmpty)) {
               normalized['owner_id'] = activeOwnerId;
+            }
+            // 避免远端同业务键但不同 id 的活动行撞上本地部分唯一索引（P2-4.4）
+            final isActiveRemote =
+                normalized['deleted_at'] == null ||
+                (normalized['deleted_at'] is String &&
+                    (normalized['deleted_at'] as String).trim().isEmpty);
+            if (isActiveRemote && table == 'semester_time_slots') {
+              final semId = normalized['semester_id'] as String?;
+              final period = normalized['period'];
+              if (semId != null && period != null) {
+                final nowIso = DateTime.now().toUtc().toIso8601String();
+                await txn.update(
+                  'semester_time_slots',
+                  {'deleted_at': nowIso, 'updated_at': nowIso},
+                  where:
+                      'semester_id = ? AND period = ? AND id != ? AND deleted_at IS NULL',
+                  whereArgs: [semId, period, id],
+                );
+              }
+            } else if (isActiveRemote && table == 'quiz_attempts') {
+              final qId = normalized['question_id'] as String?;
+              if (qId != null) {
+                final nowIso = DateTime.now().toUtc().toIso8601String();
+                await txn.update(
+                  'quiz_attempts',
+                  {'deleted_at': nowIso, 'updated_at': nowIso},
+                  where:
+                      'question_id = ? AND id != ? AND deleted_at IS NULL',
+                  whereArgs: [qId, id],
+                );
+              }
             }
             await WorkspaceDatabaseSchema.upsertRowSafe(txn, table, normalized);
             appliedCount++;

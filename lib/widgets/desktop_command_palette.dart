@@ -174,12 +174,10 @@ class _DesktopCommandPaletteState extends State<DesktopCommandPalette> {
             rootContext,
             semesterId: schedule.activeSetId,
             subjects: workspace.subjects.map((s) => s.subject).toList(),
+            onSave: workspace.saveTaskEvent,
           );
           if (created != null && rootContext.mounted) {
-            await workspace.saveTaskEvent(created);
-            if (rootContext.mounted) {
-              AppToast.show(rootContext, '已添加「${created.title}」');
-            }
+            AppToast.show(rootContext, '已添加「${created.title}」');
           }
         },
       ),
@@ -368,12 +366,10 @@ class _DesktopCommandPaletteState extends State<DesktopCommandPalette> {
               semesterId: schedule.activeSetId,
               subjects: workspace.subjects.map((s) => s.subject).toList(),
               existing: task,
+              onSave: workspace.saveTaskEvent,
             );
             if (updated != null && rootContext.mounted) {
-              await workspace.saveTaskEvent(updated);
-              if (rootContext.mounted) {
-                AppToast.show(rootContext, '已更新「${updated.title}」');
-              }
+              AppToast.show(rootContext, '已更新「${updated.title}」');
             }
           },
         ),
@@ -405,14 +401,12 @@ class _DesktopCommandPaletteState extends State<DesktopCommandPalette> {
                   subjectId: note.subjectId,
                   subjectName: subj?.name ?? '课程速记',
                   existing: note,
+                  onSave: workspace.saveNote,
                 ),
               ),
             );
             if (saved != null && rootContext.mounted) {
-              await workspace.saveNote(saved);
-              if (rootContext.mounted) {
-                AppToast.show(rootContext, '已保存速记「${saved.title}」');
-              }
+              AppToast.show(rootContext, '已保存速记「${saved.title}」');
             }
           },
         ),

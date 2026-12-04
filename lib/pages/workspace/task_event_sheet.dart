@@ -14,6 +14,7 @@ class TaskEventEditorSheet extends StatefulWidget {
     required this.subjects,
     this.initialSubjectId,
     this.existing,
+    this.onSave,
   });
 
   final String semesterId;
@@ -21,12 +22,16 @@ class TaskEventEditorSheet extends StatefulWidget {
   final String? initialSubjectId;
   final TaskEvent? existing;
 
+  /// 若提供 `onSave`，将在关闭编辑面板前先完成持久化，失败时保留用户草稿不丢失（P2-4.2）。
+  final Future<void> Function(TaskEvent event)? onSave;
+
   static Future<TaskEvent?> show(
     BuildContext context, {
     required String semesterId,
     required List<Subject> subjects,
     String? initialSubjectId,
     TaskEvent? existing,
+    Future<void> Function(TaskEvent event)? onSave,
   }) {
     final width = MediaQuery.sizeOf(context).width;
     final editor = TaskEventEditorSheet(
@@ -34,6 +39,7 @@ class TaskEventEditorSheet extends StatefulWidget {
       subjects: subjects,
       initialSubjectId: initialSubjectId,
       existing: existing,
+      onSave: onSave,
     );
     if (isDesktopLayout(width)) {
       return showDialog<TaskEvent>(
@@ -71,6 +77,8 @@ class _TaskEventEditorSheetState extends State<TaskEventEditorSheet> {
   late DateTime _dueAt;
   String? _subjectId;
   String? _titleError;
+  String? _saveError;
+  bool _saving = false;
 
   @override
   void initState() {
@@ -123,7 +131,8 @@ class _TaskEventEditorSheetState extends State<TaskEventEditorSheet> {
     setState(() => _dueAt = target);
   }
 
-  void _submit() {
+  Future<void> _submit() async {
+    if (_saving) return;
     final title = _titleController.text.trim();
     if (title.isEmpty) {
       setState(() => _titleError = '请输入标题');
@@ -149,6 +158,23 @@ class _TaskEventEditorSheetState extends State<TaskEventEditorSheet> {
             location: _locationController.text.trim(),
             note: _noteController.text.trim(),
           );
+    if (widget.onSave != null) {
+      setState(() {
+        _saving = true;
+        _saveError = null;
+      });
+      try {
+        await widget.onSave!(event);
+      } catch (e) {
+        if (!mounted) return;
+        setState(() {
+          _saving = false;
+          _saveError = '保存失败，草稿已保留：$e';
+        });
+        return;
+      }
+      if (!mounted) return;
+    }
     Navigator.of(context).pop(event);
   }
 
@@ -335,11 +361,22 @@ class _TaskEventEditorSheetState extends State<TaskEventEditorSheet> {
               hintText: '范围、携带物品或提交链接备注',
             ),
           ),
+          if (_saveError != null) ...[
+            const SizedBox(height: Gap.md),
+            Text(
+              _saveError!,
+              style: TextStyle(fontSize: 12.5, color: cs.error),
+            ),
+          ],
           const SizedBox(height: Gap.xl),
 
           FilledButton(
-            onPressed: _submit,
-            child: Text(widget.existing == null ? '保存任务' : '更新任务'),
+            onPressed: _saving ? null : _submit,
+            child: Text(
+              _saving
+                  ? '保存中…'
+                  : (widget.existing == null ? '保存任务' : '更新任务'),
+            ),
           ),
         ],
       ),

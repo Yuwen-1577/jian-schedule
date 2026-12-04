@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import '../models/course.dart';
@@ -13,12 +15,15 @@ import '../pages/time_setting_page.dart';
 import 'course_card.dart';
 import 'time_column.dart';
 
-class WeekGrid extends StatelessWidget {
+class WeekGrid extends StatefulWidget {
   final int week;
   final String? selectedCourseId;
   final ValueChanged<Course>? onSelectCourse;
   final void Function(Course course, Offset globalPosition)?
   onSecondaryTapCourse;
+
+  /// 可选时钟注入（用于单元测试验证跨分钟/跨天自动刷新，P2-4.2）。
+  final DateTime Function()? clock;
 
   const WeekGrid({
     super.key,
@@ -26,7 +31,51 @@ class WeekGrid extends StatelessWidget {
     this.selectedCourseId,
     this.onSelectCourse,
     this.onSecondaryTapCourse,
+    this.clock,
   });
+
+  @override
+  State<WeekGrid> createState() => _WeekGridState();
+}
+
+class _WeekGridState extends State<WeekGrid> with WidgetsBindingObserver {
+  late DateTime _now;
+  Timer? _clockTimer;
+
+  DateTime _currentTime() => (widget.clock ?? DateTime.now)();
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    _now = _currentTime();
+    // 每分钟刷新当前时间线与“今天”列高亮，并配合应用回到前台立即校准（P2-4.2）
+    _clockTimer = Timer.periodic(const Duration(minutes: 1), (_) {
+      if (!mounted) return;
+      final next = _currentTime();
+      if (next.minute != _now.minute ||
+          next.hour != _now.hour ||
+          next.day != _now.day ||
+          next.month != _now.month ||
+          next.year != _now.year) {
+        setState(() => _now = next);
+      }
+    });
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed && mounted) {
+      setState(() => _now = _currentTime());
+    }
+  }
+
+  @override
+  void dispose() {
+    _clockTimer?.cancel();
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -51,11 +100,11 @@ class WeekGrid extends StatelessWidget {
     const periodHeight = ScheduleDim.periodHeight;
 
     final semesterStart = provider.semesterStart;
-    final monday = semesterStart.add(Duration(days: (week - 1) * 7));
+    final monday = semesterStart.add(Duration(days: (widget.week - 1) * 7));
     final month = monday.month;
     final hasVisibleCourses = List.generate(
       days,
-      (index) => provider.getCoursesForDay(week, index + 1),
+      (index) => provider.getCoursesForDay(widget.week, index + 1),
     ).any((courses) => courses.isNotEmpty);
 
     return LayoutBuilder(
@@ -77,6 +126,7 @@ class WeekGrid extends StatelessWidget {
                     days: days,
                     monday: monday,
                     desktopDensity: desktopDensity,
+                    now: _now,
                   ),
                 ),
               ],
@@ -96,16 +146,18 @@ class WeekGrid extends StatelessWidget {
                             child: SizedBox(
                               height: periodHeight * timeSlots.length,
                               child: _GridBody(
-                                week: week,
+                                week: widget.week,
                                 monday: monday,
                                 days: days,
                                 timeSlots: timeSlots,
                                 periodHeight: periodHeight,
                                 availWidth: availWidth,
                                 provider: provider,
-                                selectedCourseId: selectedCourseId,
-                                onSelectCourse: onSelectCourse,
-                                onSecondaryTapCourse: onSecondaryTapCourse,
+                                now: _now,
+                                selectedCourseId: widget.selectedCourseId,
+                                onSelectCourse: widget.onSelectCourse,
+                                onSecondaryTapCourse:
+                                    widget.onSecondaryTapCourse,
                               ),
                             ),
                           ),
@@ -114,7 +166,7 @@ class WeekGrid extends StatelessWidget {
                     )
                   : _EmptyGridState(
                       icon: Icons.event_available_outlined,
-                      title: '第$week周还没有课程',
+                      title: '第${widget.week}周还没有课程',
                       message: provider.courses.isEmpty
                           ? '点击上方新建课程，或从 WakeUp 导出文件 (.bin)、AI 识图导入课表。'
                           : '这一周暂时空闲，可以切换周次或添加临时课程。',
@@ -165,18 +217,19 @@ class _DayHeader extends StatelessWidget {
   final int days;
   final DateTime monday;
   final bool desktopDensity;
+  final DateTime now;
 
   const _DayHeader({
     required this.days,
     required this.monday,
     required this.desktopDensity,
+    required this.now,
   });
 
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
     final ws = WorkspaceColors.of(context);
-    final now = DateTime.now();
     final today = DateTime(now.year, now.month, now.day);
 
     return Container(
@@ -366,6 +419,7 @@ class _GridBody extends StatefulWidget {
   final double periodHeight;
   final double availWidth;
   final ScheduleProvider provider;
+  final DateTime now;
   final String? selectedCourseId;
   final ValueChanged<Course>? onSelectCourse;
   final void Function(Course course, Offset globalPosition)?
@@ -379,6 +433,7 @@ class _GridBody extends StatefulWidget {
     required this.periodHeight,
     required this.availWidth,
     required this.provider,
+    required this.now,
     this.selectedCourseId,
     this.onSelectCourse,
     this.onSecondaryTapCourse,
@@ -395,7 +450,7 @@ class _GridBodyState extends State<_GridBody> {
 
   /// 计算当前时刻在当日列中的纵坐标（若正在本周且处于课表时间范围内）。
   (int dayIndex, double yOffset)? _computeNowLine() {
-    final now = DateTime.now();
+    final now = widget.now;
     final today = DateTime(now.year, now.month, now.day);
     final diff = today.difference(widget.monday).inDays;
     if (diff < 0 || diff >= widget.days) return null;
@@ -428,7 +483,7 @@ class _GridBodyState extends State<_GridBody> {
     final ws = WorkspaceColors.of(context);
     final totalHeight = widget.periodHeight * widget.timeSlots.length;
     final colWidth = widget.availWidth / widget.days;
-    final now = DateTime.now();
+    final now = widget.now;
     final today = DateTime(now.year, now.month, now.day);
     final nowLine = _computeNowLine();
 

@@ -27,20 +27,36 @@ Future<void> main() async {
 
   // HomeWidget 仅在 Android 有后台回调实现。
   if (!kIsWeb && Platform.isAndroid) {
-    await HomeWidget.registerInteractivityCallback(backgroundCallback);
+    try {
+      await HomeWidget.registerInteractivityCallback(backgroundCallback);
+    } catch (e) {
+      debugPrint('HomeWidget callback registration failed: $e');
+    }
   }
-  // 本地通知服务在 Android / iOS / macOS 全平台统一初始化（P1-13）。
+  // 本地通知服务在 Android / iOS / macOS 全平台统一初始化（P1-13），失败不阻断启动（P2-4.4）。
   if (NotificationService.isSupportedPlatform) {
-    await NotificationService().initialize();
+    try {
+      await NotificationService().initialize();
+    } catch (e) {
+      debugPrint('NotificationService initialize degraded: $e');
+    }
   }
 
   final settings = SettingsProvider();
-  await settings.init();
+  try {
+    await settings.init();
+  } catch (e) {
+    debugPrint('SettingsProvider init degraded: $e');
+  }
   final cloudSync = CloudSyncProvider();
-  await cloudSync.init(
-    supabaseUrl: settings.supabaseUrl,
-    supabaseAnonKey: settings.supabaseAnonKey,
-  );
+  try {
+    await cloudSync.init(
+      supabaseUrl: settings.supabaseUrl,
+      supabaseAnonKey: settings.supabaseAnonKey,
+    );
+  } catch (e) {
+    debugPrint('CloudSyncProvider init degraded to offline mode: $e');
+  }
   runApp(
     MultiProvider(
       providers: [

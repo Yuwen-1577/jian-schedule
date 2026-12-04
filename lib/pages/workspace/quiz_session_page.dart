@@ -37,6 +37,7 @@ class _QuizSessionPageState extends State<QuizSessionPage> {
   int _correct = 0;
   int _wrong = 0;
   bool _submitted = false;
+  bool _grading = false;
   bool _lastCorrect = false;
   bool _flashcardRevealed = false;
   Set<String> _selected = {};
@@ -102,19 +103,31 @@ class _QuizSessionPageState extends State<QuizSessionPage> {
   }
 
   Future<void> _gradeFlashcard(QuizQuestion question, bool mastered) async {
+    if (_grading) return;
     setState(() {
-      if (mastered) {
-        _correct++;
-      } else {
-        _wrong++;
-      }
+      _grading = true;
     });
-    await context.read<WorkspaceProvider>().recordQuizResult(
-      subjectId: widget.subjectId,
-      questionId: question.id,
-      correct: mastered,
-    );
-    _next();
+    try {
+      await context.read<WorkspaceProvider>().recordQuizResult(
+        subjectId: widget.subjectId,
+        questionId: question.id,
+        correct: mastered,
+      );
+      if (!mounted) return;
+      setState(() {
+        if (mastered) {
+          _correct++;
+        } else {
+          _wrong++;
+        }
+        _grading = false;
+      });
+      _next();
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _grading = false);
+      AppToast.show(context, '记录评分失败：$e', isError: true);
+    }
   }
 
   void _next() {
@@ -148,6 +161,7 @@ class _QuizSessionPageState extends State<QuizSessionPage> {
     if (q == null) return KeyEventResult.ignored;
 
     if (q.isFlashcard) {
+      if (_grading) return KeyEventResult.handled;
       if (!_flashcardRevealed) {
         if (key == LogicalKeyboardKey.space ||
             key == LogicalKeyboardKey.enter) {
@@ -605,7 +619,7 @@ class _QuizSessionPageState extends State<QuizSessionPage> {
           children: [
             Expanded(
               child: OutlinedButton.icon(
-                onPressed: () => _gradeFlashcard(q, false),
+                onPressed: _grading ? null : () => _gradeFlashcard(q, false),
                 icon: Icon(Icons.close, color: wsColors.urgent, size: 18),
                 label: Text(
                   '没记住 · 记错题',
@@ -620,9 +634,15 @@ class _QuizSessionPageState extends State<QuizSessionPage> {
             const SizedBox(width: Gap.md),
             Expanded(
               child: FilledButton.icon(
-                onPressed: () => _gradeFlashcard(q, true),
-                icon: const Icon(Icons.check, size: 18),
-                label: const Text('已掌握 · 下一题'),
+                onPressed: _grading ? null : () => _gradeFlashcard(q, true),
+                icon: _grading
+                    ? const SizedBox(
+                        width: 15,
+                        height: 15,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      )
+                    : const Icon(Icons.check, size: 18),
+                label: Text(_grading ? '保存中…' : '已掌握 · 下一题'),
               ),
             ),
           ],

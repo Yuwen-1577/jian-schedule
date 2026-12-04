@@ -118,30 +118,28 @@ class _SubjectSpaceViewState extends State<SubjectSpaceView> {
 
   Future<void> _addOrEditTask(Subject subject, {TaskEvent? existing}) async {
     final ws = context.read<WorkspaceProvider>();
-    final result = await TaskEventEditorSheet.show(
+    await TaskEventEditorSheet.show(
       context,
       semesterId: subject.semesterId,
       subjects: ws.subjects.map((s) => s.subject).toList(),
       initialSubjectId: subject.id,
       existing: existing,
+      onSave: ws.saveTaskEvent,
     );
-    if (result == null || !mounted) return;
-    await ws.saveTaskEvent(result);
   }
 
   Future<void> _openNoteEditor(Subject subject, {CourseNote? existing}) async {
     final ws = context.read<WorkspaceProvider>();
-    final saved = await Navigator.of(context).push<CourseNote>(
+    await Navigator.of(context).push<CourseNote>(
       MaterialPageRoute(
         builder: (_) => NoteEditorPage(
           subjectId: subject.id,
           subjectName: subject.name,
           existing: existing,
+          onSave: ws.saveNote,
         ),
       ),
     );
-    if (saved == null || !mounted) return;
-    await ws.saveNote(saved);
   }
 
   Future<void> _showImportQuizDialog(Subject subject) async {

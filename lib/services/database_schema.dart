@@ -360,6 +360,62 @@ class WorkspaceDatabaseSchema {
       'CREATE INDEX IF NOT EXISTS idx_attempts_question '
       'ON quiz_attempts (question_id, is_wrong)',
     );
+
+    await ensureUniqueConstraints(db);
+  }
+
+  /// 幂等补齐本地部分唯一索引（兼容既有 v5 老库：先将重复活动行转软删除墓碑再建唯一索引，P2-4.4）。
+  static Future<void> ensureUniqueConstraints(DatabaseExecutor db) async {
+    final nowIso = DateTime.now().toUtc().toIso8601String();
+    // 1. 清理同一 (semester_id, period) 的重复活动时间段（保留最新 updated_at / id 最大的一条）
+    final dupSlots = await db.rawQuery('''
+      SELECT a.id FROM semester_time_slots a
+      WHERE a.deleted_at IS NULL
+        AND EXISTS (
+          SELECT 1 FROM semester_time_slots b
+          WHERE b.deleted_at IS NULL
+            AND b.semester_id = a.semester_id
+            AND b.period = a.period
+            AND (b.updated_at > a.updated_at OR (b.updated_at = a.updated_at AND b.id > a.id))
+        )
+    ''');
+    for (final row in dupSlots) {
+      await db.update(
+        'semester_time_slots',
+        {'deleted_at': nowIso, 'updated_at': nowIso},
+        where: 'id = ?',
+        whereArgs: [row['id']],
+      );
+    }
+
+    // 2. 清理同一 question_id 的重复活动答题记录（保留最新一条）
+    final dupAttempts = await db.rawQuery('''
+      SELECT a.id FROM quiz_attempts a
+      WHERE a.deleted_at IS NULL
+        AND EXISTS (
+          SELECT 1 FROM quiz_attempts b
+          WHERE b.deleted_at IS NULL
+            AND b.question_id = a.question_id
+            AND (b.updated_at > a.updated_at OR (b.updated_at = a.updated_at AND b.id > a.id))
+        )
+    ''');
+    for (final row in dupAttempts) {
+      await db.update(
+        'quiz_attempts',
+        {'deleted_at': nowIso, 'updated_at': nowIso},
+        where: 'id = ?',
+        whereArgs: [row['id']],
+      );
+    }
+
+    await db.execute(
+      'CREATE UNIQUE INDEX IF NOT EXISTS uq_time_slots_active_period '
+      'ON semester_time_slots (semester_id, period) WHERE deleted_at IS NULL',
+    );
+    await db.execute(
+      'CREATE UNIQUE INDEX IF NOT EXISTS uq_attempts_active_question '
+      'ON quiz_attempts (question_id) WHERE deleted_at IS NULL',
+    );
   }
 
   static Future<void> seedDefaultWorkspace(
@@ -562,5 +618,118 @@ class WorkspaceDatabaseSchema {
       normalized['is_wrong'] = (normalized['is_wrong'] as bool) ? 1 : 0;
     }
     return normalized;
+  }
+
+  static final RegExp _hhmmPattern = RegExp(r'^(?:[01]\d|2[0-3]):[0-5]\d$');
+
+  /// 校验规范化后的远端行是否满足核心业务范围约束（与服务端 PostgreSQL CHECK 保持一致，P2-4.4）。
+  static bool isValidRemoteRow(String table, Map<String, dynamic> row) {
+    final id = row['id'];
+    if (id is! String || id.trim().isEmpty) return false;
+    final deletedAt = row['deleted_at'];
+    // 软删除墓碑只要求具备有效主键与时间戳
+    if (deletedAt is String && deletedAt.trim().isNotEmpty) return true;
+
+    int? asInt(dynamic v) => v is int ? v : (v is num ? v.toInt() : null);
+
+    switch (table) {
+      case 'semesters':
+        final name = row['name'];
+        final maxWeeks = asInt(row['max_weeks']) ?? 25;
+        final sortOrder = asInt(row['sort_order']) ?? 0;
+        return name is String &&
+            name.trim().isNotEmpty &&
+            maxWeeks >= 1 &&
+            maxWeeks <= 52 &&
+            sortOrder >= 0;
+      case 'semester_time_slots':
+        final period = asInt(row['period']);
+        final start = row['start_time'];
+        final end = row['end_time'];
+        return period != null &&
+            period >= 1 &&
+            period <= 48 &&
+            start is String &&
+            end is String &&
+            _hhmmPattern.hasMatch(start) &&
+            _hhmmPattern.hasMatch(end) &&
+            end.compareTo(start) > 0;
+      case 'subjects':
+        final name = row['name'];
+        final semId = row['semester_id'];
+        return name is String &&
+            name.trim().isNotEmpty &&
+            semId is String &&
+            semId.trim().isNotEmpty;
+      case 'schedule_slots':
+        final day = asInt(row['day']);
+        final startPeriod = asInt(row['start_period']);
+        final duration = asInt(row['duration']);
+        final reminder = asInt(row['reminder_minutes_before']) ?? 15;
+        final weeksRaw = row['active_weeks'];
+        var validWeeksJson = false;
+        if (weeksRaw is String) {
+          try {
+            validWeeksJson = jsonDecode(weeksRaw) is List;
+          } catch (_) {}
+        }
+        return day != null &&
+            day >= 1 &&
+            day <= 7 &&
+            startPeriod != null &&
+            startPeriod >= 1 &&
+            startPeriod <= 48 &&
+            duration != null &&
+            duration >= 1 &&
+            duration <= 48 &&
+            startPeriod + duration - 1 <= 48 &&
+            reminder >= 0 &&
+            reminder <= 1440 &&
+            validWeeksJson;
+      case 'task_events':
+        final title = row['title'];
+        final kind = row['kind'];
+        final reminder = asInt(row['reminder_minutes_before']) ?? 60;
+        return title is String &&
+            title.trim().isNotEmpty &&
+            (kind == 'ddl' || kind == 'exam') &&
+            reminder >= 0 &&
+            reminder <= 43200;
+      case 'course_notes':
+        final title = row['title'];
+        final subjectId = row['subject_id'];
+        return title is String &&
+            subjectId is String &&
+            subjectId.trim().isNotEmpty;
+      case 'quiz_questions':
+        final kind = row['kind'];
+        final stem = row['stem'];
+        final answer = row['answer'];
+        final optionsRaw = row['options'];
+        var validOptionsJson = false;
+        if (optionsRaw is String) {
+          try {
+            validOptionsJson = jsonDecode(optionsRaw) is Map;
+          } catch (_) {}
+        }
+        return (kind == 'single' ||
+                kind == 'multi' ||
+                kind == 'judge' ||
+                kind == 'flashcard') &&
+            stem is String &&
+            stem.trim().isNotEmpty &&
+            answer is String &&
+            validOptionsJson;
+      case 'quiz_attempts':
+        final qId = row['question_id'];
+        final wrongCount = asInt(row['wrong_count']) ?? 0;
+        final correctCount = asInt(row['correct_count']) ?? 0;
+        return qId is String &&
+            qId.trim().isNotEmpty &&
+            wrongCount >= 0 &&
+            correctCount >= 0;
+      default:
+        return true;
+    }
   }
 }
