@@ -408,6 +408,48 @@ class ScheduleProvider extends ChangeNotifier {
     return result;
   }
 
+  /// 手动立即创建一份本地安全恢复点快照（JSON v3.0）。
+  Future<String?> createLocalRestorePoint({
+    Future<String> Function()? restorePointDirResolver,
+  }) => _db.createAutoRestorePoint(
+    restorePointDirResolver: restorePointDirResolver,
+  );
+
+  /// 查询全部本地安全恢复点列表（按时间倒序）。
+  Future<List<LocalRestorePointInfo>> listLocalRestorePoints({
+    Future<String> Function()? restorePointDirResolver,
+  }) => _db.listLocalRestorePoints(
+    restorePointDirResolver: restorePointDirResolver,
+  );
+
+  /// 从指定本地安全恢复点一键回滚，并自动刷新当前激活学期与课表状态。
+  Future<Map<String, dynamic>> restoreFromLocalRestorePoint(
+    String filePath, {
+    Future<String> Function()? restorePointDirResolver,
+  }) async {
+    final result = await _db.restoreFromLocalRestorePoint(
+      filePath,
+      restorePointDirResolver: restorePointDirResolver,
+    );
+    final activeSemId = result['activeSemesterId'] as String?;
+    if (activeSemId != null && activeSemId.isNotEmpty) {
+      _prefs ??= await SharedPreferences.getInstance();
+      await _prefs?.setString('activeSetId', activeSemId);
+      _activeSetId = activeSemId;
+    }
+    await loadData();
+    return result;
+  }
+
+  /// 删除指定本地安全恢复点。
+  Future<bool> deleteLocalRestorePoint(
+    String filePath, {
+    Future<String> Function()? restorePointDirResolver,
+  }) => _db.deleteLocalRestorePoint(
+    filePath,
+    restorePointDirResolver: restorePointDirResolver,
+  );
+
   // 原生导入 WakeUp .bin：以独立新学期写入并自动切换，不覆盖其他学期
   Future<Semester> importWakeupBin(WakeupBinImportResult result) async {
     final semester = await _db.importWakeupResult(result);

@@ -4,6 +4,7 @@ import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../models/workspace/sync_metadata.dart';
 import '../services/database_schema.dart';
 import '../services/database_service.dart';
 import '../services/secure_credential_storage.dart';
@@ -17,11 +18,13 @@ class CloudSyncSummary {
     required this.pushedCount,
     required this.pulledCount,
     required this.syncedAt,
+    this.conflictCount = 0,
   });
 
   final int pushedCount;
   final int pulledCount;
   final DateTime syncedAt;
+  final int conflictCount;
 }
 
 /// 账号会话与双向增量云同步状态管理（Local-First：未登录完全离线可用，登录后自动认领并双向同步）。
@@ -38,6 +41,7 @@ class CloudSyncProvider extends ChangeNotifier {
 
   static const _prefSessionKey = 'cloud_auth_session_v1';
   static const _prefCursorPrefix = 'cloud_sync_cursors_v2_';
+  static const _maxStoredConflicts = 50;
 
   final DatabaseService _db;
   final AuthGateway? _injectedAuthGateway;
@@ -52,6 +56,7 @@ class CloudSyncProvider extends ChangeNotifier {
   DateTime? _lastSyncedAt;
   DateTime? _lastCursor;
   Map<String, TableSyncCursor> _tableCursors = {};
+  List<SyncConflictRecord> _recentConflicts = [];
   int _pendingDirtyCount = 0;
   String? _lastError;
   bool _disposed = false;
@@ -98,6 +103,10 @@ class CloudSyncProvider extends ChangeNotifier {
   DateTime? get lastSyncedAt => _lastSyncedAt;
   int get pendingDirtyCount => _pendingDirtyCount;
   String? get lastError => _lastError;
+  List<SyncConflictRecord> get recentConflicts =>
+      List<SyncConflictRecord>.unmodifiable(_recentConflicts);
+  bool get hasConflicts => _recentConflicts.isNotEmpty;
+  int get conflictCount => _recentConflicts.length;
 
   void _safeNotify() {
     if (!_disposed) notifyListeners();
@@ -157,6 +166,7 @@ class CloudSyncProvider extends ChangeNotifier {
       _loadScopedCursors(currentOrigin, _session!.userId);
     } else {
       _tableCursors = {};
+      _recentConflicts = [];
       _lastCursor = null;
       _lastSyncedAt = null;
     }
@@ -183,6 +193,7 @@ class CloudSyncProvider extends ChangeNotifier {
       _authGeneration++;
       _session = null;
       _tableCursors = {};
+      _recentConflicts = [];
       _lastCursor = null;
       _lastSyncedAt = null;
       _lastError = null;
@@ -405,6 +416,7 @@ class CloudSyncProvider extends ChangeNotifier {
       // 3. 收集仍然为脏的本地记录并按父→子外键拓扑序条件推送（P1-01/P1-03/P1-06）
       final dirty = await _db.collectDirtyChanges(ownerId: activeSession.userId);
       var pushedCount = 0;
+      var conflictCount = 0;
       if (!dirty.isEmpty) {
         final pushResult = await syncGateway.pushChanges(
           session: activeSession,
@@ -416,8 +428,16 @@ class CloudSyncProvider extends ChangeNotifier {
         await _db.markRowsSyncedConditional(pushResult.acksByTable);
         pushedCount = pushResult.appliedCount;
 
-        // 若服务端因并发更晚版本拒写了部分冲突行，立刻补拉一次收敛到远端最新状态
+        // 若服务端因并发更晚版本拒写了部分冲突行，记录被覆盖前的本机快照并立刻补拉一次收敛到远端最新状态
         if (pushResult.hasConflicts) {
+          final detectedNow = DateTime.now();
+          final captured = _extractConflictRecords(
+            dirty: dirty,
+            pushResult: pushResult,
+            detectedAt: detectedNow,
+          );
+          conflictCount = captured.records.length;
+
           final conflictPull = await syncGateway.pullChanges(
             session: activeSession,
             since: _lastCursor,
@@ -429,8 +449,11 @@ class CloudSyncProvider extends ChangeNotifier {
             pulledCount += await _db.applyRemoteChanges(
               conflictPull.tables,
               activeOwnerId: activeSession.userId,
+              forceOverwriteExpectedUpdatedAtByTable:
+                  captured.forceOverwriteExpected,
             );
             _mergePullCursors(conflictPull);
+            _recordConflicts(captured.records);
           }
         }
       }
@@ -457,6 +480,7 @@ class CloudSyncProvider extends ChangeNotifier {
         pushedCount: pushedCount,
         pulledCount: pulledCount,
         syncedAt: _lastSyncedAt!,
+        conflictCount: conflictCount,
       );
     } catch (e) {
       if (!isStale()) {
@@ -483,12 +507,234 @@ class CloudSyncProvider extends ChangeNotifier {
     }
   }
 
+  /// 确认已阅所有同步冲突（保留已收敛的云端版本）。
+  void acknowledgeConflicts() {
+    if (_recentConflicts.isEmpty) return;
+    _recentConflicts = [];
+    _safeNotify();
+  }
+
+  /// 忽略单条冲突提醒（保留已收敛的云端版本）。
+  void dismissConflict(SyncConflictRecord conflict) {
+    final before = _recentConflicts.length;
+    _recentConflicts = _recentConflicts
+        .where((item) => item.key != conflict.key)
+        .toList();
+    if (_recentConflicts.length != before) {
+      _safeNotify();
+    }
+  }
+
+  /// 将某条冲突恢复为被覆盖前的本机版本，并在已登录时立即重推覆盖云端（串行化防并发交错）。
+  Future<CloudSyncSummary?> keepLocalConflictAndResync(
+    SyncConflictRecord conflict, {
+    VoidCallback? onDataMerged,
+    bool triggerSync = true,
+  }) {
+    return _runExclusive(() async {
+      final restored = await _db.restoreConflictLocalSnapshot(
+        table: conflict.table,
+        localSnapshot: conflict.localSnapshot,
+        serverUpdatedAtIso: conflict.serverUpdatedAt,
+        activeOwnerId: _session?.userId,
+      );
+      if (!restored) {
+        throw const CloudServerException('无法恢复该条本机快照，记录格式已失效或归属不匹配');
+      }
+      _recentConflicts = _recentConflicts
+          .where((item) => item.key != conflict.key)
+          .toList();
+      await refreshPendingDirtyCount();
+      onDataMerged?.call();
+      _safeNotify();
+
+      if (triggerSync && _session != null) {
+        return await _syncNowInternal(onDataMerged: onDataMerged);
+      }
+      return null;
+    });
+  }
+
+  ({
+    List<SyncConflictRecord> records,
+    Map<String, Map<String, String>> forceOverwriteExpected,
+  })
+  _extractConflictRecords({
+    required SyncChangeSet dirty,
+    required RemoteSyncPushResult pushResult,
+    required DateTime detectedAt,
+  }) {
+    final records = <SyncConflictRecord>[];
+    final forceOverwriteExpected = <String, Map<String, String>>{};
+
+    for (final table in WorkspaceDatabaseSchema.syncableTables) {
+      final dirtyRows = dirty.tables[table];
+      final dirtyById = <String, Map<String, dynamic>>{
+        if (dirtyRows != null)
+          for (final row in dirtyRows)
+            if ((row['id']?.toString() ?? '').isNotEmpty)
+              row['id'].toString(): row,
+      };
+
+      final staleAcksById = <String, SyncRowAck>{};
+      for (final ack in pushResult.acksByTable[table] ?? const <SyncRowAck>[]) {
+        if (ack.conflictStale && ack.id.isNotEmpty) {
+          staleAcksById[ack.id] = ack;
+        }
+      }
+      for (final id in pushResult.conflictIdsByTable[table] ?? const <String>[]) {
+        if (id.isNotEmpty && !staleAcksById.containsKey(id)) {
+          final localUpdated = dirtyById[id]?['updated_at']?.toString() ?? '';
+          staleAcksById[id] = SyncRowAck(
+            id: id,
+            expectedLocalUpdatedAt: localUpdated,
+            conflictStale: true,
+          );
+        }
+      }
+      if (staleAcksById.isEmpty) continue;
+
+      final forceForTable = <String, String>{};
+      for (final entry in staleAcksById.entries) {
+        final id = entry.key;
+        final ack = entry.value;
+        final snapshot = dirtyById[id];
+        forceForTable[id] = ack.expectedLocalUpdatedAt.isNotEmpty
+            ? ack.expectedLocalUpdatedAt
+            : (snapshot?['updated_at']?.toString() ?? '');
+        if (snapshot == null) continue;
+        final desc = _describeConflictRow(table, snapshot);
+        records.add(
+          SyncConflictRecord(
+            table: table,
+            recordId: id,
+            displayTitle: desc.title,
+            localSummary: desc.summary,
+            serverUpdatedAt: ack.serverUpdatedAt,
+            detectedAt: detectedAt,
+            localSnapshot: snapshot,
+          ),
+        );
+      }
+      if (forceForTable.isNotEmpty) {
+        forceOverwriteExpected[table] = forceForTable;
+      }
+    }
+
+    return (records: records, forceOverwriteExpected: forceOverwriteExpected);
+  }
+
+  void _recordConflicts(List<SyncConflictRecord> incoming) {
+    if (incoming.isEmpty) return;
+    final byKey = <String, SyncConflictRecord>{};
+    for (final record in incoming) {
+      byKey[record.key] = record;
+    }
+    for (final existing in _recentConflicts) {
+      byKey.putIfAbsent(existing.key, () => existing);
+    }
+    final merged = byKey.values.toList()
+      ..sort((a, b) => b.detectedAt.compareTo(a.detectedAt));
+    _recentConflicts = merged.length > _maxStoredConflicts
+        ? merged.sublist(0, _maxStoredConflicts)
+        : merged;
+  }
+
+  ({String title, String summary}) _describeConflictRow(
+    String table,
+    Map<String, dynamic> row,
+  ) {
+    final deleted =
+        (row['deleted_at']?.toString().trim().isNotEmpty ?? false);
+    String clean(dynamic v) => (v ?? '').toString().trim();
+
+    switch (table) {
+      case 'semesters':
+        final name = clean(row['name']);
+        return (
+          title: name.isEmpty ? '未命名学期' : name,
+          summary: deleted ? '本机操作：删除该学期' : '开学日 ${clean(row['start_date'])}',
+        );
+      case 'semester_time_slots':
+        final period = clean(row['period']);
+        final start = clean(row['start_time']);
+        final end = clean(row['end_time']);
+        return (
+          title: period.isEmpty ? '作息节次' : '第 $period 节',
+          summary: deleted ? '本机操作：删除节次' : '$start - $end',
+        );
+      case 'subjects':
+        final name = clean(row['name']);
+        final teacher = clean(row['teacher']);
+        return (
+          title: name.isEmpty ? '未命名课程' : name,
+          summary: deleted
+              ? '本机操作：删除课程'
+              : (teacher.isEmpty ? '课程信息已修改' : '教师：$teacher'),
+        );
+      case 'schedule_slots':
+        const dayNames = ['周一', '周二', '周三', '周四', '周五', '周六', '周日'];
+        final dayInt = int.tryParse(clean(row['day']));
+        final dayLabel = (dayInt != null && dayInt >= 1 && dayInt <= 7)
+            ? dayNames[dayInt - 1]
+            : '周${clean(row['day'])}';
+        final sp = clean(row['start_period']);
+        final dur = int.tryParse(clean(row['duration'])) ?? 1;
+        final room = clean(row['room']);
+        final endP = (int.tryParse(sp) ?? 1) + dur - 1;
+        return (
+          title: '$dayLabel 第$sp-$endP节',
+          summary: deleted
+              ? '本机操作：删除该排课'
+              : (room.isEmpty ? '排课节次已修改' : '地点：$room'),
+        );
+      case 'task_events':
+        final title = clean(row['title']);
+        final kind = clean(row['kind']) == 'exam' ? '考试' : 'DDL';
+        final done = row['is_done'] == 1 || row['is_done'] == true;
+        return (
+          title: title.isEmpty ? '未命名$kind' : title,
+          summary: deleted
+              ? '本机操作：删除该$kind'
+              : '$kind · ${done ? '已完成' : '待办'}',
+        );
+      case 'course_notes':
+        final title = clean(row['title']);
+        return (
+          title: title.isEmpty ? '未命名笔记' : title,
+          summary: deleted ? '本机操作：删除笔记' : 'Markdown 笔记内容已修改',
+        );
+      case 'quiz_questions':
+        final stem = clean(row['stem']);
+        final shortStem = stem.length > 28 ? '${stem.substring(0, 28)}…' : stem;
+        return (
+          title: shortStem.isEmpty ? '题库题目' : shortStem,
+          summary: deleted
+              ? '本机操作：删除题目'
+              : '章节：${clean(row['chapter']).isEmpty ? '未分章' : clean(row['chapter'])}',
+        );
+      case 'quiz_attempts':
+        return (
+          title: '刷题作答记录',
+          summary: deleted
+              ? '本机操作：清除作答记录'
+              : '答对 ${clean(row['correct_count'])} 次 · 错题 ${clean(row['wrong_count'])} 次',
+        );
+      default:
+        return (
+          title: clean(row['id']),
+          summary: deleted ? '本机操作：删除记录' : '本机存在未同步修改',
+        );
+    }
+  }
+
   /// 退出云端账号（立即递增世代阻止在途同步回写，清理活跃 owner_id 与会话凭证，不删除本机离线数据）。
   Future<void> signOut() async {
     _authGeneration++;
     final previousAuth = _resolveAuthGateway();
     _session = null;
     _tableCursors = {};
+    _recentConflicts = [];
     _lastCursor = null;
     _lastSyncedAt = null;
     _lastError = null;

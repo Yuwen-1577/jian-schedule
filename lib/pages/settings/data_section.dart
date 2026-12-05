@@ -9,6 +9,7 @@ import '../../providers/workspace_provider.dart';
 import '../../services/schedule_backup_file_service.dart';
 import '../../services/schedule_data_validator.dart';
 import '../../services/wakeup_bin_import_helper.dart';
+import '../../widgets/restore_points_dialog.dart';
 import 'settings_widgets.dart';
 
 class DataSection extends StatelessWidget {
@@ -358,6 +359,14 @@ class DataSection extends StatelessWidget {
                 subtitle: const Text('从 JSON 备份恢复（覆盖前自动保存本地安全恢复点）'),
                 trailing: const Icon(Icons.chevron_right),
                 onTap: () => _importData(context, provider),
+              ),
+              const Divider(height: 1),
+              ListTile(
+                leading: const Icon(Icons.history_rounded),
+                title: const Text('本地安全恢复点'),
+                subtitle: const Text('查看最近 5 份自动快照，支持手动新建与一键回滚'),
+                trailing: const Icon(Icons.chevron_right),
+                onTap: () => RestorePointsDialog.show(context),
               ),
               const Divider(height: 1),
               ListTile(

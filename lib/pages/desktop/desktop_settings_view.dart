@@ -23,6 +23,8 @@ import '../../utils/constants.dart';
 import '../../utils/time_utils.dart';
 import '../../widgets/app_toast.dart';
 import '../../widgets/desktop_window_bar.dart';
+import '../../widgets/restore_points_dialog.dart';
+import '../../widgets/sync_conflicts_dialog.dart';
 import '../workspace/account_auth_dialog.dart';
 
 /// 桌面端设置分类（Claude Desktop / Linear 两栏偏好设置逻辑，与手机设置页完全解耦）。
@@ -1392,6 +1394,15 @@ class _DataPane extends StatelessWidget {
               ),
             ),
             _PrefRow(
+              title: '本地安全恢复点管理',
+              subtitle: '查看最近 5 份自动保存的全量快照，支持手动新建与一键回滚',
+              trailing: OutlinedButton.icon(
+                onPressed: () => RestorePointsDialog.show(context),
+                icon: const Icon(Icons.history_rounded, size: 15),
+                label: const Text('管理恢复点'),
+              ),
+            ),
+            _PrefRow(
               title: '载入全量体验演示数据',
               subtitle: '清空当前旧数据，生成 2026 秋季课表、DDL/考试、Markdown 速记与 26 道多题型题库',
               trailing: OutlinedButton(
@@ -1554,7 +1565,9 @@ class _AiAndSyncPaneState extends State<_AiAndSyncPane> {
       if (mounted) {
         AppToast.show(
           context,
-          '云同步完成（上传 ${summary.pushedCount} 条，拉取 ${summary.pulledCount} 条）',
+          summary.conflictCount > 0
+              ? '云同步完成（上传 ${summary.pushedCount} 条，拉取 ${summary.pulledCount} 条，发现 ${summary.conflictCount} 条冲突可查看）'
+              : '云同步完成（上传 ${summary.pushedCount} 条，拉取 ${summary.pulledCount} 条）',
         );
       }
     } catch (e) {
@@ -1664,6 +1677,20 @@ class _AiAndSyncPaneState extends State<_AiAndSyncPane> {
                   ),
                   icon: const Icon(Icons.login_rounded, size: 15),
                   label: const Text('登录 / 注册'),
+                ),
+              ),
+            if (cloud != null && cloud.hasConflicts)
+              _PrefRow(
+                title: '发现 ${cloud.conflictCount} 条多端同步冲突',
+                subtitle: '系统已优先收敛为较新的云端版本，可查看详情并选择改用本机版本重推',
+                trailing: FilledButton.tonalIcon(
+                  onPressed: () => SyncConflictsDialog.show(context),
+                  icon: Icon(
+                    Icons.compare_arrows_rounded,
+                    size: 15,
+                    color: ws.exam,
+                  ),
+                  label: const Text('查看处理'),
                 ),
               ),
             if (cloud?.lastError != null)

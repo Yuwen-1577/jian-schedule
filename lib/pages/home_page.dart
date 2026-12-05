@@ -17,6 +17,7 @@ import '../widgets/ai_assistant_sheet.dart';
 import '../widgets/app_toast.dart';
 import '../widgets/desktop_command_palette.dart';
 import '../widgets/desktop_window_bar.dart';
+import '../widgets/sync_conflicts_dialog.dart';
 import 'course_edit_page.dart';
 import 'desktop/desktop_settings_view.dart';
 import 'schedule_page.dart';
@@ -933,7 +934,13 @@ class _DesktopSidebar extends StatelessWidget {
                     onOpenServerSettings: () =>
                         onOpenSettingsTab(DesktopSettingsTab.ai),
                   ),
-                  onTapAccount: () => onOpenSettingsTab(DesktopSettingsTab.ai),
+                  onTapAccount: () {
+                    if (cloud?.hasConflicts ?? false) {
+                      SyncConflictsDialog.show(context);
+                    } else {
+                      onOpenSettingsTab(DesktopSettingsTab.ai);
+                    }
+                  },
                   onTapSyncNow: () async {
                     if (cloud == null) return;
                     try {
@@ -946,7 +953,9 @@ class _DesktopSidebar extends StatelessWidget {
                       if (context.mounted) {
                         AppToast.show(
                           context,
-                          '云同步完成（上传 ${summary.pushedCount} 条，拉取 ${summary.pulledCount} 条）',
+                          summary.conflictCount > 0
+                              ? '云同步完成（上传 ${summary.pushedCount} 条，拉取 ${summary.pulledCount} 条，发现 ${summary.conflictCount} 条冲突可点击左下角查看）'
+                              : '云同步完成（上传 ${summary.pushedCount} 条，拉取 ${summary.pulledCount} 条）',
                         );
                       }
                     } catch (e) {
@@ -1027,15 +1036,18 @@ class _SidebarSyncCapsule extends StatelessWidget {
     }
 
     final status = cloud!.status;
+    final hasConflicts = cloud!.hasConflicts;
     final dotColor = switch (status) {
       CloudSyncStatus.syncing => cs.primary,
       CloudSyncStatus.error => ws.urgent,
+      _ when hasConflicts => ws.exam,
       CloudSyncStatus.synced => ws.done,
       _ => ws.done.withValues(alpha: 0.7),
     };
     final subtitle = switch (status) {
       CloudSyncStatus.syncing => '同步中…',
       CloudSyncStatus.error => '同步失败 · 点击重试',
+      _ when hasConflicts => '发现 ${cloud!.conflictCount} 条冲突 · 点击查看',
       _ =>
         cloud!.pendingDirtyCount > 0
             ? '待同步 ${cloud!.pendingDirtyCount} 条'
@@ -1081,6 +1093,8 @@ class _SidebarSyncCapsule extends StatelessWidget {
                         fontSize: 10,
                         color: status == CloudSyncStatus.error
                             ? ws.urgent
+                            : hasConflicts
+                            ? ws.exam
                             : cs.onSurfaceVariant,
                       ),
                       maxLines: 1,

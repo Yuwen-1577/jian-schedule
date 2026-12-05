@@ -95,7 +95,51 @@ class RemoteSyncPushResult {
   );
 
   bool get hasConflicts =>
-      conflictIdsByTable.values.any((ids) => ids.isNotEmpty);
+      conflictIdsByTable.values.any((ids) => ids.isNotEmpty) ||
+      acksByTable.values.any((rows) => rows.any((r) => r.conflictStale));
+}
+
+/// 同步冲突记录：服务端因远端版本更晚拒写 (`conflict_stale`) 时，保留被覆盖前的本机行快照供用户人工恢复。
+@immutable
+class SyncConflictRecord {
+  SyncConflictRecord({
+    required this.table,
+    required this.recordId,
+    required this.displayTitle,
+    required this.detectedAt,
+    required Map<String, dynamic> localSnapshot,
+    this.localSummary = '',
+    this.serverUpdatedAt,
+  }) : localSnapshot = Map<String, dynamic>.unmodifiable(
+         Map<String, dynamic>.from(localSnapshot),
+       );
+
+  final String table;
+  final String recordId;
+  final String displayTitle;
+  final String localSummary;
+  final String? serverUpdatedAt;
+  final DateTime detectedAt;
+  final Map<String, dynamic> localSnapshot;
+
+  String get key => '$table::$recordId';
+
+  String get tableLabel => tableDisplayName(table);
+
+  bool get wasLocalDelete =>
+      (localSnapshot['deleted_at']?.toString().trim().isNotEmpty ?? false);
+
+  static String tableDisplayName(String table) => switch (table) {
+    'semesters' => '学期',
+    'semester_time_slots' => '作息时间',
+    'subjects' => '课程',
+    'schedule_slots' => '排课节次',
+    'task_events' => 'DDL / 考试',
+    'course_notes' => '课程笔记',
+    'quiz_questions' => '题库题目',
+    'quiz_attempts' => '刷题记录',
+    _ => table,
+  };
 }
 
 /// 云端增量同步传输结果。

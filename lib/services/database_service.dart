@@ -19,6 +19,38 @@ import 'schedule_data_validator.dart';
 import 'server_contracts.dart';
 import 'wakeup_bin_parser.dart';
 
+/// 本地安全恢复点元信息（供恢复点管理面板展示摘要与执行一键回滚）。
+@immutable
+class LocalRestorePointInfo {
+  const LocalRestorePointInfo({
+    required this.path,
+    required this.fileName,
+    required this.createdAt,
+    required this.sizeBytes,
+    required this.isValid,
+    this.semestersCount = 0,
+    this.subjectsCount = 0,
+    this.slotsCount = 0,
+    this.tasksCount = 0,
+    this.notesCount = 0,
+    this.questionsCount = 0,
+    this.errorMessage,
+  });
+
+  final String path;
+  final String fileName;
+  final DateTime createdAt;
+  final int sizeBytes;
+  final bool isValid;
+  final int semestersCount;
+  final int subjectsCount;
+  final int slotsCount;
+  final int tasksCount;
+  final int notesCount;
+  final int questionsCount;
+  final String? errorMessage;
+}
+
 /// 本地优先（Local-First）数据库服务（SQLite Schema v5）。
 ///
 /// 底层采用单数据源的 v5 同步表结构（`semesters` / `subjects` / `schedule_slots` /
@@ -534,9 +566,12 @@ class DatabaseService {
 
   /// 应用服务端下发的增量变更，按父→子外键拓扑顺序执行 Last-Write-Wins（UTC `updated_at`）合并。
   /// 当传入 [activeOwnerId] 时，强制校验行归属，绝不跨账号覆写同设备其他账号的本地数据。
+  /// 当传入 [forceOverwriteExpectedUpdatedAtByTable] 时，对服务端已明确判定 `conflict_stale`
+  /// 且推送期间未被用户二次修改的行强制收敛到服务端版本（防止本机时钟偏快导致无法收敛）。
   Future<int> applyRemoteChanges(
     Map<String, List<Map<String, dynamic>>> remoteTables, {
     String? activeOwnerId,
+    Map<String, Map<String, String>>? forceOverwriteExpectedUpdatedAtByTable,
   }) async {
     final db = await database;
     var appliedCount = 0;
@@ -545,6 +580,7 @@ class DatabaseService {
       for (final table in WorkspaceDatabaseSchema.syncableTables) {
         final rows = remoteTables[table];
         if (rows == null || rows.isEmpty) continue;
+        final forceExpectedById = forceOverwriteExpectedUpdatedAtByTable?[table];
 
         for (final rawRow in rows) {
           final id = rawRow['id'] as String?;
@@ -578,13 +614,21 @@ class DatabaseService {
               // 该主键已归属同设备其他账号，禁止覆盖
               shouldApply = false;
             } else {
+              final existingUpdatedRaw =
+                  existing.first['updated_at'] as String? ?? '';
+              final expectedForForce = forceExpectedById?[id];
+              final matchesForceTarget =
+                  expectedForForce != null &&
+                  (expectedForForce.isEmpty ||
+                      existingUpdatedRaw == expectedForForce);
               final localUpdated = DateTime.tryParse(
-                existing.first['updated_at'] as String? ?? '',
+                existingUpdatedRaw,
               )?.toUtc();
               final localDirty =
                   (existing.first['sync_status'] as int? ?? 0) ==
                   SyncStatus.dirty.code;
-              if (localDirty &&
+              if (!matchesForceTarget &&
+                  localDirty &&
                   localUpdated != null &&
                   (remoteUpdated == null ||
                       localUpdated.isAfter(remoteUpdated))) {
@@ -646,6 +690,111 @@ class DatabaseService {
     });
 
     return appliedCount;
+  }
+
+  /// 将冲突记录的本机快照写回本地数据库并标为脏，同时将 `updated_at` 推进至严格晚于服务端与本地现有版本，
+  /// 以便下一次 `sync_push_batch` 以用户人工确认的版本覆盖云端。
+  Future<bool> restoreConflictLocalSnapshot({
+    required String table,
+    required Map<String, dynamic> localSnapshot,
+    String? serverUpdatedAtIso,
+    String? activeOwnerId,
+  }) async {
+    if (!WorkspaceDatabaseSchema.syncableTables.contains(table)) {
+      return false;
+    }
+    final id = localSnapshot['id']?.toString() ?? '';
+    if (id.isEmpty) return false;
+
+    final normalized = WorkspaceDatabaseSchema.normalizeRemoteRow(
+      table,
+      localSnapshot,
+    );
+    if (!WorkspaceDatabaseSchema.isValidRemoteRow(table, normalized)) {
+      return false;
+    }
+
+    final db = await database;
+    var restored = false;
+    await db.transaction((txn) async {
+      final existing = await txn.query(
+        table,
+        columns: ['owner_id', 'updated_at'],
+        where: 'id = ?',
+        whereArgs: [id],
+        limit: 1,
+      );
+      DateTime? existingUpdated;
+      if (existing.isNotEmpty) {
+        final existingOwner = existing.first['owner_id'] as String?;
+        if (activeOwnerId != null &&
+            existingOwner != null &&
+            existingOwner.isNotEmpty &&
+            existingOwner != activeOwnerId) {
+          return;
+        }
+        existingUpdated = DateTime.tryParse(
+          existing.first['updated_at'] as String? ?? '',
+        )?.toUtc();
+      }
+
+      var nextUpdatedAt = DateTime.now().toUtc();
+      final parsedServer = DateTime.tryParse(serverUpdatedAtIso ?? '')?.toUtc();
+      if (parsedServer != null && !nextUpdatedAt.isAfter(parsedServer)) {
+        nextUpdatedAt = parsedServer.add(const Duration(milliseconds: 1));
+      }
+      if (existingUpdated != null && !nextUpdatedAt.isAfter(existingUpdated)) {
+        nextUpdatedAt = existingUpdated.add(const Duration(milliseconds: 1));
+      }
+
+      normalized['updated_at'] = nextUpdatedAt.toIso8601String();
+      normalized['sync_status'] = SyncStatus.dirty.code;
+      if (activeOwnerId != null && activeOwnerId.isNotEmpty) {
+        normalized['owner_id'] = activeOwnerId;
+      }
+
+      final isActive =
+          normalized['deleted_at'] == null ||
+          (normalized['deleted_at'] is String &&
+              (normalized['deleted_at'] as String).trim().isEmpty);
+      if (isActive && table == 'semester_time_slots') {
+        final semId = normalized['semester_id'] as String?;
+        final period = normalized['period'];
+        if (semId != null && period != null) {
+          final nowIso = nextUpdatedAt.toIso8601String();
+          await txn.update(
+            'semester_time_slots',
+            {
+              'deleted_at': nowIso,
+              'updated_at': nowIso,
+              'sync_status': SyncStatus.dirty.code,
+            },
+            where:
+                'semester_id = ? AND period = ? AND id != ? AND deleted_at IS NULL',
+            whereArgs: [semId, period, id],
+          );
+        }
+      } else if (isActive && table == 'quiz_attempts') {
+        final qId = normalized['question_id'] as String?;
+        if (qId != null) {
+          final nowIso = nextUpdatedAt.toIso8601String();
+          await txn.update(
+            'quiz_attempts',
+            {
+              'deleted_at': nowIso,
+              'updated_at': nowIso,
+              'sync_status': SyncStatus.dirty.code,
+            },
+            where: 'question_id = ? AND id != ? AND deleted_at IS NULL',
+            whereArgs: [qId, id],
+          );
+        }
+      }
+
+      await WorkspaceDatabaseSchema.upsertRowSafe(txn, table, normalized);
+      restored = true;
+    });
+    return restored;
   }
 
   // ============ v3 工作台领域 CRUD ============
@@ -2044,10 +2193,8 @@ class DatabaseService {
     return const JsonEncoder.withIndent('  ').convert(data);
   }
 
-  /// 覆盖导入前自动将当前全量工作台数据落盘为安全恢复点（最多保留最近 [keepLatest] 份）。
-  Future<String?> createAutoRestorePoint({
+  Future<Directory?> _resolveRestorePointDir({
     Future<String> Function()? restorePointDirResolver,
-    int keepLatest = 5,
   }) async {
     if (kIsWeb) return null;
     if (restorePointDirResolver == null &&
@@ -2055,12 +2202,54 @@ class DatabaseService {
             Platform.environment.containsKey('FLUTTER_TEST'))) {
       return null;
     }
+    final baseDirPath =
+        await (restorePointDirResolver ??
+            () async => (await getApplicationSupportDirectory()).path)();
+    return Directory(join(baseDirPath, 'backups'));
+  }
 
+  bool _isAllowedRestorePointFile(Directory backupDir, String filePath) {
+    final trimmed = filePath.trim();
+    if (trimmed.isEmpty) return false;
+    final canonicalDir = canonicalize(backupDir.path);
+    final canonicalFile = canonicalize(trimmed);
+    if (!isWithin(canonicalDir, canonicalFile)) return false;
+    final name = basename(canonicalFile);
+    return name.startsWith('auto_restore_point_') && name.endsWith('.json');
+  }
+
+  static final RegExp _restorePointStampRegex = RegExp(
+    r'^auto_restore_point_(\d{4})(\d{2})(\d{2})_(\d{2})(\d{2})(\d{2})_(\d{3})',
+  );
+
+  DateTime _parseRestorePointTime(String fileName, DateTime fallback) {
+    final match = _restorePointStampRegex.firstMatch(fileName);
+    if (match == null) return fallback;
     try {
-      final baseDirPath =
-          await (restorePointDirResolver ??
-              () async => (await getApplicationSupportDirectory()).path)();
-      final backupDir = Directory(join(baseDirPath, 'backups'));
+      return DateTime(
+        int.parse(match.group(1)!),
+        int.parse(match.group(2)!),
+        int.parse(match.group(3)!),
+        int.parse(match.group(4)!),
+        int.parse(match.group(5)!),
+        int.parse(match.group(6)!),
+        int.parse(match.group(7)!),
+      );
+    } catch (_) {
+      return fallback;
+    }
+  }
+
+  /// 覆盖导入前自动将当前全量工作台数据落盘为安全恢复点（最多保留最近 [keepLatest] 份）。
+  Future<String?> createAutoRestorePoint({
+    Future<String> Function()? restorePointDirResolver,
+    int keepLatest = 5,
+  }) async {
+    try {
+      final backupDir = await _resolveRestorePointDir(
+        restorePointDirResolver: restorePointDirResolver,
+      );
+      if (backupDir == null) return null;
       if (!await backupDir.exists()) {
         await backupDir.create(recursive: true);
       }
@@ -2074,7 +2263,15 @@ class DatabaseService {
           '${now.minute.toString().padLeft(2, '0')}'
           '${now.second.toString().padLeft(2, '0')}_'
           '${now.millisecond.toString().padLeft(3, '0')}';
-      final targetPath = join(backupDir.path, 'auto_restore_point_$stamp.json');
+      var targetPath = join(backupDir.path, 'auto_restore_point_$stamp.json');
+      var suffix = 1;
+      while (await File(targetPath).exists()) {
+        targetPath = join(
+          backupDir.path,
+          'auto_restore_point_${stamp}_${suffix.toString().padLeft(2, '0')}.json',
+        );
+        suffix++;
+      }
       final tempPath = '$targetPath.tmp';
       final jsonStr = await exportToJson();
       final tempFile = File(tempPath);
@@ -2085,7 +2282,11 @@ class DatabaseService {
       final existing = backupDir
           .listSync()
           .whereType<File>()
-          .where((f) => basename(f.path).startsWith('auto_restore_point_'))
+          .where((f) {
+            final name = basename(f.path);
+            return name.startsWith('auto_restore_point_') &&
+                name.endsWith('.json');
+          })
           .toList()
         ..sort((a, b) => basename(b.path).compareTo(basename(a.path)));
       if (existing.length > keepLatest) {
@@ -2100,6 +2301,130 @@ class DatabaseService {
       debugPrint('Auto restore point skipped: $e');
       return null;
     }
+  }
+
+  /// 列出本地安全恢复点（按时间倒序），损坏文件会安全标记 `isValid: false` 而不崩溃。
+  Future<List<LocalRestorePointInfo>> listLocalRestorePoints({
+    Future<String> Function()? restorePointDirResolver,
+  }) async {
+    final backupDir = await _resolveRestorePointDir(
+      restorePointDirResolver: restorePointDirResolver,
+    );
+    if (backupDir == null || !await backupDir.exists()) {
+      return const [];
+    }
+
+    final files = backupDir
+        .listSync()
+        .whereType<File>()
+        .where((f) {
+          final name = basename(f.path);
+          return name.startsWith('auto_restore_point_') &&
+              name.endsWith('.json');
+        })
+        .toList()
+      ..sort((a, b) => basename(b.path).compareTo(basename(a.path)));
+
+    final results = <LocalRestorePointInfo>[];
+    for (final file in files) {
+      try {
+        final stat = await file.stat();
+        final fileName = basename(file.path);
+        final createdAt = _parseRestorePointTime(fileName, stat.modified);
+        final content = await file.readAsString();
+        try {
+          final envelope = ScheduleDataValidator.parseAnyBackupJson(content);
+          if (envelope.isV3) {
+            final v3 = envelope.v3!;
+            results.add(
+              LocalRestorePointInfo(
+                path: file.path,
+                fileName: fileName,
+                createdAt: createdAt,
+                sizeBytes: stat.size,
+                isValid: true,
+                semestersCount: v3.semesters.length,
+                subjectsCount: v3.subjects.length,
+                slotsCount: v3.scheduleSlots.length,
+                tasksCount: v3.taskEvents.length,
+                notesCount: v3.courseNotes.length,
+                questionsCount: v3.quizQuestions.length,
+              ),
+            );
+          } else {
+            final legacy = envelope.legacy!;
+            results.add(
+              LocalRestorePointInfo(
+                path: file.path,
+                fileName: fileName,
+                createdAt: createdAt,
+                sizeBytes: stat.size,
+                isValid: true,
+                semestersCount: legacy.scheduleSets.length,
+                slotsCount: legacy.courses.length,
+              ),
+            );
+          }
+        } catch (_) {
+          results.add(
+            LocalRestorePointInfo(
+              path: file.path,
+              fileName: fileName,
+              createdAt: createdAt,
+              sizeBytes: stat.size,
+              isValid: false,
+              errorMessage: '快照文件已损坏或格式不受支持',
+            ),
+          );
+        }
+      } catch (_) {}
+    }
+
+    results.sort((a, b) {
+      final byTime = b.createdAt.compareTo(a.createdAt);
+      if (byTime != 0) return byTime;
+      return b.fileName.compareTo(a.fileName);
+    });
+    return results;
+  }
+
+  /// 从指定的本地安全恢复点回滚全量工作台数据（强校验路径边界，回滚前自动为当前状态再保存一份恢复点）。
+  Future<Map<String, dynamic>> restoreFromLocalRestorePoint(
+    String filePath, {
+    Future<String> Function()? restorePointDirResolver,
+  }) async {
+    final backupDir = await _resolveRestorePointDir(
+      restorePointDirResolver: restorePointDirResolver,
+    );
+    if (backupDir == null || !_isAllowedRestorePointFile(backupDir, filePath)) {
+      throw const FormatException('无效的恢复点路径');
+    }
+    final file = File(filePath);
+    if (!await file.exists()) {
+      throw const FormatException('所选恢复点文件不存在');
+    }
+    final content = await file.readAsString();
+    return importFromJson(
+      content,
+      restorePointDirResolver: restorePointDirResolver,
+    );
+  }
+
+  /// 删除指定的本地安全恢复点（强校验路径位于受控 backups 目录内且文件名匹配前缀）。
+  Future<bool> deleteLocalRestorePoint(
+    String filePath, {
+    Future<String> Function()? restorePointDirResolver,
+  }) async {
+    final backupDir = await _resolveRestorePointDir(
+      restorePointDirResolver: restorePointDirResolver,
+    );
+    if (backupDir == null || !_isAllowedRestorePointFile(backupDir, filePath)) {
+      throw const FormatException('无效的恢复点路径');
+    }
+    final file = File(filePath);
+    if (!await file.exists()) return false;
+    await file.delete();
+    return true;
   }
 
   Future<Map<String, dynamic>> importFromJson(

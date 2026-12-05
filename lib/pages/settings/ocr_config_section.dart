@@ -9,6 +9,7 @@ import '../../providers/workspace_provider.dart';
 import '../../services/ai_gateway_service.dart';
 import '../../services/server_contracts.dart';
 import '../../widgets/app_toast.dart';
+import '../../widgets/sync_conflicts_dialog.dart';
 import '../workspace/account_auth_dialog.dart';
 import 'settings_widgets.dart';
 
@@ -150,7 +151,9 @@ class _OcrConfigSectionState extends State<OcrConfigSection> {
       if (mounted) {
         AppToast.show(
           context,
-          '云同步完成（上传 ${summary.pushedCount} 条，拉取 ${summary.pulledCount} 条）',
+          summary.conflictCount > 0
+              ? '云同步完成（上传 ${summary.pushedCount} 条，拉取 ${summary.pulledCount} 条，发现 ${summary.conflictCount} 条冲突可查看）'
+              : '云同步完成（上传 ${summary.pushedCount} 条，拉取 ${summary.pulledCount} 条）',
         );
       }
     } catch (e) {
@@ -226,6 +229,19 @@ class _OcrConfigSectionState extends State<OcrConfigSection> {
                     child: Text(isSyncing ? '同步中' : '同步'),
                   ),
                 ),
+                if (cloud.hasConflicts) ...[
+                  const Divider(height: 1),
+                  ListTile(
+                    leading: Icon(
+                      Icons.compare_arrows_rounded,
+                      color: Theme.of(context).colorScheme.tertiary,
+                    ),
+                    title: Text('待处理同步冲突（${cloud.conflictCount} 条）'),
+                    subtitle: const Text('点击查看云端收敛记录或恢复本机版本'),
+                    trailing: const Icon(Icons.chevron_right),
+                    onTap: () => SyncConflictsDialog.show(context),
+                  ),
+                ],
                 const Divider(height: 1),
                 ListTile(
                   leading: Icon(Icons.logout_rounded, color: cs.error),
