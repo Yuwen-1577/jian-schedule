@@ -2,7 +2,6 @@ import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
 import 'package:intl/intl.dart';
-import 'package:uuid/uuid.dart';
 
 import '../models/ai/ai_action_plan.dart';
 import '../models/course.dart';
@@ -10,6 +9,7 @@ import '../models/time_slot.dart';
 import '../models/workspace/workspace_models.dart';
 import '../providers/workspace_provider.dart';
 import '../utils/constants.dart';
+import 'agent/ai_plan_builder.dart';
 import 'ai_gateway_service.dart';
 import 'ai_quiz_generator.dart';
 import 'ai_target_resolver.dart';
@@ -77,7 +77,6 @@ class AiOrchestratorService {
 
   final AiGateway gateway;
   final DatabaseService _db;
-  static const _uuid = Uuid();
 
   static const String _plannerSystemPrompt = '''
 你是「简课表 V3」的全局学习工作台编排引擎。用户会丢给你课程大纲、PPT课件、微信群通知、课表截图、学习笔记或自然语言指令。
@@ -263,8 +262,9 @@ class AiOrchestratorService {
         : inferredKind;
 
     // 阶段 B：若用户勾选生成测验且 Step A 尚未给出足够题目（常见于大纲/课件/错题复盘），调用 AiQuizGenerator 补足章节题库
-    final parsedInlineQuizzes = _extractRawList(decoded['quizQuestions']);
-    final quizTopics = _extractRawList(decoded['quizTopics']);
+    final parsedInlineQuizzes =
+        AiPlanBuilder.extractRawList(decoded['quizQuestions']);
+    final quizTopics = AiPlanBuilder.extractRawList(decoded['quizTopics']);
     final stepBQuestions = <({String subjectName, String? sourceFile, QuizQuestion question})>[];
 
     final shouldRunStepB =
@@ -276,7 +276,8 @@ class AiOrchestratorService {
             workflowKind == AiWorkflowKind.wrongQuizReview);
 
     if (shouldRunStepB) {
-      final courseNotesRaw = _extractRawList(decoded['courseNotes']);
+      final courseNotesRaw =
+          AiPlanBuilder.extractRawList(decoded['courseNotes']);
       final subjectGroups = _buildStepBSubjectGroups(
         decoded: decoded,
         quizTopics: quizTopics,
@@ -356,11 +357,19 @@ class AiOrchestratorService {
     }
 
     onStageChanged?.call('正在匹配归属课程并检测冲突…');
-    return _assembleActionPlan(
+    return AiPlanBuilder.buildFromDecodedJson(
       decoded: decoded,
       workflowKind: workflowKind,
       context: context,
-      attachments: request.attachments,
+      attachmentMetadata: [
+        for (final att in request.attachments)
+          AiAttachmentLike(
+            name: att.name,
+            warningMessage: att.warningMessage,
+            wasTruncated: att.wasTruncated,
+            truncationNote: att.truncationNote,
+          ),
+      ],
       stepBQuestions: stepBQuestions,
     );
   }
@@ -752,481 +761,6 @@ $brokenSlice
     return Map<String, dynamic>.from(decoded);
   }
 
-  AiActionPlan _assembleActionPlan({
-    required Map<String, dynamic> decoded,
-    required AiWorkflowKind workflowKind,
-    required AiContextSnapshot context,
-    required List<AiAttachment> attachments,
-    required List<({String subjectName, String? sourceFile, QuizQuestion question})>
-    stepBQuestions,
-  }) {
-    final resolutionByKey = <String, AiSubjectResolution>{};
-    var newColorIndex = 0;
-
-    AiSubjectResolution ensureResolution(
-      String rawName, {
-      String teacher = '',
-      String note = '',
-    }) {
-      final trimmed = rawName.trim().isEmpty ? '未命名课程' : rawName.trim();
-      final key = AiTargetResolver.normalizeName(trimmed);
-      final normalizedKey = key.isEmpty ? trimmed : key;
-      final existing = resolutionByKey[normalizedKey];
-      if (existing != null) return existing;
-
-      final resolved = AiTargetResolver.resolveSubject(
-        key: normalizedKey,
-        proposedName: trimmed,
-        proposedTeacher: teacher,
-        proposedNote: note,
-        existingSubjects: context.subjects,
-        fallbackColorValue: AiTargetResolver.pickNextColor(
-          context.subjects,
-          newColorIndex++,
-        ),
-      );
-      resolutionByKey[normalizedKey] = resolved;
-      return resolved;
-    }
-
-    // 1. 解析科目（按规范化名称跨多附件去重）
-    final stagedSubjects = <StagedSubjectOp>[];
-    final seenSubjectKeys = <String>{};
-    for (final raw in _extractRawList(decoded['subjects'])) {
-      if (raw is! Map) continue;
-      final name = (raw['name'] ?? '').toString().trim();
-      if (name.isEmpty) continue;
-      final teacher = (raw['teacher'] ?? '').toString().trim();
-      final note = (raw['note'] ?? '').toString().trim();
-      final sourceFile = _optStr(raw['sourceFile']);
-      final res = ensureResolution(name, teacher: teacher, note: note);
-      if (!seenSubjectKeys.add(res.key)) continue;
-
-      // 只有新建科目或确实有新备注/教师信息需要更新时才展示在科目变更区
-      if (res.createNew || note.isNotEmpty || teacher.isNotEmpty) {
-        stagedSubjects.add(
-          StagedSubjectOp(
-            id: _uuid.v4(),
-            resolutionKey: res.key,
-            subjectId: res.assignedSubjectId,
-            semesterId: context.semesterId,
-            name: res.displayTargetName,
-            teacher: teacher,
-            colorValue: res.proposedColorValue,
-            note: note,
-            isNew: res.createNew,
-            sourceFile: sourceFile,
-          ),
-        );
-      }
-    }
-
-    // 2. 解析排课与调课
-    final stagedSlots = <StagedScheduleSlotOp>[];
-    for (final raw in _extractRawList(decoded['scheduleSlots'])) {
-      if (raw is! Map) continue;
-      final subjName = (raw['subjectName'] ?? raw['name'] ?? '').toString().trim();
-      if (subjName.isEmpty) continue;
-      final res = ensureResolution(subjName);
-      if (res.createNew && !seenSubjectKeys.contains(res.key)) {
-        seenSubjectKeys.add(res.key);
-        stagedSubjects.add(
-          StagedSubjectOp(
-            id: _uuid.v4(),
-            resolutionKey: res.key,
-            subjectId: res.assignedSubjectId,
-            semesterId: context.semesterId,
-            name: res.proposedName,
-            colorValue: res.proposedColorValue,
-            isNew: true,
-            sourceFile: _optStr(raw['sourceFile']),
-          ),
-        );
-      }
-
-      final day = _readInt(raw['day'], 1);
-      final startPeriod = _readInt(raw['startPeriod'], 1);
-      final duration = _readInt(raw['duration'], 2);
-      final room = (raw['room'] ?? '').toString().trim();
-      final action = (raw['action'] ?? 'create').toString().trim().toLowerCase();
-      final moveWeeks = _readWeekList(raw['moveWeeks']);
-      final parsedWeeks = _readWeekList(raw['activeWeeks']);
-      final isReschedule = action == 'reschedule';
-
-      // 严禁对缺失的调课周次或排课周次盲目默认 1-16 周（修复 P1-16）
-      final List<int> activeWeeks;
-      String? missingWeeksWarning;
-      if (isReschedule) {
-        activeWeeks = moveWeeks.isNotEmpty ? moveWeeks : parsedWeeks;
-        if (activeWeeks.isEmpty) {
-          missingWeeksWarning = 'AI 未提取出明确调课周次，已取消默认勾选以防大范围误调';
-        }
-      } else {
-        activeWeeks = parsedWeeks.isNotEmpty ? parsedWeeks : moveWeeks;
-        if (activeWeeks.isEmpty) {
-          missingWeeksWarning = '缺少明确上课周次，请核对后再勾选';
-        }
-      }
-
-      String? splitOriginalSlotId;
-      List<int>? splitRemainingWeeks;
-      String? beforeSummary;
-
-      if (isReschedule && activeWeeks.isNotEmpty) {
-        final origDay = _readNullableInt(raw['originalDay']) ?? day;
-        final origStart =
-            _readNullableInt(raw['originalStartPeriod']) ?? startPeriod;
-        final match = _findSlotForReschedule(
-          courses: context.courses,
-          subjectId: res.matchedSubjectId,
-          subjectName: res.displayTargetName,
-          origDay: origDay,
-          origStartPeriod: origStart,
-        );
-        if (match != null) {
-          splitOriginalSlotId = match.id;
-          splitRemainingWeeks = match.activeWeeks
-              .where((w) => !activeWeeks.contains(w))
-              .toList()
-            ..sort();
-          beforeSummary =
-              '原排课：周${weekdayShortNames[(match.day - 1).clamp(0, 6)]} '
-              '第${match.startPeriod}-${match.endPeriod}节 '
-              '${match.room}（${match.formattedWeeks}）';
-        }
-      }
-
-      stagedSlots.add(
-        StagedScheduleSlotOp(
-          id: _uuid.v4(),
-          slotId: _uuid.v4(),
-          resolutionKey: res.key,
-          subjectId: res.assignedSubjectId,
-          subjectName: res.displayTargetName,
-          day: day,
-          startPeriod: startPeriod,
-          duration: duration,
-          room: room,
-          activeWeeks: activeWeeks,
-          isReschedule: isReschedule,
-          beforeSummary: beforeSummary,
-          splitOriginalSlotId: splitOriginalSlotId,
-          splitRemainingWeeks: splitRemainingWeeks,
-          selected: missingWeeksWarning == null,
-          validationWarning: missingWeeksWarning,
-          sourceFile: _optStr(raw['sourceFile']),
-        ),
-      );
-    }
-
-    // 3. 解析 DDL / 考试（支持相对教学周精确换算公历日期）
-    final stagedTasks = <StagedTaskEventOp>[];
-    for (final raw in _extractRawList(decoded['taskEvents'])) {
-      if (raw is! Map) continue;
-      final title = (raw['title'] ?? '').toString().trim();
-      if (title.isEmpty) continue;
-      final subjName = (raw['subjectName'] ?? '').toString().trim();
-      AiSubjectResolution? res;
-      if (subjName.isNotEmpty) {
-        res = ensureResolution(subjName);
-        if (res.createNew && !seenSubjectKeys.contains(res.key)) {
-          seenSubjectKeys.add(res.key);
-          stagedSubjects.add(
-            StagedSubjectOp(
-              id: _uuid.v4(),
-              resolutionKey: res.key,
-              subjectId: res.assignedSubjectId,
-              semesterId: context.semesterId,
-              name: res.proposedName,
-              colorValue: res.proposedColorValue,
-              isNew: true,
-              sourceFile: _optStr(raw['sourceFile']),
-            ),
-          );
-        }
-      }
-
-      final resolvedDueAt = _resolveTaskDueAt(
-        rawDueAt: (raw['dueAt'] ?? '').toString().trim(),
-        relativeWeek: _readNullableInt(raw['relativeWeek']),
-        relativeWeekday: _readNullableInt(raw['relativeWeekday']),
-        relativeTime: (raw['relativeTime'] ?? '23:59').toString().trim(),
-        semesterStart: context.semesterStart,
-      );
-      final missingDueAtWarning = resolvedDueAt == null
-          ? 'AI 未提取到明确截止时间，已取消默认勾选（请手动确认日期）'
-          : null;
-      final placeholderDue = DateTime(
-        context.now.year,
-        context.now.month,
-        context.now.day,
-        23,
-        59,
-      );
-
-      final kind = TaskEventKind.fromValue((raw['kind'] ?? 'ddl').toString());
-      final event = TaskEvent(
-        id: _uuid.v4(),
-        semesterId: context.semesterId,
-        subjectId: res?.assignedSubjectId,
-        kind: kind,
-        title: title,
-        dueAt: resolvedDueAt ?? placeholderDue,
-        location: (raw['location'] ?? '').toString().trim(),
-        note: (raw['note'] ?? '').toString().trim(),
-        reminderMinutesBefore: kind == TaskEventKind.exam ? 120 : 60,
-      );
-
-      stagedTasks.add(
-        StagedTaskEventOp(
-          id: _uuid.v4(),
-          event: event,
-          resolutionKey: res?.key,
-          subjectName: res?.displayTargetName,
-          selected: missingDueAtWarning == null,
-          validationWarning: missingDueAtWarning,
-          sourceFile: _optStr(raw['sourceFile']),
-        ),
-      );
-    }
-
-    // 4. 解析 Markdown 速记
-    final stagedNotes = <StagedCourseNoteOp>[];
-    for (final raw in _extractRawList(decoded['courseNotes'])) {
-      if (raw is! Map) continue;
-      final title = (raw['title'] ?? '').toString().trim();
-      final markdown = (raw['markdown'] ?? '').toString().trim();
-      if (title.isEmpty && markdown.isEmpty) continue;
-      final subjName = (raw['subjectName'] ?? '').toString().trim();
-      final fallbackNoteSubject = resolutionByKey.length == 1
-          ? resolutionByKey.values.first.proposedName
-          : '学习速记';
-      final res = ensureResolution(
-        subjName.isNotEmpty ? subjName : fallbackNoteSubject,
-      );
-      if (res.createNew && !seenSubjectKeys.contains(res.key)) {
-        seenSubjectKeys.add(res.key);
-        stagedSubjects.add(
-          StagedSubjectOp(
-            id: _uuid.v4(),
-            resolutionKey: res.key,
-            subjectId: res.assignedSubjectId,
-            semesterId: context.semesterId,
-            name: res.proposedName,
-            colorValue: res.proposedColorValue,
-            isNew: true,
-            sourceFile: _optStr(raw['sourceFile']),
-          ),
-        );
-      }
-
-      stagedNotes.add(
-        StagedCourseNoteOp(
-          id: _uuid.v4(),
-          note: CourseNote(
-            id: _uuid.v4(),
-            subjectId: res.assignedSubjectId,
-            title: title.isEmpty ? '${res.displayTargetName} · 要点速记' : title,
-            markdown: markdown,
-            isPinned: raw['isPinned'] == true ||
-                workflowKind == AiWorkflowKind.syllabusInit,
-          ),
-          resolutionKey: res.key,
-          subjectName: res.displayTargetName,
-          sourceFile: _optStr(raw['sourceFile']),
-        ),
-      );
-    }
-
-    // 5. 解析题库（Step A 内联题目 + Step B 章节专项生成题目）
-    final stagedQuizzes = <StagedQuizQuestionOp>[];
-    for (final raw in _extractRawList(decoded['quizQuestions'])) {
-      if (raw is! Map) continue;
-      final subjName = (raw['subjectName'] ?? '').toString().trim();
-      final fallbackQuizSubject = resolutionByKey.length == 1
-          ? resolutionByKey.values.first.proposedName
-          : '综合练习';
-      final res = ensureResolution(
-        subjName.isNotEmpty ? subjName : fallbackQuizSubject,
-      );
-      if (res.createNew && !seenSubjectKeys.contains(res.key)) {
-        seenSubjectKeys.add(res.key);
-        stagedSubjects.add(
-          StagedSubjectOp(
-            id: _uuid.v4(),
-            resolutionKey: res.key,
-            subjectId: res.assignedSubjectId,
-            semesterId: context.semesterId,
-            name: res.proposedName,
-            colorValue: res.proposedColorValue,
-            isNew: true,
-            sourceFile: _optStr(raw['sourceFile']),
-          ),
-        );
-      }
-      try {
-        final singleParsed = AiQuizGenerator.parseGeneratedQuestions(
-          rawOutput: jsonEncode({'questions': [raw]}),
-          subjectId: res.assignedSubjectId,
-          fallbackChapter: '核心考点',
-        );
-        for (final q in singleParsed) {
-          stagedQuizzes.add(
-            StagedQuizQuestionOp(
-              id: _uuid.v4(),
-              question: q,
-              resolutionKey: res.key,
-              subjectName: res.displayTargetName,
-              sourceFile: _optStr(raw['sourceFile']),
-            ),
-          );
-        }
-      } catch (_) {}
-    }
-
-    for (final item in stepBQuestions) {
-      final res = ensureResolution(item.subjectName);
-      if (res.createNew && !seenSubjectKeys.contains(res.key)) {
-        seenSubjectKeys.add(res.key);
-        stagedSubjects.add(
-          StagedSubjectOp(
-            id: _uuid.v4(),
-            resolutionKey: res.key,
-            subjectId: res.assignedSubjectId,
-            semesterId: context.semesterId,
-            name: res.proposedName,
-            colorValue: res.proposedColorValue,
-            isNew: true,
-            sourceFile: item.sourceFile,
-          ),
-        );
-      }
-      stagedQuizzes.add(
-        StagedQuizQuestionOp(
-          id: _uuid.v4(),
-          question: item.question.copyWith(subjectId: res.assignedSubjectId),
-          resolutionKey: res.key,
-          subjectName: res.displayTargetName,
-          sourceFile: item.sourceFile,
-        ),
-      );
-    }
-
-    final suggestNewSemester = decoded['suggestNewSemester'] == true;
-    final suggestedSemesterName = (decoded['suggestedSemesterName'] ?? '')
-        .toString()
-        .trim();
-
-    final warnings = <String>[
-      for (final att in attachments)
-        if (att.warningMessage != null && att.warningMessage!.isNotEmpty)
-          '${att.name}：${att.warningMessage!}',
-    ];
-    final truncationNotes = <String>[
-      for (final att in attachments)
-        if (att.wasTruncated && att.truncationNote != null)
-          '${att.name}：${att.truncationNote!}',
-    ];
-
-    final plan = AiActionPlan(
-      workflowKind: workflowKind,
-      summary: (decoded['summary'] ?? '').toString().trim().isNotEmpty
-          ? (decoded['summary'] as String).trim()
-          : '已整理待确认内容，请审阅后写入工作台',
-      reply: (decoded['reply'] ?? '').toString().trim(),
-      activeSemesterId: context.semesterId,
-      activeSemesterName: context.semesterName,
-      targetSemesterMode: suggestNewSemester
-          ? AiTargetSemesterMode.createNewSemester
-          : AiTargetSemesterMode.activeSemester,
-      newSemesterName: suggestedSemesterName.isNotEmpty
-          ? suggestedSemesterName
-          : '${context.semesterName}（AI 导入）',
-      newSemesterStart: context.semesterStart,
-      subjectResolutions: resolutionByKey.values.toList(),
-      subjects: stagedSubjects,
-      scheduleSlots: stagedSlots,
-      taskEvents: stagedTasks,
-      courseNotes: stagedNotes,
-      quizQuestions: stagedQuizzes,
-      warnings: warnings,
-      truncationNotes: truncationNotes,
-    );
-
-    AiTargetResolver.validateAndAnnotatePlan(
-      plan: plan,
-      existingCourses: context.courses,
-      existingTasks: context.pendingTasks,
-      maxPeriod: context.maxPeriod,
-    );
-    return plan;
-  }
-
-  Course? _findSlotForReschedule({
-    required List<Course> courses,
-    required String? subjectId,
-    required String subjectName,
-    required int origDay,
-    required int origStartPeriod,
-  }) {
-    final matchingSubject = courses.where((c) {
-      if (subjectId != null && c.subjectId == subjectId) return true;
-      return AiTargetResolver.computeSubjectSimilarity(c.name, subjectName) >=
-          0.75;
-    }).toList();
-    if (matchingSubject.isEmpty) return null;
-
-    final exactSlot = matchingSubject.cast<Course?>().firstWhere(
-      (c) => c!.day == origDay && c.startPeriod == origStartPeriod,
-      orElse: () => null,
-    );
-    if (exactSlot != null) return exactSlot;
-
-    return matchingSubject.cast<Course?>().firstWhere(
-      (c) => c!.day == origDay,
-      orElse: () => matchingSubject.first,
-    );
-  }
-
-  /// 解析精确公历时间或相对教学周；缺失或格式非法时返回 `null`（绝不编造“+2天 23:59”，修复 P1-16）。
-  DateTime? _resolveTaskDueAt({
-    required String rawDueAt,
-    required int? relativeWeek,
-    required int? relativeWeekday,
-    required String relativeTime,
-    required DateTime semesterStart,
-  }) {
-    if (rawDueAt.isNotEmpty) {
-      final normalized = rawDueAt.replaceAll('/', '-').replaceAll(' ', 'T');
-      final parsed = DateTime.tryParse(normalized);
-      if (parsed != null && parsed.year >= 2000 && parsed.year <= 2100) {
-        return parsed;
-      }
-    }
-
-    if (relativeWeek != null && relativeWeek >= 1 && relativeWeek <= maxWeekCount) {
-      final weekday = (relativeWeekday ?? 5).clamp(1, 7);
-      final monday = normalizeSemesterStart(semesterStart);
-      final date = monday.add(Duration(days: (relativeWeek - 1) * 7 + (weekday - 1)));
-      final (hour, minute) = _parseHourMinute(relativeTime);
-      return DateTime(date.year, date.month, date.day, hour, minute);
-    }
-
-    return null;
-  }
-
-  (int, int) _parseHourMinute(String raw) {
-    final parts = raw.split(':');
-    if (parts.length >= 2) {
-      final h = int.tryParse(parts[0].trim());
-      final m = int.tryParse(parts[1].trim());
-      if (h != null && m != null && h >= 0 && h <= 23 && m >= 0 && m <= 59) {
-        return (h, m);
-      }
-    }
-    return (23, 59);
-  }
-
   List<
     ({
       String subjectName,
@@ -1274,7 +808,7 @@ $brokenSlice
         requestedWeightByKey[key] = 0;
       }
       groupedTopics[key]!.add(map);
-      final topicCount = _readNullableInt(map['count']) ?? 2;
+      final topicCount = AiPlanBuilder.readNullableInt(map['count']) ?? 2;
       requestedWeightByKey[key] =
           requestedWeightByKey[key]! + topicCount.clamp(1, 10);
     }
@@ -1462,13 +996,13 @@ $brokenSlice
         if (s.isNotEmpty) return s;
       }
     }
-    for (final item in _extractRawList(decoded['subjects'])) {
+    for (final item in AiPlanBuilder.extractRawList(decoded['subjects'])) {
       if (item is Map) {
         final s = (item['name'] ?? '').toString().trim();
         if (s.isNotEmpty) return s;
       }
     }
-    for (final item in _extractRawList(decoded['courseNotes'])) {
+    for (final item in AiPlanBuilder.extractRawList(decoded['courseNotes'])) {
       if (item is Map) {
         final s = (item['subjectName'] ?? '').toString().trim();
         if (s.isNotEmpty) return s;
@@ -1477,40 +1011,6 @@ $brokenSlice
     return fallbackPrompt.length > 16
         ? fallbackPrompt.substring(0, 16)
         : (fallbackPrompt.isEmpty ? '课程学习' : fallbackPrompt);
-  }
-
-  List<dynamic> _extractRawList(dynamic raw) {
-    return raw is List ? raw : const [];
-  }
-
-  String? _optStr(dynamic raw) {
-    final s = (raw ?? '').toString().trim();
-    return s.isEmpty ? null : s;
-  }
-
-  int _readInt(dynamic raw, int fallback) {
-    if (raw is int) return raw;
-    if (raw is num) return raw.toInt();
-    return int.tryParse(raw?.toString() ?? '') ?? fallback;
-  }
-
-  int? _readNullableInt(dynamic raw) {
-    if (raw == null) return null;
-    if (raw is int) return raw;
-    if (raw is num) return raw.toInt();
-    return int.tryParse(raw.toString());
-  }
-
-  List<int> _readWeekList(dynamic raw) {
-    if (raw is! List) return const [];
-    final out = <int>[];
-    for (final item in raw) {
-      final w = _readNullableInt(item);
-      if (w != null && w >= 1 && w <= maxWeekCount) {
-        out.add(w);
-      }
-    }
-    return out.toSet().toList()..sort();
   }
 
   void _checkCancelled(AiCancelToken? token) {

@@ -2,42 +2,50 @@ import 'dart:async';
 import 'dart:collection';
 
 import 'package:flutter/foundation.dart';
-import 'package:intl/intl.dart';
 import 'package:uuid/uuid.dart';
 
 import '../models/ai/ai_action_plan.dart';
 import '../models/ai/ai_chat_models.dart';
-import '../models/time_slot.dart';
-import '../models/workspace/task_event.dart';
+import '../services/agent/agent_tools.dart';
+import '../services/agent/ai_agent_runner.dart';
+import '../services/agent/context_window_builder.dart';
+import '../services/agent/token_estimator.dart';
 import '../services/ai_gateway_service.dart';
 import '../services/ai_orchestrator_service.dart';
 import '../services/database_service.dart';
 import '../services/document_extract_service.dart';
 import '../services/server_contracts.dart';
-import '../utils/constants.dart';
 import 'settings_provider.dart';
 
-/// 全局 AI 助手多轮对话与跨模块规划状态管理（Provider）。
+export '../services/agent/ai_agent_runner.dart' show AiToolProgressItem;
+
+/// 全局 AI 助手多轮对话与轻量 Agent Harness 状态管理（Provider）。
 ///
-/// - `lazyInit == true` 时保持惰性空载，避免未装配完整环境的 Widget 测试在首帧触盘 SQLite；
-/// - 内存中按用户 `messageId` 有界缓存 `List<AiAttachment>`，支持当前会话内安全重试/切换模式；
-/// - 内置流式并发互斥、取消收敛（`cancelActive`）与写库前会话存在性二次校验。
+/// - 基于 SQLite v7 Append-Only 账本与 `ContextWindowBuilder` 派生 KV-Cache 友好窗口；
+/// - 由 `AiAgentRunner` 调度 5 个原生工具，自动兼顾查询问答、审阅落库与单科出题；
+/// - 内置双水位迟滞自动压缩 + 手动 `/compact` 一键压缩与受管后台生命周期；
+/// - 严守 P1-20 隐私开关与并发/会话切换/取消竞态防护。
 class AiChatProvider extends ChangeNotifier {
   AiChatProvider({
     DatabaseService? db,
     AiGateway? gatewayOverride,
     this.lazyInit = false,
+    int contextWindowLimit = 64000,
+    CompactionPolicy compactionPolicy = const CompactionPolicy(),
   }) : _db = db ?? DatabaseService(),
-       _gatewayOverride = gatewayOverride;
+       _gatewayOverride = gatewayOverride,
+       _contextWindowLimit =
+           contextWindowLimit > 0 ? contextWindowLimit : 64000,
+       _compactionPolicy = compactionPolicy;
 
-  static const int maxHistoryTurns = 12;
   static const int maxAttachmentCacheEntries = 50;
-  static const int _chatAttachmentTextBudget = 17500;
   static const _uuid = Uuid();
 
   final DatabaseService _db;
   final AiGateway? _gatewayOverride;
   final bool lazyInit;
+  final int _contextWindowLimit;
+  final CompactionPolicy _compactionPolicy;
 
   bool _initialized = false;
   bool _disposed = false;
@@ -50,11 +58,13 @@ class AiChatProvider extends ChangeNotifier {
   String _searchQuery = '';
   String? _activeConversationId;
   List<AiChatMessage> _activeMessages = const [];
+  List<AiChatCompaction> _activeCompactions = const [];
+  int _contextUsageTokens = 0;
+  bool _lastIncludeWorkspaceContext = true;
 
   // 草稿输入状态
   String _draftPrompt = '';
   final List<AiAttachment> _draftAttachments = [];
-  bool _planMode = false;
   AiWorkflowKind? _selectedWorkflow;
   bool _generateQuizzes = true;
   int _quizCount = 6;
@@ -64,10 +74,17 @@ class AiChatProvider extends ChangeNotifier {
   String _streamingText = '';
   String _streamingReasoning = '';
   String _stageStatus = '';
+  List<AiToolProgressItem> _activeToolCalls = const [];
   String? _activeStreamingConversationId;
   AiCancelToken? _activeCancelToken;
   Completer<void>? _activeRunCompleter;
   int _runGeneration = 0;
+
+  // 受管后台摘要压缩状态
+  bool _isCompacting = false;
+  String? _activeCompactionConvId;
+  AiCancelToken? _activeCompactionToken;
+  Future<void>? _activeCompactionFuture;
 
   // 最近一次阻塞性错误提示
   String? _errorMessage;
@@ -88,6 +105,7 @@ class AiChatProvider extends ChangeNotifier {
   void dispose() {
     _disposed = true;
     _activeCancelToken?.cancel();
+    _activeCompactionToken?.cancel();
     _attachmentCacheByMessageId.clear();
     super.dispose();
   }
@@ -119,10 +137,12 @@ class AiChatProvider extends ChangeNotifier {
   List<AiChatMessage> get activeMessages =>
       List<AiChatMessage>.unmodifiable(_activeMessages);
 
+  List<AiChatCompaction> get activeCompactions =>
+      List<AiChatCompaction>.unmodifiable(_activeCompactions);
+
   String get draftPrompt => _draftPrompt;
   List<AiAttachment> get draftAttachments =>
       List<AiAttachment>.unmodifiable(_draftAttachments);
-  bool get planMode => _planMode;
   AiWorkflowKind? get selectedWorkflow => _selectedWorkflow;
   bool get generateQuizzes => _generateQuizzes;
   int get quizCount => _quizCount;
@@ -131,7 +151,13 @@ class AiChatProvider extends ChangeNotifier {
   String get streamingText => _streamingText;
   String get streamingReasoning => _streamingReasoning;
   String get stageStatus => _stageStatus;
+  List<AiToolProgressItem> get activeToolCalls =>
+      List<AiToolProgressItem>.unmodifiable(_activeToolCalls);
   String? get activeStreamingConversationId => _activeStreamingConversationId;
+
+  int get contextUsageTokens => _contextUsageTokens;
+  int get contextWindowLimit => _contextWindowLimit;
+  bool get isCompacting => _isCompacting;
 
   String? get errorMessage => _errorMessage;
   int? get errorStatusCode => _errorStatusCode;
@@ -145,6 +171,11 @@ class AiChatProvider extends ChangeNotifier {
   Future<void> init() async {
     if (_initialized || lazyInit) return;
     await loadConversations();
+    if (_activeConversationId != null && !_disposed) {
+      _activeCompactions = await _db.listAiCompactions(_activeConversationId!);
+      _recomputeContextUsageTokens();
+      _safeNotify();
+    }
     _initialized = true;
   }
 
@@ -157,6 +188,7 @@ class AiChatProvider extends ChangeNotifier {
           : await _db.searchAiConversations(_searchQuery);
       _conversations = list;
       _initialized = true;
+      _recomputeContextUsageTokens();
     } finally {
       _loadingConversations = false;
       _safeNotify();
@@ -199,12 +231,6 @@ class AiChatProvider extends ChangeNotifier {
   void clearDraftAttachments() {
     if (_draftAttachments.isEmpty) return;
     _draftAttachments.clear();
-    _safeNotify();
-  }
-
-  void setPlanMode(bool value) {
-    if (_planMode == value) return;
-    _planMode = value;
     _safeNotify();
   }
 
@@ -260,15 +286,28 @@ class AiChatProvider extends ChangeNotifier {
     }
   }
 
+  @visibleForTesting
+  Future<void> waitForBackgroundCompaction() async {
+    final future = _activeCompactionFuture;
+    if (future != null) {
+      try {
+        await future;
+      } catch (_) {}
+    }
+  }
+
   Future<void> startNewConversation() async {
     _sessionGeneration++;
     _selectGeneration++;
     await cancelActive();
     _activeConversationId = null;
     _activeMessages = const [];
+    _activeCompactions = const [];
+    _contextUsageTokens = 0;
     _streamingText = '';
     _streamingReasoning = '';
     _stageStatus = '';
+    _activeToolCalls = const [];
     _errorMessage = null;
     _errorStatusCode = null;
     _errorDetail = null;
@@ -285,15 +324,23 @@ class AiChatProvider extends ChangeNotifier {
     _streamingText = '';
     _streamingReasoning = '';
     _stageStatus = '';
+    _activeToolCalls = const [];
     _errorMessage = null;
     _errorStatusCode = null;
     _errorDetail = null;
     _safeNotify();
 
     try {
-      final messages = await _db.listAiMessages(conversationId);
+      final results = await Future.wait([
+        _db.listAiMessages(conversationId),
+        _db.listAiCompactions(conversationId),
+      ]);
       if (gen != _selectGeneration || _disposed) return;
-      _activeMessages = messages;
+      _activeMessages = results[0] as List<AiChatMessage>;
+      _activeCompactions = results[1] as List<AiChatCompaction>;
+      await _refreshConversationsSilently();
+      if (gen != _selectGeneration || _disposed) return;
+      _recomputeContextUsageTokens();
     } finally {
       if (gen == _selectGeneration && !_disposed) {
         _loadingMessages = false;
@@ -334,12 +381,23 @@ class AiChatProvider extends ChangeNotifier {
     _sessionGeneration++;
     _selectGeneration++;
     await cancelActive();
+    if (_activeCompactionConvId == conversationId) {
+      _activeCompactionToken?.cancel();
+      final pending = _activeCompactionFuture;
+      if (pending != null) {
+        try {
+          await pending;
+        } catch (_) {}
+      }
+    }
     if (_activeConversationId == conversationId) {
       for (final msg in _activeMessages) {
         _attachmentCacheByMessageId.remove(msg.id);
       }
       _activeConversationId = null;
       _activeMessages = const [];
+      _activeCompactions = const [];
+      _contextUsageTokens = 0;
     }
     await _db.deleteAiConversation(conversationId);
     await loadConversations();
@@ -355,17 +413,18 @@ class AiChatProvider extends ChangeNotifier {
     if (idx == -1) return;
     final current = _activeMessages[idx];
     if (!await _db.aiConversationExists(current.conversationId)) return;
-    final updated = current.copyWith(
-      plan: plan,
-      updatedAt: DateTime.now().toUtc(),
-    );
-    await _db.upsertAiMessage(updated, updateConversationMeta: false);
+    await _db.updateAiMessagePlanState(messageId, plan: plan);
     if (_activeConversationId == current.conversationId) {
+      final updated = current.copyWith(
+        plan: plan,
+        updatedAt: DateTime.now().toUtc(),
+      );
       final next = List<AiChatMessage>.from(_activeMessages);
       final liveIdx = next.indexWhere((m) => m.id == messageId);
       if (liveIdx != -1) {
         next[liveIdx] = updated;
         _activeMessages = next;
+        _recomputeContextUsageTokens();
         _safeNotify();
       }
     }
@@ -395,24 +454,172 @@ class AiChatProvider extends ChangeNotifier {
     if (idx == -1) return;
     final current = _activeMessages[idx];
     if (!await _db.aiConversationExists(current.conversationId)) return;
-    final updated = current.copyWith(
+    await _db.updateAiMessagePlanState(
+      messageId,
+      plan: updatedPlan,
       commitStatus: status,
-      plan: updatedPlan ?? current.plan,
-      updatedAt: DateTime.now().toUtc(),
     );
-    await _db.upsertAiMessage(updated, updateConversationMeta: false);
     if (_activeConversationId == current.conversationId) {
+      final updated = current.copyWith(
+        commitStatus: status,
+        plan: updatedPlan ?? current.plan,
+        updatedAt: DateTime.now().toUtc(),
+      );
       final next = List<AiChatMessage>.from(_activeMessages);
       final liveIdx = next.indexWhere((m) => m.id == messageId);
       if (liveIdx != -1) {
         next[liveIdx] = updated;
         _activeMessages = next;
+        _recomputeContextUsageTokens();
         _safeNotify();
       }
     }
   }
 
-  // ============ 发送与重试（Chat / Plan 双模式 + P1-20 护栏） ============
+  // ============ 上下文手动 / 自动摘要压缩 ============
+
+  /// 手动触发当前活跃会话的上下文摘要压缩（支持 `/compact [focusHint]` 与 UI 一键按钮）。
+  Future<AiChatCompaction?> compactNow({
+    String? focusHint,
+    AiGateway? gateway,
+    SettingsProvider? settings,
+  }) async {
+    if (_isStreaming || _isCompacting) return null;
+
+    final convId = _activeConversationId;
+    if (convId == null || !await _db.aiConversationExists(convId)) {
+      _setError('暂无可压缩的历史对话');
+      return null;
+    }
+
+    final latestCompaction =
+        _activeCompactions.isNotEmpty ? _activeCompactions.last : null;
+    final cutoffSeq = latestCompaction?.compactedThroughSeq ??
+        activeConversation?.latestCompactionSeq ??
+        0;
+    final messages = await _db.listAiMessages(convId);
+    final activeAfterCompact = [
+      for (final m in messages)
+        if (!m.isArchived && (cutoffSeq == 0 ? m.seq >= 0 : m.seq > cutoffSeq))
+          m,
+    ];
+    final turns = ContextWindowBuilder.groupIntoTurns(activeAfterCompact);
+    final plan = _compactionPolicy.planManualCompaction(activeTurns: turns);
+    if (!plan.shouldCompact) {
+      _setError('当前可压缩的历史轮次不足（至少需要 2 轮对话）');
+      return null;
+    }
+
+    clearError();
+    final token = AiCancelToken();
+    _isCompacting = true;
+    _activeCompactionConvId = convId;
+    _activeCompactionToken = token;
+    _stageStatus = '正在压缩上下文摘要…';
+    _safeNotify();
+
+    final effectiveGateway = _resolveOptionalGatewayForCompaction(
+      gateway: gateway,
+      settings: settings,
+    );
+
+    final work = () async {
+      try {
+        final created = await AgentCompactionRunner.compact(
+          db: _db,
+          conversationId: convId,
+          plan: plan,
+          previousCompaction: latestCompaction,
+          gateway: effectiveGateway,
+          focusHint: focusHint,
+          cancelToken: token,
+        );
+        if (created == null || token.isCancelled || _disposed) return null;
+        if (!await _db.aiConversationExists(convId)) return null;
+
+        if (_activeConversationId == convId) {
+          _activeCompactions = await _db.listAiCompactions(convId);
+        }
+        await _refreshConversationsSilently();
+        _recomputeContextUsageTokens();
+        return created;
+      } on AiCancelledException {
+        return null;
+      } catch (e) {
+        if (!token.isCancelled && !_disposed) {
+          _setError('上下文压缩失败：$e');
+        }
+        return null;
+      } finally {
+        if (_activeCompactionToken == token) {
+          _isCompacting = false;
+          _activeCompactionConvId = null;
+          _activeCompactionToken = null;
+          _activeCompactionFuture = null;
+          if (!_isStreaming) {
+            _stageStatus = '';
+          }
+          _safeNotify();
+        }
+      }
+    }();
+
+    _activeCompactionFuture = work.then((_) {});
+    return work;
+  }
+
+  void _launchBackgroundCompaction({
+    required String conversationId,
+    required CompactionPlan plan,
+    required AiChatCompaction? previousCompaction,
+    required AiGateway? gateway,
+  }) {
+    if (_isCompacting || _disposed || !plan.shouldCompact) return;
+
+    final token = AiCancelToken();
+    _isCompacting = true;
+    _activeCompactionConvId = conversationId;
+    _activeCompactionToken = token;
+    _safeNotify();
+
+    final future = () async {
+      try {
+        if (_disposed || token.isCancelled) return;
+        if (!await _db.aiConversationExists(conversationId)) return;
+
+        final created = await AgentCompactionRunner.compact(
+          db: _db,
+          conversationId: conversationId,
+          plan: plan,
+          previousCompaction: previousCompaction,
+          gateway: gateway,
+          cancelToken: token,
+        );
+        if (created == null || token.isCancelled || _disposed) return;
+        if (!await _db.aiConversationExists(conversationId)) return;
+
+        if (_activeConversationId == conversationId) {
+          _activeCompactions = await _db.listAiCompactions(conversationId);
+        }
+        await _refreshConversationsSilently();
+        _recomputeContextUsageTokens();
+      } catch (_) {
+        // 后台压缩失败/取消/关库均静默收敛，绝不影响前台对话稳定性
+      } finally {
+        if (_activeCompactionToken == token) {
+          _isCompacting = false;
+          _activeCompactionConvId = null;
+          _activeCompactionToken = null;
+          _activeCompactionFuture = null;
+          _safeNotify();
+        }
+      }
+    }();
+
+    _activeCompactionFuture = future;
+  }
+
+  // ============ 统一 Agent 发送与整组 TurnGroup 重试 ============
 
   Future<AiChatMessage?> sendMessage({
     String? promptOverride,
@@ -422,9 +629,7 @@ class AiChatProvider extends ChangeNotifier {
     AiContextSnapshot? contextSnapshot,
     bool? includeWorkspaceContext,
     bool consentGranted = false,
-    bool? planModeOverride,
     AiWorkflowKind? workflowOverride,
-    bool? generateQuizzesOverride,
     int? quizCountOverride,
   }) async {
     if (_isStreaming) return null;
@@ -436,6 +641,21 @@ class AiChatProvider extends ChangeNotifier {
     final usableAttachments = rawAttachments
         .where((a) => a.hasUsableContent)
         .toList();
+
+    // 拦截 `/compact [focusHint]` 斜杠指令：不建空会话、不写入消息账本
+    if (_isCompactSlashCommand(rawPrompt) && usableAttachments.isEmpty) {
+      if (promptOverride == null) {
+        _draftPrompt = '';
+        _safeNotify();
+      }
+      final hint = rawPrompt.length > 8 ? rawPrompt.substring(8).trim() : null;
+      await compactNow(
+        focusHint: (hint == null || hint.isEmpty) ? null : hint,
+        gateway: gateway,
+        settings: settings,
+      );
+      return null;
+    }
 
     if (rawPrompt.isEmpty && usableAttachments.isEmpty) {
       _setError('请先输入你的问题或指令，或添加至少一份有效文档或图片');
@@ -452,18 +672,15 @@ class AiChatProvider extends ChangeNotifier {
       return null;
     }
 
-    final usePlanMode = planModeOverride ?? _planMode;
     final effectiveWorkflow = workflowOverride ?? _selectedWorkflow;
-    final effectiveGenerateQuizzes =
-        generateQuizzesOverride ?? _generateQuizzes;
     final effectiveQuizCount = (quizCountOverride ?? _quizCount).clamp(2, 15);
     final effectiveIncludeContext =
         includeWorkspaceContext ?? settings?.aiShareWorkspaceContext ?? true;
+    _lastIncludeWorkspaceContext = effectiveIncludeContext;
 
     clearError();
 
-    // 在首个 await 前同步锁定流式状态与会话代次，彻底消除并发 send 与会话切换竞态。
-    final lock = _beginRunLock(planMode: usePlanMode);
+    final lock = _beginRunLock();
     bool isStaleOrCancelled() =>
         lock.token.isCancelled ||
         lock.sessionGen != _sessionGeneration ||
@@ -471,7 +688,6 @@ class AiChatProvider extends ChangeNotifier {
         _disposed;
 
     try {
-      // 确保会话已创建并持久化
       final now = DateTime.now().toUtc();
       var convId = _activeConversationId;
       var createdNewConv = false;
@@ -482,6 +698,7 @@ class AiChatProvider extends ChangeNotifier {
           id: _uuid.v4(),
           title: title,
           semesterId: contextSnapshot?.semesterId,
+          contextWindowLimit: _contextWindowLimit,
           createdAt: now,
           updatedAt: now,
         );
@@ -500,63 +717,62 @@ class AiChatProvider extends ChangeNotifier {
       if (_activeConversationId != convId) {
         _activeConversationId = convId;
         _activeMessages = const [];
+        _activeCompactions = const [];
       }
       _activeStreamingConversationId = convId;
 
-      final historyBeforeSend = List<AiChatMessage>.from(_activeMessages);
-      final userMsg = AiChatMessage(
+      final rawUserMsg = AiChatMessage(
         id: _uuid.v4(),
         conversationId: convId,
         role: 'user',
-        mode: usePlanMode ? AiChatMessageMode.plan : AiChatMessageMode.chat,
+        mode: AiChatMessageMode.chat,
         content: rawPrompt,
         attachments: usableAttachments
             .map(AiChatAttachmentMeta.fromAttachment)
             .toList(),
-        workflowKind: usePlanMode ? effectiveWorkflow : null,
+        workflowKind: effectiveWorkflow,
+        estimatedTokens: TokenEstimator.estimateText(rawPrompt),
         createdAt: now,
         updatedAt: now,
       );
 
       if (usableAttachments.isNotEmpty) {
-        _cacheAttachments(userMsg.id, usableAttachments);
+        _cacheAttachments(rawUserMsg.id, usableAttachments);
       }
 
-      await _db.upsertAiMessage(userMsg);
+      final persistedUserMsg = await _db.upsertAiMessage(rawUserMsg);
       if (isStaleOrCancelled()) {
         if (createdNewConv) {
           await _db.deleteAiConversation(convId);
         } else {
-          await _db.deleteAiMessage(userMsg.id);
+          await _db.deleteAiMessage(persistedUserMsg.id);
         }
         return null;
       }
 
       if (_activeConversationId == convId) {
-        _activeMessages = [..._activeMessages, userMsg];
+        _activeMessages = [..._activeMessages, persistedUserMsg];
       }
 
       if (promptOverride == null) _draftPrompt = '';
       if (attachmentsOverride == null) _draftAttachments.clear();
       await _refreshConversationsSilently();
+      _recomputeContextUsageTokens();
       if (isStaleOrCancelled()) return null;
       _safeNotify();
 
-      return await _executeAssistantTurn(
+      return await _executeAgentTurn(
         runGen: lock.runGen,
         sessionGen: lock.sessionGen,
         token: lock.token,
         cancelCompleter: lock.cancelCompleter,
         conversationId: convId,
-        userMessage: userMsg,
+        userMessage: persistedUserMsg,
         attachments: usableAttachments,
-        historyBeforeUser: historyBeforeSend,
         gateway: resolvedGateway,
         contextSnapshot: contextSnapshot,
         includeWorkspaceContext: effectiveIncludeContext,
-        planMode: usePlanMode,
         workflowHint: effectiveWorkflow,
-        generateQuizzes: effectiveGenerateQuizzes,
         quizCount: effectiveQuizCount,
       );
     } finally {
@@ -564,14 +780,11 @@ class AiChatProvider extends ChangeNotifier {
     }
   }
 
-  /// 重试 / 重新生成指定用户消息或助手回复。
-  ///
-  /// - 若目标用户消息在 DB 中记录了附件但内存缓存已失效（如重启后），当 [retryTextOnly] 为 `false` 时，
-  ///   直接给出清晰的非崩溃错误提示，引导用户重新附加文件或以纯文字模式重试；
-  /// - [forceChatMode] 为 `true` 时，强制改用普通对话模式重试（即使原消息是规划模式）。
+  /// 重试 / 重新生成指定用户消息或助手回复（Append-Only 整组 `TurnGroup` 语义）：
+  /// - 重试最后一个活跃 `TurnGroup` 时，调用 `archiveTurnTail` 软归档整组非 user 尾部后重跑；
+  /// - 重试早期历史 `TurnGroup` 时，在账本尾部追加新 `user` 副本并重跑，确保 `(seq ASC)` 序列与历史完整性永不被破坏。
   Future<AiChatMessage?> retryMessage(
     String messageId, {
-    bool forceChatMode = false,
     bool retryTextOnly = false,
     AiGateway? gateway,
     SettingsProvider? settings,
@@ -586,16 +799,10 @@ class AiChatProvider extends ChangeNotifier {
 
     final target = _activeMessages[targetIdx];
     late final AiChatMessage userMsg;
-    AiChatMessage? assistantToReplace;
 
     if (target.isUser) {
       userMsg = target;
-      if (targetIdx + 1 < _activeMessages.length &&
-          _activeMessages[targetIdx + 1].isAssistant) {
-        assistantToReplace = _activeMessages[targetIdx + 1];
-      }
     } else {
-      assistantToReplace = target;
       AiChatMessage? prevUser;
       for (var i = targetIdx - 1; i >= 0; i--) {
         if (_activeMessages[i].isUser) {
@@ -610,7 +817,6 @@ class AiChatProvider extends ChangeNotifier {
       userMsg = prevUser;
     }
 
-    // 校验附件缓存（先于删消息与外部请求，避免失败时丢失既有状态）
     var resolvedAttachments = <AiAttachment>[];
     if (userMsg.hasAttachments) {
       final cached = _attachmentCacheByMessageId[userMsg.id];
@@ -639,13 +845,15 @@ class AiChatProvider extends ChangeNotifier {
 
     clearError();
 
-    final usePlanMode = forceChatMode
-        ? false
-        : (userMsg.mode == AiChatMessageMode.plan);
     final effectiveIncludeContext =
         includeWorkspaceContext ?? settings?.aiShareWorkspaceContext ?? true;
+    _lastIncludeWorkspaceContext = effectiveIncludeContext;
 
-    final lock = _beginRunLock(planMode: usePlanMode);
+    final turns = ContextWindowBuilder.groupIntoTurns(_activeMessages);
+    final isLatestTurn =
+        turns.isNotEmpty && turns.last.userMessage.id == userMsg.id;
+
+    final lock = _beginRunLock();
     bool isStaleOrCancelled() =>
         lock.token.isCancelled ||
         lock.sessionGen != _sessionGeneration ||
@@ -657,36 +865,55 @@ class AiChatProvider extends ChangeNotifier {
       if (!await _db.aiConversationExists(convId)) return null;
       if (isStaleOrCancelled()) return null;
 
-      if (assistantToReplace != null) {
-        await _db.deleteAiMessage(assistantToReplace.id);
+      late final AiChatMessage executionUserMsg;
+      if (isLatestTurn) {
+        await _db.archiveTurnTail(convId, userSeq: userMsg.seq);
         if (isStaleOrCancelled()) return null;
         if (_activeConversationId == convId) {
-          _activeMessages = _activeMessages
-              .where((m) => m.id != assistantToReplace!.id)
-              .toList();
+          _activeMessages = await _db.listAiMessages(convId);
+        }
+        executionUserMsg = userMsg;
+      } else {
+        // 重试历史中间轮次：Append-Only 在尾部克隆 user 提问再执行
+        final now = DateTime.now().toUtc();
+        executionUserMsg = await _db.upsertAiMessage(
+          AiChatMessage(
+            id: _uuid.v4(),
+            conversationId: convId,
+            role: 'user',
+            mode: userMsg.mode,
+            content: userMsg.content,
+            attachments: retryTextOnly ? const [] : userMsg.attachments,
+            workflowKind: userMsg.workflowKind,
+            estimatedTokens: TokenEstimator.estimateText(userMsg.content),
+            createdAt: now,
+            updatedAt: now,
+          ),
+        );
+        if (isStaleOrCancelled()) return null;
+        if (!retryTextOnly && resolvedAttachments.isNotEmpty) {
+          _cacheAttachments(executionUserMsg.id, resolvedAttachments);
+        }
+        if (_activeConversationId == convId) {
+          _activeMessages = [..._activeMessages, executionUserMsg];
         }
       }
 
-      final userIdxInActive = _activeMessages.indexWhere((m) => m.id == userMsg.id);
-      final historyBeforeUser = userIdxInActive > 0
-          ? _activeMessages.sublist(0, userIdxInActive)
-          : <AiChatMessage>[];
+      if (isStaleOrCancelled()) return null;
+      _safeNotify();
 
-      return await _executeAssistantTurn(
+      return await _executeAgentTurn(
         runGen: lock.runGen,
         sessionGen: lock.sessionGen,
         token: lock.token,
         cancelCompleter: lock.cancelCompleter,
         conversationId: convId,
-        userMessage: userMsg,
-        attachments: resolvedAttachments,
-        historyBeforeUser: historyBeforeUser,
+        userMessage: executionUserMsg,
+        attachments: retryTextOnly ? const [] : resolvedAttachments,
         gateway: resolvedGateway,
         contextSnapshot: contextSnapshot,
         includeWorkspaceContext: effectiveIncludeContext,
-        planMode: usePlanMode,
         workflowHint: userMsg.workflowKind ?? _selectedWorkflow,
-        generateQuizzes: _generateQuizzes,
         quizCount: _quizCount,
       );
     } finally {
@@ -701,7 +928,7 @@ class AiChatProvider extends ChangeNotifier {
     Completer<void> cancelCompleter,
     Completer<void> runCompleter,
   })
-  _beginRunLock({required bool planMode}) {
+  _beginRunLock() {
     final runGen = ++_runGeneration;
     final sessionGen = _sessionGeneration;
     final token = AiCancelToken();
@@ -719,7 +946,8 @@ class AiChatProvider extends ChangeNotifier {
     _isStreaming = true;
     _streamingText = '';
     _streamingReasoning = '';
-    _stageStatus = planMode ? '正在分析与生成规划…' : '正在思考…';
+    _stageStatus = '正在思考…';
+    _activeToolCalls = const [];
     _safeNotify();
 
     return (
@@ -739,7 +967,8 @@ class AiChatProvider extends ChangeNotifier {
       _isStreaming = false;
       _streamingText = '';
       _streamingReasoning = '';
-      _stageStatus = '';
+      _stageStatus = _isCompacting ? '正在压缩上下文摘要…' : '';
+      _activeToolCalls = const [];
       _activeStreamingConversationId = null;
       _activeCancelToken = null;
       _activeRunCompleter = null;
@@ -750,7 +979,7 @@ class AiChatProvider extends ChangeNotifier {
     }
   }
 
-  Future<AiChatMessage?> _executeAssistantTurn({
+  Future<AiChatMessage?> _executeAgentTurn({
     required int runGen,
     required int sessionGen,
     required AiCancelToken token,
@@ -758,13 +987,10 @@ class AiChatProvider extends ChangeNotifier {
     required String conversationId,
     required AiChatMessage userMessage,
     required List<AiAttachment> attachments,
-    required List<AiChatMessage> historyBeforeUser,
     required AiGateway gateway,
     required AiContextSnapshot? contextSnapshot,
     required bool includeWorkspaceContext,
-    required bool planMode,
     required AiWorkflowKind? workflowHint,
-    required bool generateQuizzes,
     required int quizCount,
   }) async {
     bool isStaleOrCancelled() =>
@@ -794,148 +1020,81 @@ class AiChatProvider extends ChangeNotifier {
     }
 
     try {
-      late final AiChatMessage assistantMsg;
-      if (planMode) {
-        final effectiveContext =
-            contextSnapshot ??
-            AiContextSnapshot(
-              semesterId: defaultSetId,
-              semesterName: '我的课表',
-              semesterStart: defaultSemesterStart,
-              timeSlots: defaultTimeSlots,
-              subjects: const [],
-              courses: const [],
-              pendingTasks: const [],
-              now: DateTime.now(),
-            );
-        final orchestrator = AiOrchestratorService(gateway: gateway, db: _db);
-        final plan = await raceWithCancel(
-          orchestrator.analyzeAndPlan(
-            request: AiOrchestrationRequest(
-              prompt: userMessage.content,
-              attachments: attachments,
-              workflowHint: workflowHint,
-              generateQuizzes: generateQuizzes,
-              quizCount: quizCount,
-              includeWorkspaceContext: includeWorkspaceContext,
-            ),
-            context: effectiveContext,
-            cancelToken: token,
-            onStageChanged: (stage) {
-              if (isStaleOrCancelled()) return;
-              _stageStatus = stage;
-              _safeNotify();
-            },
-            onStreamDelta: (chunk) {
-              if (isStaleOrCancelled()) return;
-              _streamingText += chunk;
-              _safeNotify();
-            },
-          ),
-        );
+      final latestCompaction =
+          _activeCompactions.isNotEmpty ? _activeCompactions.last : null;
+      final cachedMap = <String, List<AiAttachment>>{
+        for (final entry in _attachmentCacheByMessageId.entries)
+          entry.key: entry.value,
+      };
 
-        if (isStaleOrCancelled() ||
-            !await _db.aiConversationExists(conversationId)) {
-          return null;
-        }
+      final runResult = await AiAgentRunner.runTurn(
+        db: _db,
+        conversationId: conversationId,
+        userMessage: userMessage,
+        gateway: gateway,
+        includeWorkspaceContext: includeWorkspaceContext,
+        conversation: activeConversation,
+        latestCompaction: latestCompaction,
+        contextSnapshot: contextSnapshot,
+        attachments: attachments,
+        cachedAttachmentsByMessageId: cachedMap,
+        workflowHint: workflowHint,
+        quizCount: quizCount,
+        cancelToken: token,
+        isStaleOrCancelled: isStaleOrCancelled,
+        raceWithCancel: raceWithCancel,
+        onStageChanged: (stage) {
+          if (isStaleOrCancelled()) return;
+          _stageStatus = stage;
+          _safeNotify();
+        },
+        onToolCallsChanged: (items) {
+          if (isStaleOrCancelled()) return;
+          _activeToolCalls = items;
+          _safeNotify();
+        },
+        onDelta: (chunk) {
+          if (isStaleOrCancelled()) return;
+          _streamingText += chunk;
+          _safeNotify();
+        },
+        onReasoningDelta: (chunk) {
+          if (isStaleOrCancelled()) return;
+          _streamingReasoning += chunk;
+          _safeNotify();
+        },
+        onClearStreaming: () {
+          if (isStaleOrCancelled()) return;
+          _streamingText = '';
+          _safeNotify();
+        },
+        onLedgerMessagesChanged: (updatedLedger) {
+          if (isStaleOrCancelled()) return;
+          if (_activeConversationId == conversationId) {
+            _activeMessages = updatedLedger;
+            _safeNotify();
+          }
+        },
+      );
 
-        final now = DateTime.now().toUtc();
-        final replyMarkdown = _composePlanAssistantMarkdown(plan);
-        // 若本次分析为纯查询/问答且无任何待写入项，则直接以纯 Markdown 对话呈现，绝不展示“0 项确认写入”空卡片
-        if (plan.isEmpty) {
-          assistantMsg = AiChatMessage(
-            id: _uuid.v4(),
-            conversationId: conversationId,
-            role: 'assistant',
-            mode: AiChatMessageMode.chat,
-            content: replyMarkdown,
-            reasoningContent: _streamingReasoning,
-            plan: null,
-            commitStatus: AiChatCommitStatus.none,
-            createdAt: now,
-            updatedAt: now,
-          );
-        } else {
-          assistantMsg = AiChatMessage(
-            id: _uuid.v4(),
-            conversationId: conversationId,
-            role: 'assistant',
-            mode: AiChatMessageMode.plan,
-            content: replyMarkdown,
-            reasoningContent: _streamingReasoning,
-            plan: plan,
-            commitStatus: AiChatCommitStatus.pending,
-            workflowKind: plan.workflowKind,
-            createdAt: now,
-            updatedAt: now,
-          );
-        }
-      } else {
-        final historyTurns = _buildChatHistoryTurns(historyBeforeUser);
-        final systemPrompt = _buildChatSystemPrompt(
-          contextSnapshot: contextSnapshot,
-          includeWorkspaceContext: includeWorkspaceContext,
-        );
-        final composedPrompt = _buildChatUserPrompt(
-          prompt: userMessage.content,
-          attachments: attachments,
-        );
-        final images = _collectImages(attachments);
+      if (runResult == null || isStaleOrCancelled()) return null;
 
-        final completion = await raceWithCancel(
-          _invokeChatGateway(
-            gateway: gateway,
-            systemPrompt: systemPrompt,
-            userPrompt: composedPrompt,
-            history: historyTurns,
-            images: images,
-            cancelToken: token,
-            onDelta: (chunk) {
-              if (isStaleOrCancelled()) return;
-              _streamingText += chunk;
-              _safeNotify();
-            },
-            onReasoningDelta: (chunk) {
-              if (isStaleOrCancelled()) return;
-              _streamingReasoning += chunk;
-              _safeNotify();
-            },
-          ),
-        );
-
-        if (isStaleOrCancelled() ||
-            !await _db.aiConversationExists(conversationId)) {
-          return null;
-        }
-
-        final now = DateTime.now().toUtc();
-        assistantMsg = AiChatMessage(
-          id: _uuid.v4(),
-          conversationId: conversationId,
-          role: 'assistant',
-          mode: AiChatMessageMode.chat,
-          content: completion.content,
-          reasoningContent: completion.reasoningContent.isNotEmpty
-              ? completion.reasoningContent
-              : _streamingReasoning,
-          commitStatus: AiChatCommitStatus.none,
-          createdAt: now,
-          updatedAt: now,
-        );
-      }
-
-      if (isStaleOrCancelled() ||
-          !await _db.aiConversationExists(conversationId)) {
-        return null;
-      }
-
-      await _db.upsertAiMessage(assistantMsg);
-      if (isStaleOrCancelled()) return null;
-      if (_activeConversationId == conversationId) {
-        _activeMessages = [..._activeMessages, assistantMsg];
-      }
       await _refreshConversationsSilently();
-      return assistantMsg;
+      if (_activeConversationId == conversationId) {
+        _activeMessages = await _db.listAiMessages(conversationId);
+        _activeCompactions = await _db.listAiCompactions(conversationId);
+      }
+      _recomputeContextUsageTokens();
+      _safeNotify();
+
+      // 评估双水位迟滞自动压缩策略
+      _evaluateAndTriggerAutoCompaction(
+        conversationId: conversationId,
+        includeWorkspaceContext: includeWorkspaceContext,
+        gateway: gateway,
+      );
+
+      return runResult.finalMessage;
     } on AiCancelledException {
       return null;
     } on AiGatewayException catch (e) {
@@ -944,7 +1103,6 @@ class AiChatProvider extends ChangeNotifier {
         conversationId: conversationId,
         runGen: runGen,
         sessionGen: sessionGen,
-        planMode: planMode,
         message: e.message,
         statusCode: e.statusCode,
         technicalDetail: e.technicalDetail,
@@ -956,7 +1114,6 @@ class AiChatProvider extends ChangeNotifier {
         conversationId: conversationId,
         runGen: runGen,
         sessionGen: sessionGen,
-        planMode: planMode,
         message: '生成失败：$e',
         technicalDetail: e.toString(),
       );
@@ -964,11 +1121,61 @@ class AiChatProvider extends ChangeNotifier {
     }
   }
 
+  void _evaluateAndTriggerAutoCompaction({
+    required String conversationId,
+    required bool includeWorkspaceContext,
+    required AiGateway gateway,
+  }) {
+    if (_disposed || _isCompacting) return;
+    final conv = activeConversation;
+    final latestCompaction =
+        _activeCompactions.isNotEmpty ? _activeCompactions.last : null;
+    final cutoffSeq =
+        latestCompaction?.compactedThroughSeq ?? conv?.latestCompactionSeq ?? 0;
+    final tools = AgentToolRegistry.definitionsFor(
+      includeWorkspaceContext: includeWorkspaceContext,
+    );
+    final usage = ContextWindowBuilder.estimateUsage(
+      systemPrompt: AiAgentRunner.fixedSystemPrompt,
+      messages: _activeMessages,
+      conversation: conv,
+      latestCompaction: latestCompaction,
+      tools: tools,
+      contextWindowLimitOverride: _contextWindowLimit,
+    );
+    final activeAfterCompact = [
+      for (final m in _activeMessages)
+        if (!m.isArchived && (cutoffSeq == 0 ? m.seq >= 0 : m.seq > cutoffSeq))
+          m,
+    ];
+    final turns = ContextWindowBuilder.groupIntoTurns(activeAfterCompact);
+    final baseTokens = TokenEstimator.basePromptTokens(
+      ContextWindowBuilder.buildEffectiveSystemPrompt(
+        AiAgentRunner.fixedSystemPrompt,
+        latestCompaction,
+      ),
+      tools,
+    );
+
+    final plan = _compactionPolicy.planAutoCompaction(
+      activeTurns: turns,
+      usage: usage,
+      baseSystemAndToolsTokens: baseTokens,
+    );
+    if (plan.shouldCompact) {
+      _launchBackgroundCompaction(
+        conversationId: conversationId,
+        plan: plan,
+        previousCompaction: latestCompaction,
+        gateway: gateway,
+      );
+    }
+  }
+
   Future<void> _persistErrorMessageIfExists({
     required String conversationId,
     required int runGen,
     required int sessionGen,
-    required bool planMode,
     required String message,
     int? statusCode,
     String? technicalDetail,
@@ -985,59 +1192,48 @@ class AiChatProvider extends ChangeNotifier {
       id: _uuid.v4(),
       conversationId: conversationId,
       role: 'assistant',
-      mode: planMode ? AiChatMessageMode.plan : AiChatMessageMode.chat,
+      mode: AiChatMessageMode.chat,
       content: '',
       errorMessage: message,
       errorDetail: technicalDetail,
       createdAt: now,
       updatedAt: now,
     );
-    await _db.upsertAiMessage(errMsg);
+    final persisted = await _db.upsertAiMessage(errMsg);
     if (_activeConversationId == conversationId &&
         runGen == _runGeneration &&
         sessionGen == _sessionGeneration) {
-      _activeMessages = [..._activeMessages, errMsg];
+      _activeMessages = [..._activeMessages, persisted];
     }
     await _refreshConversationsSilently();
   }
 
-  Future<AiCompletionResult> _invokeChatGateway({
-    required AiGateway gateway,
-    required String systemPrompt,
-    required String userPrompt,
-    required List<AiChatTurn> history,
-    required List<AiImagePayload> images,
-    required AiCancelToken cancelToken,
-    required ValueChanged<String> onDelta,
-    required ValueChanged<String> onReasoningDelta,
-  }) async {
-    if (gateway is RichAiGateway) {
-      return gateway.completeRich(
-        systemPrompt: systemPrompt,
-        userPrompt: userPrompt,
-        history: history,
-        images: images,
-        responseFormat: AiResponseFormat.text,
-        temperature: 0.4,
-        cancelToken: cancelToken,
-        onDelta: onDelta,
-        onReasoningDelta: onReasoningDelta,
-      );
-    }
+  // ============ 内部辅助方法 ============
 
-    final text = await gateway.complete(
-      systemPrompt: systemPrompt,
-      userPrompt: _flattenLegacyPromptWithHistory(history, userPrompt),
-      imageBytes: images.isNotEmpty ? images.first.bytes : null,
-      imageMimeType: images.isNotEmpty ? images.first.mimeType : null,
-      extraImages: images.length > 1 ? images.sublist(1) : null,
-      cancelToken: cancelToken,
-      onDelta: onDelta,
-    );
-    return AiCompletionResult(content: text);
+  static bool _isCompactSlashCommand(String prompt) {
+    return prompt == '/compact' || prompt.startsWith('/compact ');
   }
 
-  // ============ 内部辅助方法 ============
+  void _recomputeContextUsageTokens() {
+    if (_activeConversationId == null) {
+      _contextUsageTokens = 0;
+      return;
+    }
+    final latestCompaction =
+        _activeCompactions.isNotEmpty ? _activeCompactions.last : null;
+    final tools = AgentToolRegistry.definitionsFor(
+      includeWorkspaceContext: _lastIncludeWorkspaceContext,
+    );
+    final usage = ContextWindowBuilder.estimateUsage(
+      systemPrompt: AiAgentRunner.fixedSystemPrompt,
+      messages: _activeMessages,
+      conversation: activeConversation,
+      latestCompaction: latestCompaction,
+      tools: tools,
+      contextWindowLimitOverride: _contextWindowLimit,
+    );
+    _contextUsageTokens = usage.currentTokens;
+  }
 
   bool _hasAiConsent({
     required bool consentGranted,
@@ -1073,6 +1269,22 @@ class AiChatProvider extends ChangeNotifier {
     return null;
   }
 
+  AiGateway? _resolveOptionalGatewayForCompaction({
+    required AiGateway? gateway,
+    required SettingsProvider? settings,
+  }) {
+    if (gateway != null) return gateway;
+    if (_gatewayOverride != null) return _gatewayOverride;
+    if (settings != null &&
+        settings.hasAiDataConsentFor(settings.aiRouteMode)) {
+      final config = settings.buildAiGatewayConfig();
+      if (config.isReady) {
+        return UnifiedAiGateway(config: config);
+      }
+    }
+    return null;
+  }
+
   void _setError(String message, {int? statusCode, String? detail}) {
     _errorMessage = message;
     _errorStatusCode = statusCode;
@@ -1100,259 +1312,6 @@ class AiChatProvider extends ChangeNotifier {
         _initialized = true;
       }
     } catch (_) {}
-  }
-
-  List<AiChatTurn> _buildChatHistoryTurns(List<AiChatMessage> messages) {
-    final valid = <AiChatTurn>[];
-    for (final msg in messages) {
-      if (msg.hasError) continue;
-      if (msg.role != 'user' && msg.role != 'assistant') continue;
-      var text = msg.content.trim();
-      if (text.isEmpty && msg.plan != null && msg.plan!.summary.trim().isNotEmpty) {
-        text = '[跨模块规划摘要] ${msg.plan!.summary.trim()}';
-      }
-      if (text.isEmpty && msg.attachments.isNotEmpty) {
-        text = '[附件] ${msg.attachments.map((a) => a.name).join('、')}';
-      }
-      if (text.isEmpty) continue;
-      valid.add(AiChatTurn(role: msg.role, content: text));
-    }
-    if (valid.length <= maxHistoryTurns) return valid;
-    return valid.sublist(valid.length - maxHistoryTurns);
-  }
-
-  String _buildChatSystemPrompt({
-    required AiContextSnapshot? contextSnapshot,
-    required bool includeWorkspaceContext,
-  }) {
-    final buf = StringBuffer()
-      ..writeln('你是「简课表」的智能学习助手，擅长解答课程知识疑问、梳理复习大纲与规划学习时间。')
-      ..writeln('请用清晰、准确的中文回答（支持 Markdown 标题、列表、表格、代码块，以及下方实时可视化组件）。')
-      ..writeln('如用户明确希望把新课表、DDL、课程笔记或题库写入本地工作台，可建议其开启「规划落库」模式。')
-      ..writeln()
-      ..writeln('## 实时可视化组件协议（Generative UI）')
-      ..writeln('当你要向用户清晰展示待办清单、课表日程、数据对比/趋势图表或复习路线图时，先用 1 句自然中文概述，随后直接输出一个 ` ```ui ` 代码块（内为合法 JSON），客户端会将其原生渲染为交互式卡片或图表，让信息一目了然：')
-      ..writeln('1. **DDL / 考试待办卡片**（凡查询近期/逾期/全部 DDL 或考试时优先使用，切勿把多条待办挤成一段长文字）：')
-      ..writeln('   ```ui')
-      ..writeln('   {"type":"task_list","title":"未来 10 天待办","taskIds":["上下文中真实的id1","id2"]}')
-      ..writeln('   ```')
-      ..writeln('   （若按天数筛选也可写 `{"type":"task_list","title":"近 10 天未完成 DDL","scope":"upcoming","days":10,"includeOverdue":false}`）')
-      ..writeln('2. **课程日程卡片**（查今天/明天/某天/本周课程时使用）：')
-      ..writeln('   ```ui')
-      ..writeln('   {"type":"schedule_list","title":"今日课程安排","scope":"today"}')
-      ..writeln('   ```')
-      ..writeln('   （scope 支持 today / tomorrow / week，也可指定 `"day": 3` 表示周三）')
-      ..writeln('3. **实时交互图表**（展示数量对比、成绩/时间占比、刷题趋势时使用，`chartType` 支持 `bar` 柱状图、`line` 折线图、`donut` 环形占比图）：')
-      ..writeln('   ```ui')
-      ..writeln('   {"type":"chart","chartType":"bar","title":"各科错题分布","unit":"道","data":[{"label":"数据结构","value":5},{"label":"计算机网络","value":3}]}')
-      ..writeln('   ```')
-      ..writeln('4. **关键指标卡 / 进度条 / 时间轴**：')
-      ..writeln('   - 指标卡：`{"type":"stats","items":[{"label":"未完成 DDL","value":"5","hint":"1 项即将到期","tone":"urgent"}]}`（tone 可选 primary / urgent / exam / done）')
-      ..writeln('   - 进度条：`{"type":"progress","title":"各科复习进度","items":[{"label":"数据结构","value":75,"max":100,"hint":"75%","tone":"done"}]}`')
-      ..writeln('   - 时间轴：`{"type":"timeline","title":"考前复习节奏","items":[{"time":"Day 1","title":"攻克排序与图","detail":"复盘 5 道错题","tag":"重点","tone":"exam"}]}`')
-      ..writeln('注意：每个 ` ```ui ` 块内必须是严格合法 JSON，仅在有助于直观理解时使用，普通概念问答保持简洁 Markdown 即可。');
-
-    if (includeWorkspaceContext && contextSnapshot != null) {
-      final now = contextSnapshot.now;
-      final week = calculateTeachingWeekOrNull(
-        contextSnapshot.semesterStart,
-        now,
-      );
-      final subjNameById = {
-        for (final s in contextSnapshot.subjects) s.id: s.name,
-      };
-      final todayCourses = contextSnapshot.courses.where((c) {
-        if (c.day != now.weekday) return false;
-        if (week == null) return true;
-        return c.isActiveInWeek(week);
-      }).toList()..sort((a, b) => a.startPeriod.compareTo(b.startPeriod));
-
-      buf
-        ..writeln()
-        ..writeln('## 当前学期只读上下文')
-        ..writeln('- 学期：${contextSnapshot.semesterName}')
-        ..writeln(
-          '- 当前日期：${DateFormat('yyyy-MM-dd HH:mm').format(now)}'
-          '（周${weekdayShortNames[(now.weekday - 1).clamp(0, 6)]}，'
-          '${week != null ? '第 $week 教学周' : '学期外'}）',
-        );
-
-      if (contextSnapshot.subjects.isNotEmpty) {
-        buf.writeln(
-          '- 当前学期课程：${contextSnapshot.subjects.take(20).map((s) => s.teacher.isNotEmpty ? '${s.name}(${s.teacher})' : s.name).join('、')}',
-        );
-      }
-
-      if (todayCourses.isNotEmpty) {
-        buf.writeln(
-          '- 今日课程：${todayCourses.take(8).map((c) => '${c.name}(第${c.startPeriod}-${c.endPeriod}节 ${c.room})').join('；')}',
-        );
-      } else {
-        buf.writeln('- 今日课程：暂无排课');
-      }
-
-      if (contextSnapshot.courses.isNotEmpty) {
-        buf.writeln('- 本学期排课一览：');
-        for (final c in contextSnapshot.courses.take(30)) {
-          buf.writeln(
-            '  * ${c.name} | 周${weekdayShortNames[(c.day - 1).clamp(0, 6)]} '
-            '第${c.startPeriod}-${c.endPeriod}节 | ${c.room} | ${c.formattedWeeks}',
-          );
-        }
-      }
-
-      if (contextSnapshot.pendingTasks.isNotEmpty) {
-        buf.writeln('- 全部未完成 DDL/考试（附真实 id，可直接传入 task_list 的 taskIds）：');
-        for (final t in contextSnapshot.pendingTasks.take(20)) {
-          final sName = subjNameById[t.subjectId];
-          final loc = t.location.trim().isNotEmpty ? ' @${t.location.trim()}' : '';
-          buf.writeln(
-            '  * [id=${t.id}] [${t.kind == TaskEventKind.exam ? '考试' : 'DDL'}] '
-            '${t.title}（${DateFormat('yyyy-MM-dd HH:mm').format(t.dueAt)}）'
-            '${sName != null ? ' · $sName' : ''}$loc',
-          );
-        }
-      }
-
-      if (contextSnapshot.subjectSummaries.isNotEmpty) {
-        buf.writeln('- 各科学习统计（可直接用于 chart / stats / progress 可视化）：');
-        for (final s in contextSnapshot.subjectSummaries.take(20)) {
-          buf.writeln(
-            '  * ${s.subject.name}：排课 ${s.slotCount} 节、未完成待办 ${s.pendingTaskCount} 条、速记 ${s.noteCount} 篇、题库 ${s.quizCount} 道（错题 ${s.wrongQuizCount} 道）',
-          );
-        }
-      }
-    }
-    return buf.toString().trim();
-  }
-
-  /// 将 `AiActionPlan` 渲染为自然友好的中文 Markdown 回复正文：
-  /// - 无写入项（纯查询/问答）：直接返回清晰 Markdown 回复；
-  /// - 有写入项：先给自然口吻说明（如“以下是依据……为你创建的 X 道题目，请审阅：”），审阅卡片紧跟其后。
-  String _composePlanAssistantMarkdown(AiActionPlan plan) {
-    final explicitReply = plan.reply.trim();
-    final summary = plan.summary.trim();
-
-    if (plan.isEmpty) {
-      if (explicitReply.isNotEmpty) return explicitReply;
-      if (summary.isNotEmpty) return summary;
-      return '已收到你的消息，当前无需改动本地工作台数据。';
-    }
-
-    final parts = <String>[
-      if (plan.subjects.isNotEmpty) '**${plan.subjects.length} 门课程**',
-      if (plan.scheduleSlots.isNotEmpty)
-        plan.scheduleSlots.any((s) => s.isReschedule)
-            ? '**${plan.scheduleSlots.length} 条调课/排课**'
-            : '**${plan.scheduleSlots.length} 节排课**',
-      if (plan.taskEvents.isNotEmpty) '**${plan.taskEvents.length} 条待办/DDL**',
-      if (plan.courseNotes.isNotEmpty) '**${plan.courseNotes.length} 篇速记**',
-      if (plan.quizQuestions.isNotEmpty)
-        '**${plan.quizQuestions.length} 道题目**',
-    ];
-    final itemsText = parts.join('、');
-
-    final subjectNames = <String>{
-      for (final s in plan.subjects)
-        if (s.name.trim().isNotEmpty) s.name.trim(),
-      for (final s in plan.scheduleSlots)
-        if (s.subjectName.trim().isNotEmpty) s.subjectName.trim(),
-      for (final t in plan.taskEvents)
-        if ((t.subjectName ?? '').trim().isNotEmpty) t.subjectName!.trim(),
-      for (final n in plan.courseNotes)
-        if (n.subjectName.trim().isNotEmpty) n.subjectName.trim(),
-      for (final q in plan.quizQuestions)
-        if (q.subjectName.trim().isNotEmpty) q.subjectName.trim(),
-    }.take(3).toList();
-    final scopeHint = subjectNames.isNotEmpty
-        ? '围绕「${subjectNames.join('、')}」'
-        : '';
-
-    if (explicitReply.isNotEmpty) {
-      final hasReviewCue =
-          explicitReply.contains('审阅') ||
-          explicitReply.contains('确认') ||
-          explicitReply.contains('写入') ||
-          explicitReply.contains('下方');
-      if (hasReviewCue) return explicitReply;
-      return '$explicitReply\n\n以下是为你整理的 $itemsText，请审阅：';
-    }
-
-    final isBoilerplateSummary =
-        summary.isEmpty ||
-        summary == '已解析出待确认操作，请检查归属与勾选状态后应用' ||
-        summary == '已整理待确认内容，请审阅后写入工作台';
-    if (isBoilerplateSummary) {
-      return '以下是$scopeHint为你创建的 $itemsText，请审阅：';
-    }
-    return '$summary\n\n以下是为你整理的 $itemsText，请审阅：';
-  }
-
-  String _buildChatUserPrompt({
-    required String prompt,
-    required List<AiAttachment> attachments,
-  }) {
-    if (attachments.isEmpty) return prompt;
-    final buf = StringBuffer();
-    if (prompt.isNotEmpty) {
-      buf.writeln(prompt);
-      buf.writeln();
-    }
-    buf.writeln('## 附件参考内容（共 ${attachments.length} 份）');
-    var remainingBudget = _chatAttachmentTextBudget;
-    for (final att in attachments) {
-      buf.writeln('### [${att.name}]');
-      if (att.extractedText.trim().isNotEmpty) {
-        final slice = att.extractedText.length > remainingBudget
-            ? '${att.extractedText.substring(0, remainingBudget)}\n...（已按总预算截断）'
-            : att.extractedText;
-        buf.writeln(slice);
-        remainingBudget = (remainingBudget - slice.length).clamp(
-          0,
-          _chatAttachmentTextBudget,
-        );
-      } else if (att.imageBytes != null || att.scannedImages.isNotEmpty) {
-        buf.writeln('（此附件为图像输入，请结合附带图片作答）');
-      }
-      buf.writeln();
-    }
-    return buf.toString().trim();
-  }
-
-  List<AiImagePayload> _collectImages(List<AiAttachment> attachments) {
-    final images = <AiImagePayload>[];
-    for (final att in attachments) {
-      if (att.imageBytes != null && att.imageBytes!.isNotEmpty) {
-        images.add(
-          AiImagePayload(
-            bytes: att.imageBytes!,
-            mimeType: att.mimeType,
-            label: att.name,
-          ),
-        );
-      }
-      if (att.scannedImages.isNotEmpty) {
-        images.addAll(att.scannedImages);
-      }
-    }
-    return images.take(3).toList();
-  }
-
-  String _flattenLegacyPromptWithHistory(
-    List<AiChatTurn> history,
-    String currentPrompt,
-  ) {
-    if (history.isEmpty) return currentPrompt;
-    final buf = StringBuffer('## 最近对话上下文\n');
-    for (final turn in history) {
-      final speaker = turn.role == 'user' ? '用户' : '助手';
-      buf.writeln('$speaker：${turn.content}');
-    }
-    buf
-      ..writeln()
-      ..writeln('## 当前提问')
-      ..write(currentPrompt);
-    return buf.toString();
   }
 
   String _deriveConversationTitle(

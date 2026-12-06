@@ -81,6 +81,89 @@ class _StubRichAiGateway implements RichAiGateway {
   }
 }
 
+class _StubAgentAiGateway implements AgentAiGateway {
+  _StubAgentAiGateway({required this.onCompleteAgentTurn});
+
+  final Future<AiCompletionResult> Function({
+    required List<AiChatTurn> messages,
+    required List<AiToolDefinition> tools,
+    String? toolChoice,
+    AiCancelToken? cancelToken,
+    ValueChanged<String>? onDelta,
+    ValueChanged<String>? onReasoningDelta,
+  })
+  onCompleteAgentTurn;
+
+  @override
+  Future<AiCompletionResult> completeAgentTurn({
+    required List<AiChatTurn> messages,
+    List<AiToolDefinition> tools = const [],
+    String? toolChoice,
+    AiResponseFormat responseFormat = AiResponseFormat.text,
+    int? maxTokens,
+    double temperature = 0.2,
+    AiCancelToken? cancelToken,
+    ValueChanged<String>? onDelta,
+    ValueChanged<String>? onReasoningDelta,
+  }) {
+    return onCompleteAgentTurn(
+      messages: messages,
+      tools: tools,
+      toolChoice: toolChoice,
+      cancelToken: cancelToken,
+      onDelta: onDelta,
+      onReasoningDelta: onReasoningDelta,
+    );
+  }
+
+  @override
+  Future<AiCompletionResult> completeRich({
+    required String systemPrompt,
+    required String userPrompt,
+    List<AiChatTurn> history = const [],
+    List<AiImagePayload> images = const [],
+    AiResponseFormat responseFormat = AiResponseFormat.text,
+    int? maxTokens,
+    double temperature = 0.2,
+    AiCancelToken? cancelToken,
+    ValueChanged<String>? onDelta,
+    ValueChanged<String>? onReasoningDelta,
+  }) {
+    return completeAgentTurn(
+      messages: [
+        AiChatTurn(role: 'system', content: systemPrompt),
+        ...history,
+        AiChatTurn(role: 'user', content: userPrompt, images: images),
+      ],
+      responseFormat: responseFormat,
+      maxTokens: maxTokens,
+      temperature: temperature,
+      cancelToken: cancelToken,
+      onDelta: onDelta,
+      onReasoningDelta: onReasoningDelta,
+    );
+  }
+
+  @override
+  Future<String> complete({
+    required String systemPrompt,
+    required String userPrompt,
+    List<int>? imageBytes,
+    String? imageMimeType,
+    List<AiImagePayload>? extraImages,
+    AiCancelToken? cancelToken,
+    ValueChanged<String>? onDelta,
+  }) async {
+    final res = await completeRich(
+      systemPrompt: systemPrompt,
+      userPrompt: userPrompt,
+      cancelToken: cancelToken,
+      onDelta: onDelta,
+    );
+    return res.content;
+  }
+}
+
 class _LegacyOnlyAiGateway implements AiGateway {
   _LegacyOnlyAiGateway(this.reply);
 
@@ -166,8 +249,8 @@ void main() {
   });
 
   group('SQLite v5 -> v6 migration & lazy table creation', () {
-    test('Schema v6 keeps syncableTables strictly unchanged', () {
-      expect(WorkspaceDatabaseSchema.version, 6);
+    test('Schema v7 keeps syncableTables strictly unchanged', () {
+      expect(WorkspaceDatabaseSchema.version, 7);
       expect(
         WorkspaceDatabaseSchema.syncableTables,
         isNot(contains('ai_chat_conversations')),
@@ -175,6 +258,10 @@ void main() {
       expect(
         WorkspaceDatabaseSchema.syncableTables,
         isNot(contains('ai_chat_messages')),
+      );
+      expect(
+        WorkspaceDatabaseSchema.syncableTables,
+        isNot(contains('ai_chat_compactions')),
       );
       expect(WorkspaceDatabaseSchema.syncableTables.length, 8);
     });
@@ -635,38 +722,60 @@ void main() {
       expect(gatewayInvoked, isTrue);
     });
 
-    test('chat mode sends up to 12 non-errored turns, respects context toggle & supports legacy gateway', () async {
+    test('unified agent harness uses static systemPrompt, filters errored turns, enforces privacy & supports legacy gateway', () async {
       final ctx = await _openV6InMemoryDb();
       addTearDown(ctx.raw.close);
 
-      List<AiChatTurn> capturedHistory = [];
-      String capturedSystemPrompt = '';
+      final capturedCalls = <({List<AiChatTurn> messages, List<String> toolNames})>[];
+      var turnRound = 0;
 
-      final richGateway = _StubRichAiGateway(
-        onCompleteRich: ({
-          required systemPrompt,
-          required userPrompt,
-          required history,
-          required images,
-          required responseFormat,
+      final agentGateway = _StubAgentAiGateway(
+        onCompleteAgentTurn: ({
+          required messages,
+          required tools,
+          toolChoice,
           cancelToken,
           onDelta,
           onReasoningDelta,
         }) async {
-          capturedSystemPrompt = systemPrompt;
-          capturedHistory = history;
-          onReasoningDelta?.call('思考中');
-          onDelta?.call('回答正文');
-          return const AiCompletionResult(
-            content: '回答正文',
-            reasoningContent: '思考中',
-          );
+          capturedCalls.add((
+            messages: messages,
+            toolNames: tools.map((t) => t.name).toList(),
+          ));
+          turnRound++;
+          if (turnRound == 1) {
+            return const AiCompletionResult(
+              content: '',
+              toolCalls: [
+                AiToolCall(
+                  id: 'call_sched_1',
+                  name: 'query_schedule',
+                  argumentsJson: '{"scope":"all"}',
+                ),
+              ],
+            );
+          }
+          if (turnRound == 2) {
+            onReasoningDelta?.call('思考中');
+            onDelta?.call('已查到量子力学');
+            return const AiCompletionResult(
+              content: '已查到量子力学',
+              reasoningContent: '思考中',
+              usage: AiTokenUsage(
+                promptTokens: 200,
+                completionTokens: 40,
+                totalTokens: 240,
+              ),
+            );
+          }
+          onDelta?.call('隐私模式概念总结');
+          return const AiCompletionResult(content: '隐私模式概念总结');
         },
       );
 
       final conv = AiChatConversation(id: 'conv-hist', title: '长对话');
       await ctx.db.upsertAiConversation(conv);
-      // Insert 15 valid messages + 1 errored message
+      // Insert 15 valid messages + 1 errored turn
       for (var i = 0; i < 15; i++) {
         await ctx.db.upsertAiMessage(
           AiChatMessage(
@@ -680,6 +789,15 @@ void main() {
       }
       await ctx.db.upsertAiMessage(
         AiChatMessage(
+          id: 'msg-err-u',
+          conversationId: 'conv-hist',
+          role: 'user',
+          content: '触发失败的问题',
+          createdAt: DateTime(2026, 12, 5, 10, 19),
+        ),
+      );
+      await ctx.db.upsertAiMessage(
+        AiChatMessage(
           id: 'msg-err',
           conversationId: 'conv-hist',
           role: 'assistant',
@@ -689,7 +807,7 @@ void main() {
         ),
       );
 
-      final provider = AiChatProvider(db: ctx.db, gatewayOverride: richGateway);
+      final provider = AiChatProvider(db: ctx.db, gatewayOverride: agentGateway);
       await provider.init();
       await provider.selectConversation('conv-hist');
 
@@ -722,23 +840,43 @@ void main() {
         includeWorkspaceContext: true,
         consentGranted: true,
       );
-      expect(reply?.content, '回答正文');
+      expect(reply?.content, '已查到量子力学');
       expect(reply?.reasoningContent, '思考中');
-      expect(capturedHistory.length, 12);
-      expect(capturedHistory.any((t) => t.content.isEmpty), isFalse);
-      expect(capturedHistory.first.content, '消息 3');
-      expect(capturedSystemPrompt, contains('量子力学'));
-      expect(capturedSystemPrompt, contains('SECRET_DDL_999'));
+      expect(capturedCalls.length, 2);
 
-      // Disable workspace context & verify redaction
+      // System0 is strictly static & never dumps schedule/DDL
+      final sysPrompt1 = capturedCalls[0].messages.first.content;
+      expect(sysPrompt1, isNot(contains('量子力学')));
+      expect(sysPrompt1, isNot(contains('SECRET_DDL_999')));
+      // Errored TurnGroup excluded from derived window
+      expect(
+        capturedCalls[0].messages.any((m) => m.content.contains('触发失败的问题')),
+        isFalse,
+      );
+      expect(
+        capturedCalls[0].toolNames,
+        containsAll(['query_schedule', 'query_tasks', 'query_study_data']),
+      );
+      // Tool result delivered in round 2
+      final toolTurn = capturedCalls[1].messages.lastWhere((m) => m.role == 'tool');
+      expect(toolTurn.content, contains('量子力学'));
+
+      // Disable workspace context -> omits read-only tools & stays static
       await provider.sendMessage(
         promptOverride: '总结概念',
         contextSnapshot: snap,
         includeWorkspaceContext: false,
         consentGranted: true,
       );
-      expect(capturedSystemPrompt, isNot(contains('量子力学')));
-      expect(capturedSystemPrompt, isNot(contains('SECRET_DDL_999')));
+      expect(
+        capturedCalls[2].toolNames,
+        equals(['stage_workspace_plan', 'generate_quizzes']),
+      );
+      expect(capturedCalls[2].messages.first.content, isNot(contains('量子力学')));
+      expect(
+        capturedCalls[2].messages.first.content,
+        isNot(contains('SECRET_DDL_999')),
+      );
 
       // Legacy AiGateway fallback works
       final legacyGw = _LegacyOnlyAiGateway('旧网关回复');
@@ -755,28 +893,50 @@ void main() {
       expect(legacyGw.calls, 1);
     });
 
-    test('plan mode persists AiActionPlan JSON & handles commit/undo status transitions', () async {
+    test('stage_workspace_plan tool persists AiActionPlan JSON & handles commit/undo status transitions', () async {
       final ctx = await _openV6InMemoryDb();
       addTearDown(ctx.raw.close);
 
-      final gw = _LegacyOnlyAiGateway(
-        jsonEncode({
-          'workflowKind': 'notice_schedule_ddl',
-          'summary': '提取 1 条作业 DDL',
-          'taskEvents': [
-            {
-              'subjectName': '高等数学',
-              'kind': 'ddl',
-              'title': '高数第三章习题',
-              'dueAt': '2026-09-25 23:59',
-            },
-          ],
-        }),
+      var round = 0;
+      final gw = _StubAgentAiGateway(
+        onCompleteAgentTurn: ({
+          required messages,
+          required tools,
+          toolChoice,
+          cancelToken,
+          onDelta,
+          onReasoningDelta,
+        }) async {
+          round++;
+          if (round == 1) {
+            return AiCompletionResult(
+              content: '',
+              toolCalls: [
+                AiToolCall(
+                  id: 'call_stage_1',
+                  name: 'stage_workspace_plan',
+                  argumentsJson: jsonEncode({
+                    'workflowKind': 'notice_schedule_ddl',
+                    'summary': '提取 1 条作业 DDL',
+                    'taskEvents': [
+                      {
+                        'subjectName': '高等数学',
+                        'kind': 'ddl',
+                        'title': '高数第三章习题',
+                        'dueAt': '2026-09-25 23:59',
+                      },
+                    ],
+                  }),
+                ),
+              ],
+            );
+          }
+          return const AiCompletionResult(content: '已为您整理高数第三章习题 DDL，请审阅确认。');
+        },
       );
 
       final provider = AiChatProvider(db: ctx.db, gatewayOverride: gw);
       await provider.init();
-      provider.setPlanMode(true);
 
       final assistantMsg = await provider.sendMessage(
         promptOverride: '周五前交高数第三章习题',
@@ -802,13 +962,13 @@ void main() {
         AiChatCommitStatus.undone,
       );
 
-      // Re-read from DB to confirm persistence
+      // Re-read from DB to confirm persistence via updateAiMessagePlanState
       final fromDb = await ctx.db.listAiMessages(provider.activeConversationId!);
       expect(fromDb.last.commitStatus, AiChatCommitStatus.undone);
       expect(fromDb.last.plan?.taskEvents.first.event.title, '高数第三章习题');
     });
 
-    test('attachment cache supports retry/forceChatMode in session and fails gracefully post-restart', () async {
+    test('attachment cache supports whole-TurnGroup retry in session and fails gracefully post-restart', () async {
       final ctx = await _openV6InMemoryDb();
       addTearDown(ctx.raw.close);
 
@@ -818,13 +978,11 @@ void main() {
       );
 
       var callCount = 0;
-      final gw = _StubRichAiGateway(
-        onCompleteRich: ({
-          required systemPrompt,
-          required userPrompt,
-          required history,
-          required images,
-          required responseFormat,
+      final gw = _StubAgentAiGateway(
+        onCompleteAgentTurn: ({
+          required messages,
+          required tools,
+          toolChoice,
           cancelToken,
           onDelta,
           onReasoningDelta,
@@ -832,28 +990,38 @@ void main() {
           callCount++;
           if (callCount == 1) {
             return AiCompletionResult(
-              content: jsonEncode({
-                'workflowKind': 'notice_schedule_ddl',
-                'summary': '识别 1 条离散数学作业',
-                'taskEvents': [
-                  {
-                    'subjectName': '离散数学',
-                    'kind': 'ddl',
-                    'title': '图论作业',
-                    'dueAt': '2026-10-10 23:59',
-                  },
-                ],
-              }),
+              content: '',
+              toolCalls: [
+                AiToolCall(
+                  id: 'call_att_stage',
+                  name: 'stage_workspace_plan',
+                  argumentsJson: jsonEncode({
+                    'workflowKind': 'notice_schedule_ddl',
+                    'summary': '识别 1 条离散数学作业',
+                    'taskEvents': [
+                      {
+                        'subjectName': '离散数学',
+                        'kind': 'ddl',
+                        'title': '图论作业',
+                        'dueAt': '2026-10-10 23:59',
+                      },
+                    ],
+                  }),
+                ),
+              ],
             );
           }
-          expect(userPrompt, contains('第5周交图论作业'));
-          return const AiCompletionResult(content: '纯对话总结：第5周交图论作业');
+          if (callCount == 2) {
+            return const AiCompletionResult(content: '已暂存图论作业');
+          }
+          final userMsgContent = messages.lastWhere((m) => m.role == 'user').content;
+          expect(userMsgContent, contains('第5周交图论作业'));
+          return const AiCompletionResult(content: '重试总结：第5周交图论作业');
         },
       );
 
       final provider = AiChatProvider(db: ctx.db, gatewayOverride: gw);
       await provider.init();
-      provider.setPlanMode(true);
       provider.addDraftAttachments([att]);
       provider.setDraftPrompt('帮我处理附件');
 
@@ -866,15 +1034,22 @@ void main() {
       final userMsg = provider.activeMessages.firstWhere((m) => m.isUser);
       expect(provider.hasCachedAttachments(userMsg.id), isTrue);
 
-      // Active-session retry switching plan -> chat mode reuses cached attachment
+      // Active-session retry archives the entire previous tool tail and reuses cached attachment
       final retried = await provider.retryMessage(
         planMsg!.id,
-        forceChatMode: true,
         contextSnapshot: _sampleContext(),
         consentGranted: true,
       );
       expect(retried?.mode, AiChatMessageMode.chat);
-      expect(retried?.content, '纯对话总结：第5周交图论作业');
+      expect(retried?.content, '重试总结：第5周交图论作业');
+
+      final allMsgs = await ctx.db.listAiMessages(
+        provider.activeConversationId!,
+        includeArchived: true,
+      );
+      // Old tool_call + tool_result + assistant reply (3 records) are soft-archived
+      expect(allMsgs.where((m) => m.isArchived).length, 3);
+      expect(provider.activeMessages.map((m) => m.id), [userMsg.id, retried!.id]);
 
       // Simulate app restart (new AiChatProvider without in-memory attachment cache)
       final restarted = AiChatProvider(db: ctx.db, gatewayOverride: gw);
@@ -884,7 +1059,6 @@ void main() {
 
       final blockedRetry = await restarted.retryMessage(
         userMsg.id,
-        forceChatMode: true,
         consentGranted: true,
       );
       expect(blockedRetry, isNull);
@@ -1093,6 +1267,408 @@ void main() {
       expect(gatewayCalls, 0);
       expect(provider.activeConversationId, 'conv-existing');
       expect(provider.activeMessages.map((m) => m.id), ['existing-u1']);
+    });
+  });
+
+  group('SQLite v7 Append-Only Ledger, Migration, Archive & Compactions', () {
+    Future<Database> openV6OnlyRawDb() async {
+      return databaseFactoryFfi.openDatabase(
+        inMemoryDatabasePath,
+        options: OpenDatabaseOptions(
+          version: 6,
+          singleInstance: false,
+          onConfigure: DatabaseService.onConfigure,
+          onCreate: (db, _) async {
+            await WorkspaceDatabaseSchema.createV5Tables(db);
+            await WorkspaceDatabaseSchema.seedDefaultWorkspace(db);
+            await db.execute('''
+              CREATE TABLE IF NOT EXISTS ai_chat_conversations (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                semester_id TEXT,
+                is_pinned INTEGER NOT NULL DEFAULT 0,
+                last_message_preview TEXT NOT NULL DEFAULT '',
+                message_count INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+              )
+            ''');
+            await db.execute('''
+              CREATE TABLE IF NOT EXISTS ai_chat_messages (
+                id TEXT PRIMARY KEY,
+                conversation_id TEXT NOT NULL,
+                role TEXT NOT NULL,
+                mode TEXT NOT NULL DEFAULT 'chat',
+                content TEXT NOT NULL DEFAULT '',
+                reasoning_content TEXT NOT NULL DEFAULT '',
+                attachments_json TEXT NOT NULL DEFAULT '[]',
+                plan_json TEXT,
+                commit_status TEXT NOT NULL DEFAULT 'none',
+                workflow_kind TEXT,
+                error_message TEXT,
+                error_detail TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                FOREIGN KEY (conversation_id) REFERENCES ai_chat_conversations(id) ON DELETE CASCADE
+              )
+            ''');
+          },
+        ),
+      );
+    }
+
+    test('v6 -> v7 onUpgrade migrates schema and backfills monotonic seq per conversation', () async {
+      final raw = await openV6OnlyRawDb();
+      addTearDown(raw.close);
+
+      await raw.insert('ai_chat_conversations', {
+        'id': 'conv-v6-a',
+        'title': '旧版会话A',
+        'created_at': '2026-12-01T10:00:00.000Z',
+        'updated_at': '2026-12-01T10:05:00.000Z',
+      });
+      await raw.insert('ai_chat_conversations', {
+        'id': 'conv-v6-b',
+        'title': '旧版会话B',
+        'created_at': '2026-12-01T11:00:00.000Z',
+        'updated_at': '2026-12-01T11:05:00.000Z',
+      });
+
+      await raw.insert('ai_chat_messages', {
+        'id': 'a-m2',
+        'conversation_id': 'conv-v6-a',
+        'role': 'assistant',
+        'content': '第二条',
+        'created_at': '2026-12-01T10:02:00.000Z',
+        'updated_at': '2026-12-01T10:02:00.000Z',
+      });
+      await raw.insert('ai_chat_messages', {
+        'id': 'a-m1',
+        'conversation_id': 'conv-v6-a',
+        'role': 'user',
+        'content': '第一条',
+        'created_at': '2026-12-01T10:01:00.000Z',
+        'updated_at': '2026-12-01T10:01:00.000Z',
+      });
+      await raw.insert('ai_chat_messages', {
+        'id': 'b-m1',
+        'conversation_id': 'conv-v6-b',
+        'role': 'user',
+        'content': 'B1',
+        'created_at': '2026-12-01T11:01:00.000Z',
+        'updated_at': '2026-12-01T11:01:00.000Z',
+      });
+
+      await DatabaseService.onUpgrade(raw, 6, 7);
+      final svc = DatabaseService.withDatabase(raw);
+
+      final msgsA = await svc.listAiMessages('conv-v6-a');
+      expect(msgsA.map((m) => m.id), ['a-m1', 'a-m2']);
+      expect(msgsA.map((m) => m.seq), [1, 2]);
+      expect(msgsA.every((m) => !m.isArchived), isTrue);
+      expect(msgsA.every((m) => m.entryType == AiMessageEntryType.message), isTrue);
+
+      final msgsB = await svc.listAiMessages('conv-v6-b');
+      expect(msgsB.map((m) => m.id), ['b-m1']);
+      expect(msgsB.map((m) => m.seq), [1]);
+
+      // Appending a new message gets seq = 3 for conv-v6-a
+      final appended = await svc.upsertAiMessage(
+        AiChatMessage(
+          id: 'a-m3',
+          conversationId: 'conv-v6-a',
+          role: 'user',
+          content: '第三条',
+        ),
+      );
+      expect(appended.seq, 3);
+    });
+
+    test('lazy ensureAiChatTables idempotently upgrades injected v6-only DB', () async {
+      final raw = await openV6OnlyRawDb();
+      addTearDown(raw.close);
+
+      await raw.insert('ai_chat_conversations', {
+        'id': 'conv-lazy-v6',
+        'title': '未跑onUpgrade的v6库',
+        'created_at': '2026-12-01T10:00:00.000Z',
+        'updated_at': '2026-12-01T10:01:00.000Z',
+      });
+      await raw.insert('ai_chat_messages', {
+        'id': 'm-lazy-v6',
+        'conversation_id': 'conv-lazy-v6',
+        'role': 'user',
+        'content': '存量消息',
+        'created_at': '2026-12-01T10:01:00.000Z',
+        'updated_at': '2026-12-01T10:01:00.000Z',
+      });
+
+      final svc = DatabaseService.withDatabase(raw);
+      final msgs = await svc.listAiMessages('conv-lazy-v6');
+      expect(msgs.length, 1);
+      expect(msgs.first.seq, 1);
+    });
+
+    test('upsertAiMessage assigns monotonic seq, preserves existing seq, and limit returns newest chronological messages', () async {
+      final ctx = await _openV6InMemoryDb();
+      addTearDown(ctx.raw.close);
+      final db = ctx.db;
+
+      await db.upsertAiConversation(
+        AiChatConversation(id: 'c-seq', title: '序号测试'),
+      );
+
+      final m1 = await db.upsertAiMessage(
+        AiChatMessage(id: 'm1', conversationId: 'c-seq', role: 'user', content: '一'),
+      );
+      final m2 = await db.upsertAiMessage(
+        AiChatMessage(id: 'm2', conversationId: 'c-seq', role: 'assistant', content: '二'),
+      );
+      final m3 = await db.upsertAiMessage(
+        AiChatMessage(id: 'm3', conversationId: 'c-seq', role: 'user', content: '三'),
+      );
+
+      expect([m1.seq, m2.seq, m3.seq], [1, 2, 3]);
+
+      // Updating existing message preserves original seq even if caller passes seq=0
+      final m2Updated = await db.upsertAiMessage(
+        m2.copyWith(content: '二(更新)', seq: 0),
+      );
+      expect(m2Updated.seq, 2);
+
+      // limit returns newest N in ASC chronological order
+      final newestTwo = await db.listAiMessages('c-seq', limit: 2);
+      expect(newestTwo.map((m) => m.id), ['m2', 'm3']);
+      expect(newestTwo.map((m) => m.content), ['二(更新)', '三']);
+    });
+
+    test('archiveTurnTail archives non-user tail up to next active user, updateAiMessagePlanState preserves seq/content, and meta/search filter tool_call/tool_result/archived', () async {
+      final ctx = await _openV6InMemoryDb();
+      addTearDown(ctx.raw.close);
+      final db = ctx.db;
+
+      await db.upsertAiConversation(
+        AiChatConversation(id: 'c-arch', title: '归档与过滤测试'),
+      );
+
+      final u1 = await db.upsertAiMessage(
+        AiChatMessage(
+          id: 'u1',
+          conversationId: 'c-arch',
+          role: 'user',
+          content: '查一下高数课表',
+          createdAt: DateTime(2026, 12, 6, 10, 0),
+        ),
+      );
+      await db.upsertAiMessage(
+        AiChatMessage(
+          id: 'tc1',
+          conversationId: 'c-arch',
+          role: 'assistant',
+          entryType: AiMessageEntryType.toolCall,
+          content: 'SECRET_TOOL_CALL_INTERNAL',
+          toolCalls: const [
+            AiToolCall(id: 'call_1', name: 'query_schedule', argumentsJson: '{"scope":"week"}'),
+          ],
+          createdAt: DateTime(2026, 12, 6, 10, 1),
+        ),
+      );
+      await db.upsertAiMessage(
+        AiChatMessage(
+          id: 'tr1',
+          conversationId: 'c-arch',
+          role: 'tool',
+          entryType: AiMessageEntryType.toolResult,
+          toolCallId: 'call_1',
+          toolName: 'query_schedule',
+          content: 'SECRET_TOOL_RESULT_JSON',
+          createdAt: DateTime(2026, 12, 6, 10, 2),
+        ),
+      );
+      final a1 = await db.upsertAiMessage(
+        AiChatMessage(
+          id: 'a1',
+          conversationId: 'c-arch',
+          role: 'assistant',
+          content: 'ARCHIVED_REPLY_CONTENT',
+          createdAt: DateTime(2026, 12, 6, 10, 3),
+        ),
+      );
+
+      final u2 = await db.upsertAiMessage(
+        AiChatMessage(
+          id: 'u2',
+          conversationId: 'c-arch',
+          role: 'user',
+          content: '第二轮提问',
+          createdAt: DateTime(2026, 12, 6, 10, 4),
+        ),
+      );
+      final a2 = await db.upsertAiMessage(
+        AiChatMessage(
+          id: 'a2',
+          conversationId: 'c-arch',
+          role: 'assistant',
+          content: '第二轮最终回答',
+          commitStatus: AiChatCommitStatus.pending,
+          plan: AiActionPlan(
+            workflowKind: AiWorkflowKind.general,
+            summary: '待确认计划',
+            activeSemesterId: defaultSetId,
+            activeSemesterName: '默认',
+          ),
+          createdAt: DateTime(2026, 12, 6, 10, 5),
+        ),
+      );
+
+      // Meta & search must ignore tool_call & tool_result
+      var conv = (await db.listAiConversations()).single;
+      expect(conv.messageCount, 4); // u1, a1, u2, a2 only
+      expect(conv.lastMessagePreview, '第二轮最终回答');
+      expect(await db.searchAiConversations('SECRET_TOOL_CALL_INTERNAL'), isEmpty);
+      expect(await db.searchAiConversations('SECRET_TOOL_RESULT_JSON'), isEmpty);
+
+      // Set lastUsageSeq inside Turn 1 tail -> archiveTurnTail must reset stale usage
+      await db.updateAiConversationUsage(
+        'c-arch',
+        lastPromptTokens: 900,
+        lastTotalTokens: 1000,
+        lastUsageSeq: a1.seq,
+      );
+
+      // Archive Turn 1 tail -> archives tc1, tr1, a1 (keeps u1 and Turn 2!)
+      final archivedCount = await db.archiveTurnTail('c-arch', userSeq: u1.seq);
+      expect(archivedCount, 3);
+
+      conv = (await db.listAiConversations()).single;
+      expect(conv.lastPromptTokens, 0);
+      expect(conv.lastTotalTokens, 0);
+      expect(conv.lastUsageSeq, 0);
+
+      final active = await db.listAiMessages('c-arch');
+      expect(active.map((m) => m.id), [u1.id, u2.id, a2.id]);
+
+      final all = await db.listAiMessages('c-arch', includeArchived: true);
+      expect(all.length, 6);
+      expect(
+        all.where((m) => m.isArchived).map((m) => m.id).toSet(),
+        {'tc1', 'tr1', a1.id},
+      );
+
+      conv = (await db.listAiConversations()).single;
+      expect(conv.messageCount, 3); // u1, u2, a2
+      expect(await db.searchAiConversations('ARCHIVED_REPLY_CONTENT'), isEmpty);
+
+      // updateAiMessagePlanState updates plan/status in-place without changing seq or content
+      await db.updateAiMessagePlanState(
+        a2.id,
+        commitStatus: AiChatCommitStatus.committed,
+        plan: AiActionPlan(
+          workflowKind: AiWorkflowKind.general,
+          summary: '已修订计划',
+          activeSemesterId: defaultSetId,
+          activeSemesterName: '默认',
+        ),
+      );
+      final updatedA2 = (await db.listAiMessages('c-arch')).last;
+      expect(updatedA2.seq, a2.seq);
+      expect(updatedA2.content, '第二轮最终回答');
+      expect(updatedA2.commitStatus, AiChatCommitStatus.committed);
+      expect(updatedA2.plan?.summary, '已修订计划');
+    });
+
+    test('manages ai_chat_compactions, conversation usage, monotonic guard, and cascade delete', () async {
+      final ctx = await _openV6InMemoryDb();
+      addTearDown(ctx.raw.close);
+      final db = ctx.db;
+
+      await db.upsertAiConversation(
+        AiChatConversation(id: 'c-cmp', title: '压缩测试'),
+      );
+      await db.updateAiConversationUsage(
+        'c-cmp',
+        lastPromptTokens: 12000,
+        lastTotalTokens: 12500,
+        lastUsageSeq: 10,
+        contextWindowLimit: 32000,
+      );
+
+      var conv = (await db.listAiConversations()).single;
+      expect(conv.lastPromptTokens, 12000);
+      expect(conv.lastTotalTokens, 12500);
+      expect(conv.lastUsageSeq, 10);
+      expect(conv.contextWindowLimit, 32000);
+
+      final c1 = await db.insertAiCompaction(
+        AiChatCompaction(
+          id: 'cmp-1',
+          conversationId: 'c-cmp',
+          summary: '阶段一摘要',
+          compactedThroughSeq: 4,
+          sourceMessageCount: 4,
+          summaryTokens: 120,
+        ),
+      );
+      expect(c1, isNotNull);
+
+      // insertAiCompaction resets stale pre-compaction usage fields even when lastUsageSeq > compactedThroughSeq
+      conv = (await db.listAiConversations()).single;
+      expect(conv.latestCompactionSeq, 4);
+      expect(conv.lastPromptTokens, 0);
+      expect(conv.lastTotalTokens, 0);
+      expect(conv.lastUsageSeq, 0);
+
+      // Stale compaction (<= latest_compaction_seq) is rejected
+      final stale = await db.insertAiCompaction(
+        AiChatCompaction(
+          id: 'cmp-stale',
+          conversationId: 'c-cmp',
+          summary: '过时摘要',
+          compactedThroughSeq: 4,
+        ),
+      );
+      expect(stale, isNull);
+
+      // Missing conversation is rejected
+      final missing = await db.insertAiCompaction(
+        AiChatCompaction(
+          id: 'cmp-missing',
+          conversationId: 'does-not-exist',
+          summary: '孤立摘要',
+          compactedThroughSeq: 2,
+        ),
+      );
+      expect(missing, isNull);
+
+      final c2 = await db.insertAiCompaction(
+        AiChatCompaction(
+          id: 'cmp-2',
+          conversationId: 'c-cmp',
+          summary: '阶段二摘要',
+          compactedThroughSeq: 8,
+          sourceMessageCount: 4,
+          summaryTokens: 180,
+        ),
+      );
+      expect(c2, isNotNull);
+
+      conv = (await db.listAiConversations()).single;
+      expect(conv.latestCompactionSeq, 8);
+      expect((await db.getLatestAiCompaction('c-cmp'))?.id, 'cmp-2');
+      expect(
+        (await db.listAiCompactions('c-cmp')).map((c) => c.id),
+        ['cmp-1', 'cmp-2'],
+      );
+
+      // Deleting conversation cascades to ai_chat_compactions
+      await db.deleteAiConversation('c-cmp');
+      expect(await db.listAiCompactions('c-cmp'), isEmpty);
+      final rawCompactions = await ctx.raw.query(
+        'ai_chat_compactions',
+        where: 'conversation_id = ?',
+        whereArgs: ['c-cmp'],
+      );
+      expect(rawCompactions, isEmpty);
     });
   });
 }

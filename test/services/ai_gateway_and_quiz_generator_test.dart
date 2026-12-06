@@ -604,6 +604,549 @@ def f():
     );
   });
 
+  group('UnifiedAiGateway AgentAiGateway (M1)', () {
+    const sampleTool = AiToolDefinition(
+      name: 'query_schedule',
+      description: '查询课表',
+      parameters: {
+        'type': 'object',
+        'properties': {
+          'scope': {'type': 'string'},
+        },
+        'required': ['scope'],
+      },
+    );
+
+    test('AiToolCall toJson, fromJson and strict tryDecodeArguments', () {
+      final flat = AiToolCall.fromJson(const {
+        'id': 'call_1',
+        'name': 'query_schedule',
+        'arguments': '{"scope":"week"}',
+      });
+      expect(flat.id, 'call_1');
+      expect(flat.name, 'query_schedule');
+      expect(flat.tryDecodeArguments(), {'scope': 'week'});
+      expect(flat.toJson(), {
+        'id': 'call_1',
+        'name': 'query_schedule',
+        'arguments': '{"scope":"week"}',
+      });
+
+      final nested = AiToolCall.fromJson(const {
+        'id': 'call_2',
+        'type': 'function',
+        'function': {
+          'name': 'query_tasks',
+          'arguments': '{"scope":"upcoming"}',
+        },
+      });
+      expect(nested.name, 'query_tasks');
+      expect(nested.tryDecodeArguments(), {'scope': 'upcoming'});
+
+      // Truncated / non-Map JSON must strictly return null (never {})
+      expect(
+        const AiToolCall(
+          id: 'c1',
+          name: 't',
+          argumentsJson: '{"scope":',
+        ).tryDecodeArguments(),
+        isNull,
+      );
+      expect(
+        const AiToolCall(
+          id: 'c2',
+          name: 't',
+          argumentsJson: '[1, 2, 3]',
+        ).tryDecodeArguments(),
+        isNull,
+      );
+      expect(
+        const AiToolCall(
+          id: 'c3',
+          name: 't',
+          argumentsJson: '"just a string"',
+        ).tryDecodeArguments(),
+        isNull,
+      );
+    });
+
+    test(
+      'BYOK completeAgentTurn maps messages directly without duplicating userPrompt and injects tools',
+      () async {
+        late Map<String, dynamic> capturedBody;
+        final client = MockClient((request) async {
+          capturedBody = jsonDecode(request.body) as Map<String, dynamic>;
+          return http.Response.bytes(
+            utf8.encode(
+              jsonEncode({
+                'choices': [
+                  {
+                    'finish_reason': 'stop',
+                    'message': {'content': '本周共 3 节课'},
+                  },
+                ],
+                'usage': {
+                  'prompt_tokens': 500,
+                  'completion_tokens': 25,
+                  'total_tokens': 525,
+                  'prompt_tokens_details': {'cached_tokens': 300},
+                },
+              }),
+            ),
+            200,
+          );
+        });
+
+        final gateway = UnifiedAiGateway(
+          config: const AiGatewayConfig(
+            routeMode: AiRouteMode.customApiKey,
+            apiUrl: 'https://api.deepseek.com',
+            apiKey: 'sk-test-agent',
+            modelName: 'deepseek-chat',
+          ),
+          client: client,
+        );
+
+        final res = await gateway.completeAgentTurn(
+          messages: const [
+            AiChatTurn(role: 'system', content: 'fixed system prompt'),
+            AiChatTurn(
+              role: 'user',
+              content: '查下本周课表',
+              images: [AiImagePayload(bytes: [1, 2, 3], mimeType: 'image/png')],
+            ),
+            AiChatTurn(
+              role: 'assistant',
+              content: '',
+              toolCalls: [
+                AiToolCall(
+                  id: 'call_1',
+                  name: 'query_schedule',
+                  argumentsJson: '{"scope":"week"}',
+                ),
+              ],
+            ),
+            AiChatTurn(
+              role: 'tool',
+              toolCallId: 'call_1',
+              name: 'query_schedule',
+              content: '{"courses":[]}',
+            ),
+          ],
+          tools: const [sampleTool],
+          toolChoice: 'none',
+        );
+
+        final msgs = capturedBody['messages'] as List<dynamic>;
+        expect(msgs.length, 4);
+        expect((msgs[0] as Map)['role'], 'system');
+        expect((msgs[1] as Map)['content'], isA<List>());
+        expect((msgs[2] as Map)['role'], 'assistant');
+        expect((msgs[2] as Map)['content'], isNull);
+        expect(((msgs[2] as Map)['tool_calls'] as List).length, 1);
+        expect((msgs[3] as Map)['role'], 'tool');
+        expect((msgs[3] as Map)['tool_call_id'], 'call_1');
+        expect((capturedBody['tools'] as List).length, 1);
+        expect(capturedBody['tool_choice'], 'none');
+
+        expect(res.content, '本周共 3 节课');
+        expect(res.usage?.totalTokens, 525);
+        expect(res.usage?.promptCacheHitTokens, 300);
+        expect(res.usage?.promptCacheMissTokens, 200);
+      },
+    );
+
+    test(
+      'BYOK SSE stream assembles split, out-of-order, missing-index, colliding and fallback tool_calls, and captures trailing usage after finish_reason',
+      () async {
+        late Map<String, dynamic> capturedBody;
+        final sseBody = [
+          // index 1 arrives before index 0
+          'data: {"choices":[{"delta":{"tool_calls":[{"index":1,"id":"call_b","function":{"name":"query_tasks","arguments":"{\\"scope\\":"}}]}}]}\n',
+          // missing index -> defaults to 0, missing id -> fallback call_fallback_0 on slot 0? Let's test explicit index 0 with id then collision!
+          'data: {"choices":[{"delta":{"tool_calls":[{"id":"call_a","function":{"name":"query_schedule","arguments":"{\\"scope\\":"}}]}}]}\n',
+          // follow-up chunk on index 1 omits id & name (must preserve first non-empty!)
+          'data: {"choices":[{"delta":{"tool_calls":[{"index":1,"id":"","function":{"name":"","arguments":"\\"upcoming\\"}"}}]}}]}\n',
+          // follow-up chunk on index 0 completes args
+          'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\\"week\\"}"}}]}}]}\n',
+          // collision on index 0 with a DIFFERENT non-empty id & empty id fallback on index 3
+          'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_c","function":{"name":"query_study_data","arguments":"{\\"dataType\\":\\"summary\\"}"}},{"index":3,"function":{"name":"no_id_tool","arguments":""}}]}}]}\n',
+          // finish_reason arrives BEFORE trailing usage frame!
+          'data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}\n',
+          // trailing usage chunk with choices: []
+          'data: {"choices":[],"usage":{"prompt_tokens":800,"completion_tokens":60,"total_tokens":860,"prompt_cache_hit_tokens":512,"prompt_cache_miss_tokens":288}}\n',
+          'data: [DONE]\n',
+        ].join('\n');
+
+        final client = MockClient.streaming((request, bodyStream) async {
+          final bodyText = await bodyStream.bytesToString();
+          capturedBody = jsonDecode(bodyText) as Map<String, dynamic>;
+          return http.StreamedResponse(
+            Stream.value(utf8.encode(sseBody)),
+            200,
+            headers: {'content-type': 'text/event-stream; charset=utf-8'},
+          );
+        });
+
+        final gateway = UnifiedAiGateway(
+          config: const AiGatewayConfig(
+            routeMode: AiRouteMode.customApiKey,
+            apiUrl: 'https://api.deepseek.com',
+            apiKey: 'sk-test-agent',
+            modelName: 'deepseek-chat',
+          ),
+          client: client,
+        );
+
+        final deltas = <String>[];
+        final res = await gateway.completeAgentTurn(
+          messages: const [AiChatTurn(role: 'user', content: '帮我查一下')],
+          tools: const [sampleTool],
+          onDelta: deltas.add,
+        );
+
+        expect(capturedBody['stream'], isTrue);
+        expect(capturedBody['stream_options'], {'include_usage': true});
+        expect(capturedBody['tool_choice'], 'auto');
+
+        // Empty content allowed when toolCalls is non-empty, and onDelta('') is skipped
+        expect(res.content, isEmpty);
+        expect(deltas, isEmpty);
+        expect(res.finishReason, 'tool_calls');
+
+        // Sorted numerically: 0 (call_a), 1 (call_b), 2 (collision call_c), 3 (call_fallback_3)
+        expect(res.toolCalls.length, 4);
+        expect(res.toolCalls[0].id, 'call_a');
+        expect(res.toolCalls[0].name, 'query_schedule');
+        expect(res.toolCalls[0].argumentsJson, '{"scope":"week"}');
+
+        expect(res.toolCalls[1].id, 'call_b');
+        expect(res.toolCalls[1].name, 'query_tasks');
+        expect(res.toolCalls[1].argumentsJson, '{"scope":"upcoming"}');
+
+        expect(res.toolCalls[2].id, 'call_c');
+        expect(res.toolCalls[2].name, 'query_study_data');
+        expect(res.toolCalls[2].argumentsJson, '{"dataType":"summary"}');
+
+        expect(res.toolCalls[3].id, 'call_fallback_3');
+        expect(res.toolCalls[3].name, 'no_id_tool');
+        expect(res.toolCalls[3].argumentsJson, '{}');
+
+        expect(res.usage?.promptTokens, 800);
+        expect(res.usage?.completionTokens, 60);
+        expect(res.usage?.totalTokens, 860);
+        expect(res.usage?.promptCacheHitTokens, 512);
+        expect(res.usage?.promptCacheMissTokens, 288);
+      },
+    );
+
+    test(
+      'BYOK completeAgentTurn falls back independently on stream_options and response_format only when !hasEmittedAnyOutput',
+      () async {
+        final sentBodies = <Map<String, dynamic>>[];
+        var attempt = 0;
+        final client = MockClient.streaming((request, bodyStream) async {
+          attempt++;
+          final bodyText = await bodyStream.bytesToString();
+          sentBodies.add(jsonDecode(bodyText) as Map<String, dynamic>);
+
+          if (attempt == 1) {
+            return http.StreamedResponse(
+              Stream.value(
+                utf8.encode(
+                  jsonEncode({
+                    'error': {
+                      'message': 'Unsupported parameter: stream_options include_usage',
+                    },
+                  }),
+                ),
+              ),
+              400,
+              headers: {'content-type': 'application/json'},
+            );
+          }
+          if (attempt == 2) {
+            // Pre-output SSE stream error mentioning response_format
+            return http.StreamedResponse(
+              Stream.value(
+                utf8.encode(
+                  'data: {"error":{"message":"json_object response_format not supported"}}\n',
+                ),
+              ),
+              200,
+              headers: {'content-type': 'text/event-stream'},
+            );
+          }
+          return http.StreamedResponse(
+            Stream.value(
+              utf8.encode(
+                'data: {"choices":[{"delta":{"content":"{\\"ok\\":true}"},"finish_reason":"stop"}]}\ndata: [DONE]\n',
+              ),
+            ),
+            200,
+            headers: {'content-type': 'text/event-stream'},
+          );
+        });
+
+        final gateway = UnifiedAiGateway(
+          config: const AiGatewayConfig(
+            routeMode: AiRouteMode.customApiKey,
+            apiUrl: 'https://api.deepseek.com',
+            apiKey: 'sk-test-agent',
+            modelName: 'deepseek-chat',
+          ),
+          client: client,
+        );
+
+        final res = await gateway.completeAgentTurn(
+          messages: const [AiChatTurn(role: 'user', content: 'hi')],
+          responseFormat: AiResponseFormat.jsonObject,
+          onDelta: (_) {},
+        );
+
+        expect(attempt, 3);
+        expect(sentBodies[0].containsKey('stream_options'), isTrue);
+        expect(sentBodies[0].containsKey('response_format'), isTrue);
+        expect(sentBodies[1].containsKey('stream_options'), isFalse);
+        expect(sentBodies[1].containsKey('response_format'), isTrue);
+        expect(sentBodies[2].containsKey('stream_options'), isFalse);
+        expect(sentBodies[2].containsKey('response_format'), isFalse);
+        expect(res.content, '{"ok":true}');
+
+        // Now verify it does NOT retry if output (e.g. toolCalls or content) was already emitted!
+        var midStreamAttempts = 0;
+        final noRetryClient = MockClient.streaming((request, bodyStream) async {
+          midStreamAttempts++;
+          return http.StreamedResponse(
+            Stream.value(
+              utf8.encode(
+                'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"query_schedule","arguments":"{"}}]}}]}\n'
+                'data: {"error":{"message":"response_format failed mid-stream"}}\n',
+              ),
+            ),
+            200,
+            headers: {'content-type': 'text/event-stream'},
+          );
+        });
+
+        final noRetryGateway = UnifiedAiGateway(
+          config: const AiGatewayConfig(
+            routeMode: AiRouteMode.customApiKey,
+            apiUrl: 'https://api.deepseek.com',
+            apiKey: 'sk-test-agent',
+            modelName: 'deepseek-chat',
+          ),
+          client: noRetryClient,
+        );
+
+        await expectLater(
+          () => noRetryGateway.completeAgentTurn(
+            messages: const [AiChatTurn(role: 'user', content: 'hi')],
+            responseFormat: AiResponseFormat.jsonObject,
+            onDelta: (_) {},
+          ),
+          throwsA(isA<AiGatewayException>()),
+        );
+        expect(midStreamAttempts, 1);
+      },
+    );
+
+    test(
+      'BYOK non-SSE JSON fallback parses toolCalls and usage and skips empty onDelta',
+      () async {
+        final client = MockClient.streaming((request, bodyStream) async {
+          return http.StreamedResponse(
+            Stream.value(
+              utf8.encode(
+                jsonEncode({
+                  'choices': [
+                    {
+                      'finish_reason': 'tool_calls',
+                      'message': {
+                        'content': null,
+                        'reasoning_content': '需要查待办',
+                        'tool_calls': [
+                          {
+                            'id': 'call_99',
+                            'type': 'function',
+                            'function': {
+                              'name': 'query_tasks',
+                              'arguments': '{"scope":"upcoming"}',
+                            },
+                          },
+                        ],
+                      },
+                    },
+                  ],
+                  'usage': {
+                    'prompt_tokens': 100,
+                    'completion_tokens': 20,
+                    'total_tokens': 120,
+                  },
+                }),
+              ),
+            ),
+            200,
+            headers: {'content-type': 'application/json; charset=utf-8'},
+          );
+        });
+
+        final gateway = UnifiedAiGateway(
+          config: const AiGatewayConfig(
+            routeMode: AiRouteMode.customApiKey,
+            apiUrl: 'https://api.deepseek.com',
+            apiKey: 'sk-test-agent',
+            modelName: 'deepseek-chat',
+          ),
+          client: client,
+        );
+
+        final deltas = <String>[];
+        final reasoning = <String>[];
+        final res = await gateway.completeAgentTurn(
+          messages: const [AiChatTurn(role: 'user', content: '查待办')],
+          tools: const [sampleTool],
+          onDelta: deltas.add,
+          onReasoningDelta: reasoning.add,
+        );
+
+        expect(deltas, isEmpty);
+        expect(reasoning, ['需要查待办']);
+        expect(res.content, isEmpty);
+        expect(res.toolCalls.length, 1);
+        expect(res.toolCalls.first.id, 'call_99');
+        expect(res.usage?.totalTokens, 120);
+      },
+    );
+
+    test(
+      'ServerManaged completeAgentTurn sends unique requestId, v2 payload and parses toolCalls, usage & quota',
+      () async {
+        final capturedBodies = <Map<String, dynamic>>[];
+        var callIndex = 0;
+        final client = MockClient((request) async {
+          capturedBodies.add(jsonDecode(request.body) as Map<String, dynamic>);
+          callIndex++;
+          if (callIndex == 1) {
+            return http.Response.bytes(
+              utf8.encode(
+                jsonEncode({
+                  'content': '',
+                  'reasoningContent': '先查询课表',
+                  'toolCalls': [
+                    {
+                      'id': 'call_srv_1',
+                      'name': 'query_schedule',
+                      'arguments': '{"scope":"today"}',
+                    },
+                  ],
+                  'finishReason': 'tool_calls',
+                  'usage': {
+                    'promptTokens': 300,
+                    'completionTokens': 30,
+                    'totalTokens': 330,
+                    'promptCacheHitTokens': 200,
+                    'promptCacheMissTokens': 100,
+                  },
+                  'dailyQuota': 20,
+                  'remainingQuota': 18,
+                }),
+              ),
+              200,
+            );
+          }
+          return http.Response.bytes(
+            utf8.encode(
+              jsonEncode({
+                'content': '今天有高数课。',
+                'reasoningContent': '',
+                'toolCalls': [],
+                'finishReason': 'stop',
+                'usage': {
+                  'promptTokens': 420,
+                  'completionTokens': 15,
+                  'totalTokens': 435,
+                },
+                'dailyQuota': 20,
+                'remainingQuota': 17,
+              }),
+            ),
+            200,
+          );
+        });
+
+        final gateway = UnifiedAiGateway(
+          config: const AiGatewayConfig(
+            routeMode: AiRouteMode.serverManaged,
+            supabaseUrl: 'https://demo.supabase.co',
+            supabaseAnonKey: 'anon-key',
+            userAccessToken: 'jwt-token',
+          ),
+          client: client,
+        );
+
+        final deltas1 = <String>[];
+        final reasoning1 = <String>[];
+        final res1 = await gateway.completeAgentTurn(
+          messages: const [AiChatTurn(role: 'user', content: '今天有什么课')],
+          tools: const [sampleTool],
+          toolChoice: 'auto',
+          responseFormat: AiResponseFormat.jsonObject,
+          maxTokens: 2048,
+          onDelta: deltas1.add,
+          onReasoningDelta: reasoning1.add,
+        );
+
+        expect(deltas1, isEmpty);
+        expect(reasoning1, ['先查询课表']);
+        expect(res1.toolCalls.length, 1);
+        expect(res1.toolCalls.first.id, 'call_srv_1');
+        expect(res1.usage?.totalTokens, 330);
+        expect(res1.usage?.promptCacheHitTokens, 200);
+        expect(AiQuotaStore.instance.quota.value?.remainingQuota, 18);
+
+        expect(capturedBodies[0]['tools'], isA<List>());
+        expect(capturedBodies[0]['toolChoice'], 'auto');
+        expect(capturedBodies[0]['responseFormat'], 'json_object');
+        expect(capturedBodies[0]['maxTokens'], 2048);
+
+        final deltas2 = <String>[];
+        final res2 = await gateway.completeAgentTurn(
+          messages: const [
+            AiChatTurn(role: 'user', content: '今天有什么课'),
+            AiChatTurn(
+              role: 'assistant',
+              content: '',
+              toolCalls: [
+                AiToolCall(
+                  id: 'call_srv_1',
+                  name: 'query_schedule',
+                  argumentsJson: '{"scope":"today"}',
+                ),
+              ],
+            ),
+            AiChatTurn(
+              role: 'tool',
+              toolCallId: 'call_srv_1',
+              content: '{"courses":[{"name":"高数"}]}',
+            ),
+          ],
+          tools: const [sampleTool],
+          onDelta: deltas2.add,
+        );
+
+        expect(deltas2, ['今天有高数课。']);
+        expect(res2.content, '今天有高数课。');
+        expect(AiQuotaStore.instance.quota.value?.remainingQuota, 17);
+        // Each call generates a fresh UUID requestId
+        expect(
+          capturedBodies[0]['requestId'],
+          isNot(capturedBodies[1]['requestId']),
+        );
+      },
+    );
+  });
+
   group('AiOrchestratorService R2 hardening & strict-JSON recovery', () {
     setUpAll(() {
       sqfliteFfiInit();

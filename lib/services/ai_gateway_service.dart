@@ -43,8 +43,8 @@ class AiGatewayConfig {
 
 /// 统一 AI 网关实现：
 /// - `serverManaged`：走 `<supabaseUrl>/functions/v1/ai-proxy`，DeepSeek Key 仅留服务端，客户端凭 JWT 鉴权计额，并透传 `remainingQuota`；
-/// - `customApiKey`：直连用户配置的 OpenAI / DeepSeek 兼容接口（自动补全 `/chat/completions`，支持 SSE 流式输出、思维链分离、JSON Mode 与主动取消）。
-class UnifiedAiGateway implements RichAiGateway {
+/// - `customApiKey`：直连用户配置的 OpenAI / DeepSeek 兼容接口（自动补全 `/chat/completions`，支持 SSE 流式输出、思维链分离、JSON Mode、Tool Calling 与主动取消）。
+class UnifiedAiGateway implements AgentAiGateway {
   UnifiedAiGateway({
     required this.config,
     http.Client? client,
@@ -138,6 +138,47 @@ class UnifiedAiGateway implements RichAiGateway {
       onDelta: onDelta,
       onReasoningDelta: onReasoningDelta,
       temperature: temperature,
+    );
+  }
+
+  @override
+  Future<AiCompletionResult> completeAgentTurn({
+    required List<AiChatTurn> messages,
+    List<AiToolDefinition> tools = const [],
+    String? toolChoice,
+    AiResponseFormat responseFormat = AiResponseFormat.text,
+    int? maxTokens,
+    double temperature = 0.2,
+    AiCancelToken? cancelToken,
+    ValueChanged<String>? onDelta,
+    ValueChanged<String>? onReasoningDelta,
+  }) async {
+    if (cancelToken?.isCancelled ?? false) {
+      throw const AiCancelledException();
+    }
+    if (config.routeMode == AiRouteMode.serverManaged) {
+      return _completeAgentViaServerProxy(
+        messages: messages,
+        tools: tools,
+        toolChoice: toolChoice,
+        responseFormat: responseFormat,
+        maxTokens: maxTokens,
+        temperature: temperature,
+        cancelToken: cancelToken,
+        onDelta: onDelta,
+        onReasoningDelta: onReasoningDelta,
+      );
+    }
+    return _completeAgentViaCustomKey(
+      messages: messages,
+      tools: tools,
+      toolChoice: toolChoice,
+      responseFormat: responseFormat,
+      maxTokens: maxTokens,
+      temperature: temperature,
+      cancelToken: cancelToken,
+      onDelta: onDelta,
+      onReasoningDelta: onReasoningDelta,
     );
   }
 
@@ -253,14 +294,266 @@ class UnifiedAiGateway implements RichAiGateway {
         content: resultText,
         reasoningContent: directReasoning,
         finishReason: decoded['finishReason']?.toString(),
+        usage: _parseTokenUsage(decoded['usage']),
       );
     }
     final result = _extractOpenAiChoiceResult(decoded);
     if (result.reasoningContent.isNotEmpty) {
       onReasoningDelta?.call(result.reasoningContent);
     }
-    onDelta?.call(result.content);
+    if (result.content.isNotEmpty) {
+      onDelta?.call(result.content);
+    }
     return result;
+  }
+
+  Future<AiCompletionResult> _completeAgentViaServerProxy({
+    required List<AiChatTurn> messages,
+    required List<AiToolDefinition> tools,
+    required String? toolChoice,
+    required AiResponseFormat responseFormat,
+    int? maxTokens,
+    required double temperature,
+    AiCancelToken? cancelToken,
+    ValueChanged<String>? onDelta,
+    ValueChanged<String>? onReasoningDelta,
+  }) async {
+    final baseUrl = config.supabaseUrl.trim();
+    final token = config.userAccessToken?.trim() ?? '';
+    if (baseUrl.isEmpty) {
+      throw const AiGatewayException('尚未配置云端服务地址，请先在「设置 → AI 与云同步」配置或切换为自带 API Key');
+    }
+    if (token.isEmpty) {
+      throw const AiGatewayException('使用官方托管 AI 额度需要先登录账号，或切至「自备 API Key」模式');
+    }
+
+    final uri = validateSecureUri(
+      '${baseUrl.replaceAll(RegExp(r'/+$'), '')}/functions/v1/ai-proxy',
+      label: '云端 AI 代理地址',
+    );
+
+    final openAiMessages = _toOpenAiMessages(messages);
+    final body = <String, dynamic>{
+      'requestId': const Uuid().v4(),
+      'messages': openAiMessages,
+      if (tools.isNotEmpty) 'tools': [for (final t in tools) t.toOpenAiJson()],
+      if (tools.isNotEmpty) 'toolChoice': toolChoice ?? 'auto',
+      'temperature': temperature,
+      if (responseFormat == AiResponseFormat.jsonObject)
+        'responseFormat': 'json_object',
+      if (maxTokens != null) 'maxTokens': maxTokens,
+    };
+
+    final headers = <String, String>{
+      'Content-Type': 'application/json; charset=utf-8',
+      'Authorization': 'Bearer $token',
+      if (config.supabaseAnonKey.trim().isNotEmpty)
+        'apikey': config.supabaseAnonKey.trim(),
+    };
+
+    final response = await _postJson(
+      uri,
+      headers: headers,
+      body: body,
+      cancelToken: cancelToken,
+    );
+    _tryCaptureQuota(response);
+
+    if (response.statusCode == 401) {
+      throw const AiGatewayException('登录凭证已失效，请重新登录后重试', statusCode: 401);
+    }
+    if (response.statusCode == 429) {
+      throw const AiGatewayException(
+        '今日官方免费 AI 额度已用完，明日自动重置，或可切至「自备 API Key」继续使用',
+        statusCode: 429,
+      );
+    }
+    if (response.statusCode != 200) {
+      throw AiGatewayException(
+        _extractErrorMessage(response, fallback: '官方 AI 服务异常（HTTP ${response.statusCode}）'),
+        statusCode: response.statusCode,
+        technicalDetail: _truncateResponseDetail(response),
+      );
+    }
+
+    final decoded = _decodeJsonMap(response);
+    final hasDirectContentField = decoded.containsKey('content');
+    final hasDirectToolCallsField = decoded.containsKey('toolCalls');
+    if (!hasDirectContentField &&
+        !hasDirectToolCallsField &&
+        decoded['choices'] is List) {
+      final result = _extractOpenAiChoiceResult(decoded);
+      if (result.reasoningContent.isNotEmpty) {
+        onReasoningDelta?.call(result.reasoningContent);
+      }
+      if (result.content.isNotEmpty) {
+        onDelta?.call(result.content);
+      }
+      return result;
+    }
+
+    final rawContent = decoded['content'];
+    final content = rawContent is String ? rawContent.trim() : '';
+    final reasoningContent = decoded['reasoningContent'] is String
+        ? (decoded['reasoningContent'] as String).trim()
+        : '';
+    final finishReasonRaw = decoded['finishReason'];
+    final finishReason =
+        finishReasonRaw is String && finishReasonRaw.trim().isNotEmpty
+            ? finishReasonRaw.trim()
+            : null;
+    final toolCalls = _parseToolCallsList(decoded['toolCalls']);
+    final usage = _parseTokenUsage(decoded['usage']);
+
+    if (content.isEmpty && toolCalls.isEmpty) {
+      throw AiGatewayException(
+        '模型返回了空内容',
+        technicalDetail: reasoningContent.isNotEmpty
+            ? '仅收到思维链内容，未收到正文输出'
+            : null,
+      );
+    }
+
+    if (reasoningContent.isNotEmpty) {
+      onReasoningDelta?.call(reasoningContent);
+    }
+    if (content.isNotEmpty) {
+      onDelta?.call(content);
+    }
+    return AiCompletionResult(
+      content: content,
+      reasoningContent: reasoningContent,
+      finishReason: finishReason,
+      toolCalls: toolCalls,
+      usage: usage,
+    );
+  }
+
+  Future<AiCompletionResult> _completeAgentViaCustomKey({
+    required List<AiChatTurn> messages,
+    required List<AiToolDefinition> tools,
+    required String? toolChoice,
+    required AiResponseFormat responseFormat,
+    int? maxTokens,
+    required double temperature,
+    AiCancelToken? cancelToken,
+    ValueChanged<String>? onDelta,
+    ValueChanged<String>? onReasoningDelta,
+  }) async {
+    final apiUrl = config.apiUrl.trim();
+    final apiKey = config.apiKey.trim();
+    final model = config.modelName.trim();
+
+    if (apiUrl.isEmpty || apiKey.isEmpty || model.isEmpty) {
+      throw const AiGatewayException('请先在「设置 → AI 与云同步」中填写完整的 API 地址、密钥与模型名');
+    }
+    if (apiUrl.length > 2048 || apiKey.length > 8192 || model.length > 200) {
+      throw const AiGatewayException('AI 接口配置内容过长，请检查输入');
+    }
+
+    final normalizedUrl = normalizeChatCompletionsUrl(apiUrl);
+    final uri = validateSecureUri(normalizedUrl, label: 'AI API 地址');
+    final openAiMessages = _toOpenAiMessages(messages);
+
+    final wantsStream = onDelta != null;
+    final resolvedMaxTokens = maxTokens ??
+        (responseFormat == AiResponseFormat.jsonObject
+            ? defaultJsonMaxTokens
+            : null);
+
+    var includeResponseFormat = responseFormat == AiResponseFormat.jsonObject;
+    var includeStreamOptions = wantsStream;
+
+    while (true) {
+      var hasEmittedAnyOutput = false;
+      final body = <String, dynamic>{
+        'model': model,
+        'messages': openAiMessages,
+        'temperature': temperature,
+        if (resolvedMaxTokens != null) 'max_tokens': resolvedMaxTokens,
+        if (includeResponseFormat)
+          'response_format': const {'type': 'json_object'},
+        if (tools.isNotEmpty) 'tools': [for (final t in tools) t.toOpenAiJson()],
+        if (tools.isNotEmpty) 'tool_choice': toolChoice ?? 'auto',
+        if (wantsStream) 'stream': true,
+        if (wantsStream && includeStreamOptions)
+          'stream_options': const {'include_usage': true},
+      };
+
+      final headers = <String, String>{
+        'Content-Type': 'application/json; charset=utf-8',
+        'Authorization': 'Bearer $apiKey',
+        if (wantsStream) 'Accept': 'text/event-stream, application/json',
+      };
+
+      try {
+        if (wantsStream) {
+          return await _postOpenAiStream(
+            uri,
+            headers: headers,
+            body: body,
+            cancelToken: cancelToken,
+            onOutputActivity: () => hasEmittedAnyOutput = true,
+            onDelta: (chunk) {
+              hasEmittedAnyOutput = true;
+              onDelta(chunk);
+            },
+            onReasoningDelta: onReasoningDelta == null
+                ? null
+                : (chunk) {
+                    hasEmittedAnyOutput = true;
+                    onReasoningDelta(chunk);
+                  },
+          );
+        }
+
+        final response = await _postJson(
+          uri,
+          headers: headers,
+          body: body,
+          cancelToken: cancelToken,
+        );
+
+        if (response.statusCode == 401) {
+          throw const AiGatewayException('API Key 无效或已过期，请检查配置', statusCode: 401);
+        }
+        if (response.statusCode == 429) {
+          throw const AiGatewayException('模型服务触发速率限制或余额不足（HTTP 429）', statusCode: 429);
+        }
+        if (response.statusCode != 200) {
+          throw AiGatewayException(
+            _extractErrorMessage(response, fallback: '模型请求失败（HTTP ${response.statusCode}）'),
+            statusCode: response.statusCode,
+            technicalDetail: _truncateResponseDetail(response),
+          );
+        }
+
+        final decoded = _decodeJsonMap(response);
+        final result = _extractOpenAiChoiceResult(decoded);
+        if (result.reasoningContent.isNotEmpty) {
+          onReasoningDelta?.call(result.reasoningContent);
+        }
+        return result;
+      } on AiGatewayException catch (e) {
+        final canFallback = !hasEmittedAnyOutput &&
+            (e.statusCode == 400 ||
+                e.statusCode == 422 ||
+                e is _StreamErrorAiGatewayException);
+        var shouldRetry = false;
+        if (canFallback) {
+          if (includeStreamOptions && _mentionsStreamOptions(e)) {
+            includeStreamOptions = false;
+            shouldRetry = true;
+          }
+          if (includeResponseFormat && _mentionsResponseFormat(e)) {
+            includeResponseFormat = false;
+            shouldRetry = true;
+          }
+        }
+        if (shouldRetry) continue;
+        rethrow;
+      }
+    }
   }
 
   Future<AiCompletionResult> _completeViaCustomKey({
@@ -379,6 +672,42 @@ class UnifiedAiGateway implements RichAiGateway {
     }
   }
 
+  static List<Map<String, dynamic>> _toOpenAiMessages(
+    List<AiChatTurn> messages,
+  ) {
+    return [
+      for (final turn in messages)
+        if (turn.role == 'assistant' && turn.toolCalls.isNotEmpty)
+          <String, dynamic>{
+            'role': 'assistant',
+            'content': turn.content.isEmpty ? null : turn.content,
+            'tool_calls': [
+              for (final tc in turn.toolCalls)
+                {
+                  'id': tc.id,
+                  'type': 'function',
+                  'function': {
+                    'name': tc.name,
+                    'arguments': tc.argumentsJson,
+                  },
+                },
+            ],
+          }
+        else if (turn.role == 'tool')
+          <String, dynamic>{
+            'role': 'tool',
+            'tool_call_id': turn.toolCallId ?? '',
+            'content': turn.content,
+          }
+        else
+          _buildOpenAiMessage(
+            role: turn.role,
+            text: turn.content,
+            images: turn.images,
+          ),
+    ];
+  }
+
   static Map<String, dynamic> _buildOpenAiMessage({
     required String role,
     required String text,
@@ -428,9 +757,19 @@ class UnifiedAiGateway implements RichAiGateway {
     if (error.statusCode != 400 && error.statusCode != 422) {
       return false;
     }
+    return _mentionsResponseFormat(error);
+  }
+
+  static bool _mentionsResponseFormat(AiGatewayException error) {
     final combined = '${error.message} ${error.technicalDetail ?? ''}'.toLowerCase();
     return combined.contains('response_format') ||
         combined.contains('json_object');
+  }
+
+  static bool _mentionsStreamOptions(AiGatewayException error) {
+    final combined = '${error.message} ${error.technicalDetail ?? ''}'.toLowerCase();
+    return combined.contains('stream_options') ||
+        combined.contains('include_usage');
   }
 
   Future<AiCompletionResult> _postOpenAiStream(
@@ -440,6 +779,7 @@ class UnifiedAiGateway implements RichAiGateway {
     AiCancelToken? cancelToken,
     required ValueChanged<String> onDelta,
     ValueChanged<String>? onReasoningDelta,
+    VoidCallback? onOutputActivity,
   }) async {
     final ownsClient = _client == null;
     final client = _client ?? http.Client();
@@ -479,16 +819,22 @@ class UnifiedAiGateway implements RichAiGateway {
         }
         final decoded = _decodeJsonMap(full);
         final result = _extractOpenAiChoiceResult(decoded);
+        onOutputActivity?.call();
         if (result.reasoningContent.isNotEmpty) {
           onReasoningDelta?.call(result.reasoningContent);
         }
-        onDelta(result.content);
+        if (result.content.isNotEmpty) {
+          onDelta(result.content);
+        }
         return result;
       }
 
       final contentBuffer = StringBuffer();
       final reasoningBuffer = StringBuffer();
+      final toolCallAccumulators = <int, _ToolCallAccumulator>{};
+      var totalToolArgsChars = 0;
       String? finishReason;
+      AiTokenUsage? usage;
       var totalBytes = 0;
       final lines = streamed.stream
           .map((chunk) {
@@ -525,10 +871,18 @@ class UnifiedAiGateway implements RichAiGateway {
         final streamError = event['error'];
         if (streamError != null) {
           final msg = _extractErrorValue(streamError) ?? '模型流式返回错误';
-          throw AiGatewayException(
+          throw _StreamErrorAiGatewayException(
             msg,
             technicalDetail: _truncateDetail(payload),
           );
+        }
+
+        final rawUsage = event['usage'];
+        if (rawUsage is Map) {
+          final parsedUsage = _parseTokenUsage(rawUsage);
+          if (parsedUsage != null) {
+            usage = parsedUsage;
+          }
         }
 
         final choices = event['choices'];
@@ -543,28 +897,130 @@ class UnifiedAiGateway implements RichAiGateway {
             final reasoning = delta['reasoning_content'];
             if (reasoning is String && reasoning.isNotEmpty) {
               reasoningBuffer.write(reasoning);
-              if (contentBuffer.length + reasoningBuffer.length >
+              if (contentBuffer.length +
+                      reasoningBuffer.length +
+                      totalToolArgsChars >
                   maxStreamContentChars) {
                 throw const AiGatewayException('模型返回文本内容过长，已停止解析');
               }
+              onOutputActivity?.call();
               onReasoningDelta?.call(reasoning);
             }
             final chunkText = _extractDeltaContentText(delta['content']);
             if (chunkText.isNotEmpty) {
               contentBuffer.write(chunkText);
-              if (contentBuffer.length + reasoningBuffer.length >
+              if (contentBuffer.length +
+                      reasoningBuffer.length +
+                      totalToolArgsChars >
                   maxStreamContentChars) {
                 throw const AiGatewayException('模型返回文本内容过长，已停止解析');
               }
+              onOutputActivity?.call();
               onDelta(chunkText);
+            }
+            final deltaToolCalls = delta['tool_calls'];
+            if (deltaToolCalls is List) {
+              for (final rawItem in deltaToolCalls) {
+                if (rawItem is! Map) continue;
+                final rawIndex = rawItem['index'];
+                final slotIndex = rawIndex is int
+                    ? rawIndex
+                    : (rawIndex is num ? rawIndex.toInt() : 0);
+                final incomingId = (rawItem['id'] ?? '').toString().trim();
+                final fn = rawItem['function'] is Map
+                    ? rawItem['function'] as Map
+                    : null;
+                final incomingName =
+                    (fn?['name'] ?? rawItem['name'] ?? '').toString().trim();
+                final incomingArgs =
+                    (fn?['arguments'] ?? rawItem['arguments'] ?? '').toString();
+
+                var targetIndex = slotIndex;
+                final existing = toolCallAccumulators[targetIndex];
+                if (existing != null &&
+                    incomingId.isNotEmpty &&
+                    existing.id.isNotEmpty &&
+                    existing.id != incomingId) {
+                  _ToolCallAccumulator? matched;
+                  for (final acc in toolCallAccumulators.values) {
+                    if (acc.id == incomingId) {
+                      matched = acc;
+                      break;
+                    }
+                  }
+                  if (matched != null) {
+                    targetIndex = matched.orderIndex;
+                  } else {
+                    var candidate = toolCallAccumulators.keys.reduce(
+                          (a, b) => a > b ? a : b,
+                        ) +
+                        1;
+                    if (candidate <= slotIndex) {
+                      candidate = slotIndex + 1;
+                    }
+                    while (toolCallAccumulators.containsKey(candidate)) {
+                      candidate++;
+                    }
+                    targetIndex = candidate;
+                  }
+                }
+
+                if (!toolCallAccumulators.containsKey(targetIndex) &&
+                    incomingId.isEmpty &&
+                    incomingName.isEmpty &&
+                    incomingArgs.isEmpty) {
+                  continue;
+                }
+
+                final acc = toolCallAccumulators.putIfAbsent(
+                  targetIndex,
+                  () => _ToolCallAccumulator(targetIndex),
+                );
+                if (incomingId.isNotEmpty && acc.id.isEmpty) {
+                  acc.id = incomingId;
+                }
+                if (incomingName.isNotEmpty && acc.name.isEmpty) {
+                  acc.name = incomingName;
+                }
+                if (incomingArgs.isNotEmpty) {
+                  acc.args.write(incomingArgs);
+                  totalToolArgsChars += incomingArgs.length;
+                  if (contentBuffer.length +
+                          reasoningBuffer.length +
+                          totalToolArgsChars >
+                      maxStreamContentChars) {
+                    throw const AiGatewayException('模型返回文本内容过长，已停止解析');
+                  }
+                }
+                if (incomingId.isNotEmpty ||
+                    incomingName.isNotEmpty ||
+                    incomingArgs.isNotEmpty) {
+                  onOutputActivity?.call();
+                }
+              }
             }
           }
         }
       }
 
+      final sortedEntries = toolCallAccumulators.entries.toList()
+        ..sort((a, b) => a.key.compareTo(b.key));
+      final toolCalls = <AiToolCall>[
+        for (final entry in sortedEntries)
+          AiToolCall(
+            id: entry.value.id.isNotEmpty
+                ? entry.value.id
+                : 'call_fallback_${entry.key}',
+            name: entry.value.name,
+            argumentsJson: entry.value.args.isEmpty
+                ? '{}'
+                : entry.value.args.toString(),
+          ),
+      ];
+
       final finalContent = contentBuffer.toString().trim();
       final finalReasoning = reasoningBuffer.toString().trim();
-      if (finalContent.isEmpty) {
+      if (finalContent.isEmpty && toolCalls.isEmpty) {
         throw AiGatewayException(
           '模型流式返回了空内容',
           technicalDetail: finalReasoning.isNotEmpty
@@ -576,6 +1032,8 @@ class UnifiedAiGateway implements RichAiGateway {
         content: finalContent,
         reasoningContent: finalReasoning,
         finishReason: finishReason,
+        toolCalls: toolCalls,
+        usage: usage,
       );
     } on AiCancelledException {
       rethrow;
@@ -689,17 +1147,16 @@ class UnifiedAiGateway implements RichAiGateway {
     final message = first['message'] as Map;
     final rawReasoning = message['reasoning_content'];
     final reasoningContent = rawReasoning is String ? rawReasoning.trim() : '';
+    final toolCalls = _parseToolCallsList(message['tool_calls']);
+    final usage = _parseTokenUsage(decoded['usage']);
+
     final rawContent = message['content'];
+    var content = '';
     if (rawContent is String && rawContent.trim().isNotEmpty) {
-      return AiCompletionResult(
-        content: rawContent.trim(),
-        reasoningContent: reasoningContent,
-        finishReason: finishReason,
-      );
-    }
-    // 兼容部分多模态协议返回 content 为数组 [{type:'text', text:'...'}]
-    if (rawContent is List) {
-      final joined = rawContent
+      content = rawContent.trim();
+    } else if (rawContent is List) {
+      // 兼容部分多模态协议返回 content 为数组 [{type:'text', text:'...'}]
+      content = rawContent
           .map((item) {
             if (item is Map) return item['text']?.toString() ?? '';
             if (item is String) return item;
@@ -707,19 +1164,104 @@ class UnifiedAiGateway implements RichAiGateway {
           })
           .join('\n')
           .trim();
-      if (joined.isNotEmpty) {
-        return AiCompletionResult(
-          content: joined,
-          reasoningContent: reasoningContent,
-          finishReason: finishReason,
-        );
+    }
+
+    if (content.isEmpty && toolCalls.isEmpty) {
+      throw AiGatewayException(
+        '模型返回了空内容',
+        technicalDetail: reasoningContent.isNotEmpty
+            ? '仅收到思维链内容，未收到正文输出'
+            : null,
+      );
+    }
+
+    return AiCompletionResult(
+      content: content,
+      reasoningContent: reasoningContent,
+      finishReason: finishReason,
+      toolCalls: toolCalls,
+      usage: usage,
+    );
+  }
+
+  static List<AiToolCall> _parseToolCallsList(dynamic rawToolCalls) {
+    if (rawToolCalls is! List) return const [];
+    final toolCalls = <AiToolCall>[];
+    for (var i = 0; i < rawToolCalls.length; i++) {
+      final item = rawToolCalls[i];
+      if (item is Map) {
+        final rawIndex = item['index'];
+        final slotIndex = rawIndex is int
+            ? rawIndex
+            : (rawIndex is num ? rawIndex.toInt() : toolCalls.length);
+        final parsed = AiToolCall.fromJson(Map<String, dynamic>.from(item));
+        final trimmedId = parsed.id.trim();
+        final trimmedName = parsed.name.trim();
+        if (trimmedName.isNotEmpty || trimmedId.isNotEmpty) {
+          toolCalls.add(
+            AiToolCall(
+              id: trimmedId.isNotEmpty
+                  ? trimmedId
+                  : 'call_fallback_$slotIndex',
+              name: trimmedName,
+              argumentsJson: parsed.argumentsJson,
+            ),
+          );
+        }
       }
     }
-    throw AiGatewayException(
-      '模型返回了空内容',
-      technicalDetail: reasoningContent.isNotEmpty
-          ? '仅收到思维链内容，未收到正文输出'
-          : null,
+    return toolCalls;
+  }
+
+  static AiTokenUsage? _parseTokenUsage(dynamic rawUsage) {
+    if (rawUsage is! Map) return null;
+    int? readInt(dynamic v) {
+      if (v is int) return v;
+      if (v is num) return v.toInt();
+      if (v is String) return int.tryParse(v.trim());
+      return null;
+    }
+
+    final promptTokens = readInt(
+      rawUsage['prompt_tokens'] ?? rawUsage['promptTokens'],
+    );
+    final completionTokens = readInt(
+      rawUsage['completion_tokens'] ?? rawUsage['completionTokens'],
+    );
+    final totalTokens = readInt(
+      rawUsage['total_tokens'] ?? rawUsage['totalTokens'],
+    );
+    if (promptTokens == null &&
+        completionTokens == null &&
+        totalTokens == null) {
+      return null;
+    }
+
+    final prompt = promptTokens ?? 0;
+    final completion = completionTokens ?? 0;
+    final total = totalTokens ?? (prompt + completion);
+
+    int? cacheHit = readInt(
+      rawUsage['prompt_cache_hit_tokens'] ?? rawUsage['promptCacheHitTokens'],
+    );
+    if (cacheHit == null && rawUsage['prompt_tokens_details'] is Map) {
+      final details = rawUsage['prompt_tokens_details'] as Map;
+      cacheHit = readInt(details['cached_tokens'] ?? details['cachedTokens']);
+    }
+
+    int? cacheMiss = readInt(
+      rawUsage['prompt_cache_miss_tokens'] ?? rawUsage['promptCacheMissTokens'],
+    );
+    if (cacheMiss == null && cacheHit != null && prompt > 0) {
+      cacheMiss = (prompt - cacheHit).clamp(0, prompt);
+    }
+
+    return AiTokenUsage(
+      promptTokens: prompt,
+      completionTokens: completion,
+      totalTokens: total,
+      promptCacheHitTokens: cacheHit,
+      promptCacheMissTokens: cacheMiss,
     );
   }
 
@@ -1181,4 +1723,20 @@ class UnifiedAiGateway implements RichAiGateway {
     }
     return uri;
   }
+}
+
+class _ToolCallAccumulator {
+  _ToolCallAccumulator(this.orderIndex);
+
+  final int orderIndex;
+  String id = '';
+  String name = '';
+  final StringBuffer args = StringBuffer();
+}
+
+class _StreamErrorAiGatewayException extends AiGatewayException {
+  const _StreamErrorAiGatewayException(
+    super.message, {
+    super.technicalDetail,
+  });
 }

@@ -25,7 +25,7 @@ import 'app_toast.dart';
 /// 页面内角落快捷 AI 指令浮层（R4）：
 /// - 不离开当前页面，渲染在 `HomePage` `Scaffold.body` `Stack` 内部；
 /// - 严格使用 `LayoutBuilder` 约束高度（绝不在已随软键盘缩小的 `Scaffold.body` 内重复累加 `viewInsets.bottom`）；
-/// - 支持「智能规划 / 快速问答」切换、P1-20 首次外发隐私确认、行内预览与就地写入、以及一键跳至完整 AI 屏幕。
+/// - 统一由轻量 Agent Harness 自动调度工具问答与暂存审阅，支持 `/compact` 压缩、P1-20 首次外发隐私确认、行内预览与就地写入、以及一键跳至完整 AI 屏幕。
 class QuickAiCommandOverlay extends StatefulWidget {
   const QuickAiCommandOverlay({
     super.key,
@@ -52,7 +52,6 @@ class _QuickAiCommandOverlayState extends State<QuickAiCommandOverlay> {
   final TextEditingController _inputCtrl = TextEditingController();
   final FocusNode _inputFocus = FocusNode();
 
-  bool _planMode = true;
   bool _committing = false;
   bool _undoing = false;
   AiChatMessage? _lastAssistantMessage;
@@ -130,7 +129,7 @@ class _QuickAiCommandOverlayState extends State<QuickAiCommandOverlay> {
 
   Future<void> _submit() async {
     final chat = context.read<AiChatProvider>();
-    if (chat.isStreaming) return;
+    if (chat.isStreaming || chat.isCompacting) return;
 
     final text = _inputCtrl.text.trim();
     if (text.isEmpty) {
@@ -139,8 +138,37 @@ class _QuickAiCommandOverlayState extends State<QuickAiCommandOverlay> {
     }
 
     final settings = context.read<SettingsProvider>();
-    final snapshot = _buildContextSnapshot(context);
     final effectiveGateway = _resolveEffectiveGateway(context, settings);
+
+    // 拦截 `/compact` 前缀：若当前无活跃历史对话，直接提示且绝不调用 startNewConversation() 创建空会话
+    if (text == '/compact' || text.startsWith('/compact ')) {
+      if (chat.activeConversationId == null || chat.activeMessages.isEmpty) {
+        AppToast.show(context, '暂无可压缩的历史对话');
+        return;
+      }
+      final hint = text.length > 8 ? text.substring(8).trim() : null;
+      final created = await chat.compactNow(
+        focusHint: (hint == null || hint.isEmpty) ? null : hint,
+        gateway: effectiveGateway,
+        settings: settings,
+      );
+      if (!mounted) return;
+      if (created != null) {
+        _inputCtrl.clear();
+        AppToast.show(
+          context,
+          '已压缩上下文摘要（覆盖 ${created.sourceMessageCount} 条记录）',
+        );
+      } else {
+        AppToast.show(
+          context,
+          chat.errorMessage ?? '暂无可压缩的历史对话',
+        );
+      }
+      return;
+    }
+
+    final snapshot = _buildContextSnapshot(context);
     final consented = await _ensureConsent(context, settings);
     if (!consented || !mounted) return;
 
@@ -161,8 +189,6 @@ class _QuickAiCommandOverlayState extends State<QuickAiCommandOverlay> {
       settings: settings,
       contextSnapshot: snapshot,
       consentGranted: true,
-      planModeOverride: _planMode,
-      generateQuizzesOverride: false,
     );
     if (!mounted) return;
     if (result != null) {
@@ -170,11 +196,21 @@ class _QuickAiCommandOverlayState extends State<QuickAiCommandOverlay> {
       setState(() {
         _lastAssistantMessage = result;
       });
-    } else if (chat.activeMessages.isNotEmpty &&
-        chat.activeMessages.last.isAssistant) {
-      setState(() {
-        _lastAssistantMessage = chat.activeMessages.last;
-      });
+    } else {
+      AiChatMessage? fallbackAssistant;
+      for (final m in chat.activeMessages.reversed) {
+        if (!m.isArchived &&
+            m.isAssistant &&
+            m.entryType == AiMessageEntryType.message) {
+          fallbackAssistant = m;
+          break;
+        }
+      }
+      if (fallbackAssistant != null) {
+        setState(() {
+          _lastAssistantMessage = fallbackAssistant;
+        });
+      }
     }
   }
 
@@ -249,7 +285,6 @@ class _QuickAiCommandOverlayState extends State<QuickAiCommandOverlay> {
     final draft = _inputCtrl.text.trim();
     if (draft.isNotEmpty) {
       chat.setDraftPrompt(draft);
-      chat.setPlanMode(_planMode);
     }
     widget.onJumpToFullAi();
   }
@@ -339,6 +374,8 @@ class _QuickAiCommandOverlayState extends State<QuickAiCommandOverlay> {
                           icon: const Icon(Icons.open_in_new_rounded, size: 13.5),
                           label: Text(
                             '跳至完整 AI',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
                             style: AppTypography.uiStyle(fontSize: 12),
                           ),
                         ),
@@ -362,59 +399,118 @@ class _QuickAiCommandOverlayState extends State<QuickAiCommandOverlay> {
                         mainAxisSize: MainAxisSize.min,
                         crossAxisAlignment: CrossAxisAlignment.stretch,
                         children: [
-                          // 上下文徽章 + 模式切换
+                          // 上下文位置徽章 + 轻量上下文占用指示（自适应 380dp + 1.3x 零溢出）
                           Wrap(
                             spacing: 6,
                             runSpacing: 6,
                             alignment: WrapAlignment.spaceBetween,
                             crossAxisAlignment: WrapCrossAlignment.center,
                             children: [
-                              Container(
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 8,
-                                  vertical: 3,
-                                ),
-                                decoration: BoxDecoration(
-                                  color: cs.primary.withValues(alpha: 0.08),
-                                  borderRadius: BorderRadius.circular(6),
-                                ),
-                                child: Text(
-                                  widget.contextLabel,
-                                  style: AppTypography.uiStyle(
-                                    fontSize: 11.5,
-                                    fontWeight: FontWeight.w600,
-                                    color: cs.primary,
+                              ConstrainedBox(
+                                constraints: const BoxConstraints(maxWidth: 210),
+                                child: Container(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 8,
+                                    vertical: 3,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    color: cs.primary.withValues(alpha: 0.08),
+                                    borderRadius: BorderRadius.circular(6),
+                                  ),
+                                  child: Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      Flexible(
+                                        child: Text(
+                                          widget.contextLabel,
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: AppTypography.uiStyle(
+                                            fontSize: 11.5,
+                                            fontWeight: FontWeight.w600,
+                                            color: cs.primary,
+                                          ),
+                                        ),
+                                      ),
+                                    ],
                                   ),
                                 ),
                               ),
-                              Wrap(
-                                spacing: 6,
-                                children: [
-                                  ChoiceChip(
-                                    label: Text(
-                                      '智能规划',
-                                      style: AppTypography.uiStyle(
-                                        fontSize: 11.5,
+                              Builder(
+                                builder: (context) {
+                                  final pct = chat.contextWindowLimit > 0
+                                      ? ((chat.contextUsageTokens * 100) /
+                                                chat.contextWindowLimit)
+                                            .round()
+                                            .clamp(0, 999)
+                                      : 0;
+                                  final highUsage =
+                                      chat.contextWindowLimit > 0 &&
+                                      chat.contextUsageTokens >=
+                                          (chat.contextWindowLimit * 0.65);
+                                  final badgeTint = highUsage
+                                      ? wsColors.exam
+                                      : cs.onSurfaceVariant;
+                                  return ConstrainedBox(
+                                    constraints: const BoxConstraints(
+                                      maxWidth: 160,
+                                    ),
+                                    child: Container(
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 8,
+                                        vertical: 3,
+                                      ),
+                                      decoration: BoxDecoration(
+                                        color: highUsage
+                                            ? wsColors.exam.withValues(
+                                                alpha: 0.12,
+                                              )
+                                            : cs.onSurface.withValues(
+                                                alpha: 0.05,
+                                              ),
+                                        borderRadius: BorderRadius.circular(6),
+                                      ),
+                                      child: Row(
+                                        mainAxisSize: MainAxisSize.min,
+                                        children: [
+                                          if (chat.isCompacting)
+                                            const SizedBox(
+                                              width: 11,
+                                              height: 11,
+                                              child: CircularProgressIndicator(
+                                                strokeWidth: 1.8,
+                                              ),
+                                            )
+                                          else
+                                            Icon(
+                                              Icons.memory_outlined,
+                                              size: 12.5,
+                                              color: badgeTint,
+                                            ),
+                                          const SizedBox(width: 4),
+                                          Flexible(
+                                            child: Text(
+                                              chat.isCompacting
+                                                  ? '正在压缩…'
+                                                  : '上下文 $pct%',
+                                              maxLines: 1,
+                                              overflow: TextOverflow.ellipsis,
+                                              style: AppTypography.uiStyle(
+                                                fontSize: 11,
+                                                fontWeight: highUsage
+                                                    ? FontWeight.w600
+                                                    : FontWeight.w500,
+                                                color: badgeTint,
+                                                fontFeatures:
+                                                    tabularFigureFeatures,
+                                              ),
+                                            ),
+                                          ),
+                                        ],
                                       ),
                                     ),
-                                    visualDensity: VisualDensity.compact,
-                                    selected: _planMode,
-                                    onSelected: (_) =>
-                                        setState(() => _planMode = true),
-                                  ),
-                                  ChoiceChip(
-                                    label: Text(
-                                      '快速问答',
-                                      style: AppTypography.uiStyle(
-                                        fontSize: 11.5,
-                                      ),
-                                    ),
-                                    visualDensity: VisualDensity.compact,
-                                    selected: !_planMode,
-                                    onSelected: (_) =>
-                                        setState(() => _planMode = false),
-                                  ),
-                                ],
+                                  );
+                                },
                               ),
                             ],
                           ),
@@ -448,7 +544,9 @@ class _QuickAiCommandOverlayState extends State<QuickAiCommandOverlay> {
                                         child: Text(
                                           chat.stageStatus.isNotEmpty
                                               ? chat.stageStatus
-                                              : '正在处理…',
+                                              : '正在思考…',
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
                                           style: AppTypography.uiStyle(
                                             fontSize: 12,
                                             fontWeight: FontWeight.w600,
@@ -458,7 +556,87 @@ class _QuickAiCommandOverlayState extends State<QuickAiCommandOverlay> {
                                       ),
                                     ],
                                   ),
-                                  if (chat.streamingText.isNotEmpty && !_planMode) ...[
+                                  if (chat.activeToolCalls.isNotEmpty) ...[
+                                    const SizedBox(height: 8),
+                                    Wrap(
+                                      spacing: 6,
+                                      runSpacing: 6,
+                                      children: [
+                                        for (final item in chat.activeToolCalls)
+                                          ConstrainedBox(
+                                            constraints: const BoxConstraints(
+                                              maxWidth: 260,
+                                            ),
+                                            child: Container(
+                                              padding:
+                                                  const EdgeInsets.symmetric(
+                                                    horizontal: 8,
+                                                    vertical: 3,
+                                                  ),
+                                              decoration: BoxDecoration(
+                                                color: item.isError
+                                                    ? cs.error.withValues(
+                                                        alpha: 0.08,
+                                                      )
+                                                    : wsColors.cardBg,
+                                                borderRadius:
+                                                    BorderRadius.circular(999),
+                                                border: Border.all(
+                                                  color: item.isError
+                                                      ? cs.error.withValues(
+                                                          alpha: 0.35,
+                                                        )
+                                                      : wsColors.subtleBorder,
+                                                  width: 0.75,
+                                                ),
+                                              ),
+                                              child: Row(
+                                                mainAxisSize: MainAxisSize.min,
+                                                children: [
+                                                  if (!item.isCompleted)
+                                                    const SizedBox(
+                                                      width: 11,
+                                                      height: 11,
+                                                      child:
+                                                          CircularProgressIndicator(
+                                                            strokeWidth: 1.8,
+                                                          ),
+                                                    )
+                                                  else
+                                                    Icon(
+                                                      item.isError
+                                                          ? Icons.error_outline
+                                                          : Icons
+                                                                .check_circle_outline,
+                                                      size: 12.5,
+                                                      color: item.isError
+                                                          ? cs.error
+                                                          : wsColors.done,
+                                                    ),
+                                                  const SizedBox(width: 4),
+                                                  Flexible(
+                                                    child: Text(
+                                                      item.label,
+                                                      maxLines: 1,
+                                                      overflow:
+                                                          TextOverflow.ellipsis,
+                                                      style:
+                                                          AppTypography.uiStyle(
+                                                            fontSize: 11,
+                                                            color: item.isError
+                                                                ? cs.error
+                                                                : cs.onSurfaceVariant,
+                                                          ),
+                                                    ),
+                                                  ),
+                                                ],
+                                              ),
+                                            ),
+                                          ),
+                                      ],
+                                    ),
+                                  ],
+                                  if (chat.streamingText.isNotEmpty) ...[
                                     const SizedBox(height: 6),
                                     Text(
                                       chat.streamingText,
@@ -513,9 +691,7 @@ class _QuickAiCommandOverlayState extends State<QuickAiCommandOverlay> {
                             onSubmitted: (_) => _submit(),
                             style: AppTypography.uiStyle(fontSize: 13.5),
                             decoration: InputDecoration(
-                              hintText: _planMode
-                                  ? '输入调课、DDL 或笔记指令…'
-                                  : '向 AI 快速提问当前课程问题…',
+                              hintText: '输入问题、查课/DDL、调课指令或 /compact…',
                               hintStyle: AppTypography.uiStyle(
                                 fontSize: 13,
                                 color: cs.onSurfaceVariant.withValues(

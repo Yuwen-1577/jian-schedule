@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'package:flutter/foundation.dart';
 
 import '../models/workspace/sync_metadata.dart';
@@ -272,32 +274,125 @@ class AiQuotaStore {
 /// 期望的 AI 输出格式。
 enum AiResponseFormat { text, jsonObject }
 
+/// OpenAI Function Calling 工具定义。
+@immutable
+class AiToolDefinition {
+  const AiToolDefinition({
+    required this.name,
+    required this.description,
+    required this.parameters,
+  });
+
+  final String name;
+  final String description;
+  final Map<String, dynamic> parameters;
+
+  Map<String, dynamic> toOpenAiJson() => {
+    'type': 'function',
+    'function': {
+      'name': name,
+      'description': description,
+      'parameters': parameters,
+    },
+  };
+}
+
+/// 模型返回的单个工具调用请求。
+@immutable
+class AiToolCall {
+  const AiToolCall({
+    required this.id,
+    required this.name,
+    required this.argumentsJson,
+  });
+
+  final String id;
+  final String name;
+  final String argumentsJson;
+
+  Map<String, dynamic> toJson() => {
+    'id': id,
+    'name': name,
+    'arguments': argumentsJson,
+  };
+
+  factory AiToolCall.fromJson(Map<String, dynamic> json) {
+    final fn = json['function'] is Map
+        ? Map<String, dynamic>.from(json['function'] as Map)
+        : const <String, dynamic>{};
+    return AiToolCall(
+      id: (json['id'] ?? '').toString(),
+      name: (json['name'] ?? fn['name'] ?? '').toString(),
+      argumentsJson: (json['arguments'] ?? fn['arguments'] ?? '{}').toString(),
+    );
+  }
+
+  /// 严格解析 JSON 对象参数；若非合法 JSON 对象则返回 null（绝不静默按 `{}` 执行截断参数）。
+  Map<String, dynamic>? tryDecodeArguments() {
+    try {
+      final decoded = jsonDecode(argumentsJson);
+      if (decoded is Map) return Map<String, dynamic>.from(decoded);
+      return null;
+    } catch (_) {
+      return null;
+    }
+  }
+}
+
+/// 模型返回（或网关解析）的 Token 消耗统计。
+@immutable
+class AiTokenUsage {
+  const AiTokenUsage({
+    required this.promptTokens,
+    required this.completionTokens,
+    required this.totalTokens,
+    this.promptCacheHitTokens,
+    this.promptCacheMissTokens,
+  });
+
+  final int promptTokens;
+  final int completionTokens;
+  final int totalTokens;
+  final int? promptCacheHitTokens;
+  final int? promptCacheMissTokens;
+}
+
 /// 多轮对话历史消息载体。
 @immutable
 class AiChatTurn {
   const AiChatTurn({
-    required this.role, // 'user' | 'assistant' | 'system'
+    required this.role, // 'user' | 'assistant' | 'system' | 'tool'
     required this.content,
     this.images = const [],
+    this.toolCalls = const [],
+    this.toolCallId,
+    this.name,
   });
 
   final String role;
   final String content;
   final List<AiImagePayload> images;
+  final List<AiToolCall> toolCalls;
+  final String? toolCallId;
+  final String? name;
 }
 
-/// 富 AI 网关完成结果（包含正文、可选思维链与终止原因）。
+/// 富 AI 网关完成结果（包含正文、可选思维链、工具调用、用量与终止原因）。
 @immutable
 class AiCompletionResult {
   const AiCompletionResult({
     required this.content,
     this.reasoningContent = '',
     this.finishReason,
+    this.toolCalls = const [],
+    this.usage,
   });
 
   final String content;
   final String reasoningContent;
   final String? finishReason;
+  final List<AiToolCall> toolCalls;
+  final AiTokenUsage? usage;
 }
 
 /// AI 网关调用异常（包含用户可读提示、可选 HTTP 状态码与技术诊断摘要）。
@@ -336,6 +431,21 @@ abstract class RichAiGateway implements AiGateway {
     required String userPrompt,
     List<AiChatTurn> history = const [],
     List<AiImagePayload> images = const [],
+    AiResponseFormat responseFormat = AiResponseFormat.text,
+    int? maxTokens,
+    double temperature = 0.2,
+    AiCancelToken? cancelToken,
+    ValueChanged<String>? onDelta,
+    ValueChanged<String>? onReasoningDelta,
+  });
+}
+
+/// Agent 工具调用网关契约：直接透传完整上下文 `messages`、`tools`、`toolChoice` 并解析 `toolCalls` 与 `usage`。
+abstract class AgentAiGateway implements RichAiGateway {
+  Future<AiCompletionResult> completeAgentTurn({
+    required List<AiChatTurn> messages,
+    List<AiToolDefinition> tools = const [],
+    String? toolChoice, // null | 'auto' | 'none'
     AiResponseFormat responseFormat = AiResponseFormat.text,
     int? maxTokens,
     double temperature = 0.2,

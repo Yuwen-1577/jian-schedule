@@ -352,6 +352,9 @@ class DatabaseService {
     if (oldVersion < 6) {
       await WorkspaceDatabaseSchema.ensureAiChatTables(db);
     }
+    if (oldVersion < 7) {
+      await WorkspaceDatabaseSchema.upgradeAiChatTablesToV7(db);
+    }
   }
 
   static Future<void> _addColumnIfMissing(
@@ -3428,7 +3431,7 @@ class DatabaseService {
     return false;
   }
 
-  // ============ v6 本地 AI 对话与规划历史 CRUD（仅存本机） ============
+  // ============ v7 本地 AI 对话 Append-Only 账本与压缩节点 CRUD（仅存本机） ============
 
   Future<List<AiChatConversation>> listAiConversations({
     int limit = 200,
@@ -3466,6 +3469,8 @@ class DatabaseService {
          OR EXISTS (
            SELECT 1 FROM ai_chat_messages m
            WHERE m.conversation_id = c.id
+             AND m.is_archived = 0
+             AND m.entry_type = 'message'
              AND m.content LIKE ? ESCAPE '\\'
          )
       ORDER BY c.is_pinned DESC, c.updated_at DESC
@@ -3520,6 +3525,11 @@ class DatabaseService {
     await WorkspaceDatabaseSchema.ensureAiChatTables(db);
     await db.transaction((txn) async {
       await txn.delete(
+        'ai_chat_compactions',
+        where: 'conversation_id = ?',
+        whereArgs: [conversationId],
+      );
+      await txn.delete(
         'ai_chat_messages',
         where: 'conversation_id = ?',
         whereArgs: [conversationId],
@@ -3545,42 +3555,294 @@ class DatabaseService {
     return rows.isNotEmpty;
   }
 
+  /// 查询会话消息，默认按 `seq ASC, created_at ASC, rowid ASC` 排序；`includeArchived = false` 时仅返回活跃消息。
   Future<List<AiChatMessage>> listAiMessages(
     String conversationId, {
     int? limit,
+    bool includeArchived = false,
   }) async {
     final db = await database;
     await WorkspaceDatabaseSchema.ensureAiChatTables(db);
+    if (limit != null && limit <= 0) {
+      return const [];
+    }
+    final whereClause = includeArchived
+        ? 'conversation_id = ?'
+        : 'conversation_id = ? AND is_archived = 0';
+    if (limit != null) {
+      final rows = await db.query(
+        'ai_chat_messages',
+        where: whereClause,
+        whereArgs: [conversationId],
+        orderBy: 'seq DESC, created_at DESC, rowid DESC',
+        limit: limit,
+      );
+      return rows.map(AiChatMessage.fromMap).toList().reversed.toList();
+    }
     final rows = await db.query(
       'ai_chat_messages',
-      where: 'conversation_id = ?',
+      where: whereClause,
       whereArgs: [conversationId],
-      orderBy: 'created_at ASC, rowid ASC',
-      limit: limit,
+      orderBy: 'seq ASC, created_at ASC, rowid ASC',
     );
     return rows.map(AiChatMessage.fromMap).toList();
   }
 
-  Future<void> upsertAiMessage(
+  /// 插入或原位更新消息；若 `message.seq <= 0`，在事务内自动分配 `COALESCE(MAX(seq), 0) + 1` 并返回持久化后的实例。
+  /// 若 `message.seq > 0`（已存在记录），保留原 `seq` 不变。
+  Future<AiChatMessage> upsertAiMessage(
     AiChatMessage message, {
     bool updateConversationMeta = true,
   }) async {
     final db = await database;
     await WorkspaceDatabaseSchema.ensureAiChatTables(db);
+    late AiChatMessage persisted;
     await db.transaction((txn) async {
+      final existing = await txn.query(
+        'ai_chat_messages',
+        columns: ['seq'],
+        where: 'id = ?',
+        whereArgs: [message.id],
+        limit: 1,
+      );
+      final int assignedSeq;
+      if (existing.isNotEmpty) {
+        final existingSeq = (existing.first['seq'] as num?)?.toInt() ?? 0;
+        if (existingSeq > 0) {
+          assignedSeq = existingSeq;
+        } else if (message.seq > 0) {
+          assignedSeq = message.seq;
+        } else {
+          assignedSeq = await _nextAiMessageSeqInTxn(
+            txn,
+            message.conversationId,
+          );
+        }
+      } else if (message.seq > 0) {
+        assignedSeq = message.seq;
+      } else {
+        assignedSeq = await _nextAiMessageSeqInTxn(
+          txn,
+          message.conversationId,
+        );
+      }
+
+      persisted = assignedSeq == message.seq
+          ? message
+          : message.copyWith(seq: assignedSeq);
       await WorkspaceDatabaseSchema.upsertRowSafe(
         txn,
         'ai_chat_messages',
-        message.toMap(),
+        persisted.toMap(),
       );
       if (updateConversationMeta) {
         await _refreshConversationMetaInTxn(
           txn,
-          message.conversationId,
-          candidateUpdatedAt: message.updatedAt,
+          persisted.conversationId,
+          candidateUpdatedAt: persisted.updatedAt,
         );
       }
     });
+    return persisted;
+  }
+
+  Future<int> _nextAiMessageSeqInTxn(
+    Transaction txn,
+    String conversationId,
+  ) async {
+    final rows = await txn.rawQuery(
+      'SELECT COALESCE(MAX(seq), 0) + 1 AS next_seq '
+      'FROM ai_chat_messages WHERE conversation_id = ?',
+      [conversationId],
+    );
+    return (rows.first['next_seq'] as num?)?.toInt() ?? 1;
+  }
+
+  /// 专用于审阅卡片修改或写入后原位更新 `plan_json` / `commit_status` / `updated_at`，绝不改动正文与 `seq`。
+  Future<void> updateAiMessagePlanState(
+    String messageId, {
+    AiActionPlan? plan,
+    AiChatCommitStatus? commitStatus,
+  }) async {
+    final db = await database;
+    await WorkspaceDatabaseSchema.ensureAiChatTables(db);
+    await db.transaction((txn) async {
+      final existing = await txn.query(
+        'ai_chat_messages',
+        columns: ['id'],
+        where: 'id = ?',
+        whereArgs: [messageId],
+        limit: 1,
+      );
+      if (existing.isEmpty) return;
+
+      final updates = <String, Object?>{
+        'updated_at': DateTime.now().toUtc().toIso8601String(),
+        if (plan != null) 'plan_json': jsonEncode(plan.toJson()),
+        if (commitStatus != null) 'commit_status': commitStatus.value,
+      };
+      await txn.update(
+        'ai_chat_messages',
+        updates,
+        where: 'id = ?',
+        whereArgs: [messageId],
+      );
+    });
+  }
+
+  /// Append-Only 归档指定用户消息之后的整段本轮尾部（`seq > userSeq` 且截止到下一条未归档 `user` 消息前的所有非 `user` 记录）。
+  Future<int> archiveTurnTail(
+    String conversationId, {
+    required int userSeq,
+  }) async {
+    final db = await database;
+    await WorkspaceDatabaseSchema.ensureAiChatTables(db);
+    return db.transaction((txn) async {
+      final nextUserRows = await txn.rawQuery(
+        'SELECT MIN(seq) AS next_seq FROM ai_chat_messages '
+        'WHERE conversation_id = ? AND is_archived = 0 AND role = ? AND seq > ?',
+        [conversationId, 'user', userSeq],
+      );
+      final nextUserSeq = (nextUserRows.first['next_seq'] as num?)?.toInt();
+      final nowIso = DateTime.now().toUtc().toIso8601String();
+
+      final archivedCount = nextUserSeq != null
+          ? await txn.update(
+              'ai_chat_messages',
+              {'is_archived': 1, 'updated_at': nowIso},
+              where:
+                  'conversation_id = ? AND is_archived = 0 AND role != ? AND seq > ? AND seq < ?',
+              whereArgs: [conversationId, 'user', userSeq, nextUserSeq],
+            )
+          : await txn.update(
+              'ai_chat_messages',
+              {'is_archived': 1, 'updated_at': nowIso},
+              where:
+                  'conversation_id = ? AND is_archived = 0 AND role != ? AND seq > ?',
+              whereArgs: [conversationId, 'user', userSeq],
+            );
+
+      if (archivedCount > 0) {
+        final convRows = await txn.query(
+          'ai_chat_conversations',
+          columns: ['last_usage_seq'],
+          where: 'id = ?',
+          whereArgs: [conversationId],
+          limit: 1,
+        );
+        if (convRows.isNotEmpty) {
+          final lastUsageSeq =
+              (convRows.first['last_usage_seq'] as num?)?.toInt() ?? 0;
+          if (lastUsageSeq > userSeq) {
+            await txn.update(
+              'ai_chat_conversations',
+              {
+                'last_prompt_tokens': 0,
+                'last_total_tokens': 0,
+                'last_usage_seq': 0,
+              },
+              where: 'id = ?',
+              whereArgs: [conversationId],
+            );
+          }
+        }
+        await _refreshConversationMetaInTxn(txn, conversationId);
+      }
+      return archivedCount;
+    });
+  }
+
+  /// 更新会话级上下文 token 账本字段（原位 UPDATE）。
+  Future<void> updateAiConversationUsage(
+    String conversationId, {
+    required int lastPromptTokens,
+    required int lastTotalTokens,
+    required int lastUsageSeq,
+    int? contextWindowLimit,
+  }) async {
+    final db = await database;
+    await WorkspaceDatabaseSchema.ensureAiChatTables(db);
+    await db.update(
+      'ai_chat_conversations',
+      {
+        'last_prompt_tokens': lastPromptTokens,
+        'last_total_tokens': lastTotalTokens,
+        'last_usage_seq': lastUsageSeq,
+        if (contextWindowLimit != null)
+          'context_window_limit': contextWindowLimit,
+      },
+      where: 'id = ?',
+      whereArgs: [conversationId],
+    );
+  }
+
+  /// 写入新压缩节点（在事务内校验会话存在且 `compactedThroughSeq > latest_compaction_seq`，并同步更新会话 `latest_compaction_seq`）。
+  Future<AiChatCompaction?> insertAiCompaction(
+    AiChatCompaction compaction,
+  ) async {
+    final db = await database;
+    await WorkspaceDatabaseSchema.ensureAiChatTables(db);
+    return db.transaction((txn) async {
+      final convRows = await txn.query(
+        'ai_chat_conversations',
+        columns: ['id', 'latest_compaction_seq'],
+        where: 'id = ?',
+        whereArgs: [compaction.conversationId],
+        limit: 1,
+      );
+      if (convRows.isEmpty) return null;
+      final latestSeq =
+          (convRows.first['latest_compaction_seq'] as num?)?.toInt() ?? 0;
+      if (compaction.compactedThroughSeq <= 0 ||
+          compaction.compactedThroughSeq <= latestSeq) {
+        return null;
+      }
+
+      await WorkspaceDatabaseSchema.upsertRowSafe(
+        txn,
+        'ai_chat_compactions',
+        compaction.toMap(),
+      );
+      await txn.update(
+        'ai_chat_conversations',
+        {
+          'latest_compaction_seq': compaction.compactedThroughSeq,
+          'last_prompt_tokens': 0,
+          'last_total_tokens': 0,
+          'last_usage_seq': 0,
+        },
+        where: 'id = ?',
+        whereArgs: [compaction.conversationId],
+      );
+      return compaction;
+    });
+  }
+
+  Future<AiChatCompaction?> getLatestAiCompaction(String conversationId) async {
+    final db = await database;
+    await WorkspaceDatabaseSchema.ensureAiChatTables(db);
+    final rows = await db.query(
+      'ai_chat_compactions',
+      where: 'conversation_id = ?',
+      whereArgs: [conversationId],
+      orderBy: 'compacted_through_seq DESC, created_at DESC, rowid DESC',
+      limit: 1,
+    );
+    return rows.isEmpty ? null : AiChatCompaction.fromMap(rows.first);
+  }
+
+  Future<List<AiChatCompaction>> listAiCompactions(
+    String conversationId,
+  ) async {
+    final db = await database;
+    await WorkspaceDatabaseSchema.ensureAiChatTables(db);
+    final rows = await db.query(
+      'ai_chat_compactions',
+      where: 'conversation_id = ?',
+      whereArgs: [conversationId],
+      orderBy: 'compacted_through_seq ASC, created_at ASC, rowid ASC',
+    );
+    return rows.map(AiChatCompaction.fromMap).toList();
   }
 
   Future<void> deleteAiMessage(String messageId) async {
@@ -3626,9 +3888,10 @@ class DatabaseService {
     )?.toUtc();
     final msgRows = await txn.query(
       'ai_chat_messages',
-      where: 'conversation_id = ?',
+      where:
+          "conversation_id = ? AND is_archived = 0 AND entry_type = 'message'",
       whereArgs: [conversationId],
-      orderBy: 'created_at DESC, rowid DESC',
+      orderBy: 'seq DESC, created_at DESC, rowid DESC',
     );
     final preview = msgRows.isEmpty
         ? ''

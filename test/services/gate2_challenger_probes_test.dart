@@ -21,6 +21,7 @@ import 'package:simple_schedule/providers/cloud_sync_provider.dart';
 import 'package:simple_schedule/providers/schedule_provider.dart';
 import 'package:simple_schedule/providers/settings_provider.dart';
 import 'package:simple_schedule/providers/workspace_provider.dart';
+import 'package:simple_schedule/services/agent/context_window_builder.dart';
 import 'package:simple_schedule/services/ai_gateway_service.dart';
 import 'package:simple_schedule/services/database_schema.dart';
 import 'package:simple_schedule/services/database_service.dart';
@@ -86,6 +87,79 @@ class _DelayedGateway implements RichAiGateway {
     calls++;
     final text = await gate.future;
     return AiCompletionResult(content: text);
+  }
+}
+
+class _ProbeAgentGateway implements AgentAiGateway {
+  _ProbeAgentGateway(this.responses);
+  final List<AiCompletionResult> responses;
+  int _index = 0;
+
+  @override
+  Future<AiCompletionResult> completeAgentTurn({
+    required List<AiChatTurn> messages,
+    List<AiToolDefinition> tools = const [],
+    String? toolChoice,
+    AiResponseFormat responseFormat = AiResponseFormat.text,
+    int? maxTokens,
+    double temperature = 0.2,
+    AiCancelToken? cancelToken,
+    ValueChanged<String>? onDelta,
+    ValueChanged<String>? onReasoningDelta,
+  }) async {
+    final res = responses[_index.clamp(0, responses.length - 1)];
+    _index++;
+    if (res.content.isNotEmpty) {
+      onDelta?.call(res.content);
+    }
+    return res;
+  }
+
+  @override
+  Future<AiCompletionResult> completeRich({
+    required String systemPrompt,
+    required String userPrompt,
+    List<AiChatTurn> history = const [],
+    List<AiImagePayload> images = const [],
+    AiResponseFormat responseFormat = AiResponseFormat.text,
+    int? maxTokens,
+    double temperature = 0.2,
+    AiCancelToken? cancelToken,
+    ValueChanged<String>? onDelta,
+    ValueChanged<String>? onReasoningDelta,
+  }) {
+    return completeAgentTurn(
+      messages: [
+        AiChatTurn(role: 'system', content: systemPrompt),
+        ...history,
+        AiChatTurn(role: 'user', content: userPrompt, images: images),
+      ],
+      responseFormat: responseFormat,
+      maxTokens: maxTokens,
+      temperature: temperature,
+      cancelToken: cancelToken,
+      onDelta: onDelta,
+      onReasoningDelta: onReasoningDelta,
+    );
+  }
+
+  @override
+  Future<String> complete({
+    required String systemPrompt,
+    required String userPrompt,
+    List<int>? imageBytes,
+    String? imageMimeType,
+    List<AiImagePayload>? extraImages,
+    AiCancelToken? cancelToken,
+    ValueChanged<String>? onDelta,
+  }) async {
+    final res = await completeRich(
+      systemPrompt: systemPrompt,
+      userPrompt: userPrompt,
+      cancelToken: cancelToken,
+      onDelta: onDelta,
+    );
+    return res.content;
   }
 }
 
@@ -680,24 +754,33 @@ def quicksort_very_long_function_name_for_380dp_overflow_check(array_input):
           await tester.pumpAndSettle();
           expect(errors, isEmpty, reason: 'AiChatPage empty canvas overflowed: $errors');
 
-          // 2. QuickAiCommandOverlay via HomePage at 380x800 + 1.3x + 300px keyboard + plan result
-          final planGw = _DelayedGateway(
-            Completer<String>()
-              ..complete(
-                jsonEncode({
-                  'workflowKind': 'notice_schedule_ddl',
-                  'summary': '已提取 1 条高数 DDL（380dp 1.3x 溢出校验）',
-                  'taskEvents': [
-                    {
-                      'subjectName': '高数',
-                      'kind': 'ddl',
-                      'title': '高数第四章作业提交',
-                      'dueAt': '2026-12-10 23:59',
-                    },
-                  ],
-                }),
-              ),
-          );
+          // 2. QuickAiCommandOverlay via HomePage at 380x800 + 1.3x + 300px keyboard + stage_workspace_plan tool call
+          final planGw = _ProbeAgentGateway([
+            AiCompletionResult(
+              content: '',
+              toolCalls: [
+                AiToolCall(
+                  id: 'call-probe-11',
+                  name: 'stage_workspace_plan',
+                  argumentsJson: jsonEncode({
+                    'workflowKind': 'notice_schedule_ddl',
+                    'summary': '已提取 1 条高数 DDL（380dp 1.3x 溢出校验）',
+                    'taskEvents': [
+                      {
+                        'subjectName': '高数',
+                        'kind': 'ddl',
+                        'title': '高数第四章作业提交',
+                        'dueAt': '2026-12-10 23:59',
+                      },
+                    ],
+                  }),
+                ),
+              ],
+            ),
+            const AiCompletionResult(
+              content: '已为您提取高数第四章作业截止日期，请审阅后处理。',
+            ),
+          ]);
           await tester.pumpWidget(
             MultiProvider(
               providers: [
@@ -794,4 +877,542 @@ def quicksort_very_long_function_name_for_380dp_overflow_check(array_input):
       },
     );
   });
+
+  group('Stage 2 Agent Harness Challenger Probes (Gate 2)', () {
+    test('Probe 12 (BUG): post-compaction contextUsageTokens must drop below pre-compaction lastTotalTokens and avoid thrashing', () async {
+      final raw = await databaseFactoryFfi.openDatabase(
+        inMemoryDatabasePath,
+        options: OpenDatabaseOptions(
+          version: WorkspaceDatabaseSchema.version,
+          singleInstance: false,
+          onConfigure: DatabaseService.onConfigure,
+          onCreate: DatabaseService.onCreate,
+        ),
+      );
+      addTearDown(raw.close);
+      final db = DatabaseService.withDatabase(raw);
+
+      var compactionCount = 0;
+      var turnIndex = 0;
+      final gw = _ProbeAgentGateway([]);
+
+      // Custom gateway that simulates:
+      // - Turns 1..3 returning usage totalTokens=5000 (crossing 75% of 6000 = 4500)
+      // - Compaction call returning a short summary
+      // - Turn 4 returning NO usage (e.g. stream_options fallback / legacy provider)
+      final customGw = _CallbackAgentGateway((messages, tools, toolChoice, onDelta, onReasoningDelta) async {
+        if (messages.first.content.contains('对话上下文压缩摘要助手')) {
+          compactionCount++;
+          return const AiCompletionResult(content: '- 早期对话已压缩摘要');
+        }
+        turnIndex++;
+        if (turnIndex <= 3) {
+          return AiCompletionResult(
+            content: '第 $turnIndex 轮回答',
+            usage: const AiTokenUsage(
+              promptTokens: 4800,
+              completionTokens: 200,
+              totalTokens: 5000,
+            ),
+          );
+        }
+        // Turn 4 returns null usage (simulating provider without usage)
+        return const AiCompletionResult(content: '第 4 轮无 usage 回答');
+      });
+      // keep gw referenced
+      expect(gw, isNotNull);
+
+      final provider = AiChatProvider(
+        db: db,
+        gatewayOverride: customGw,
+        contextWindowLimit: 6000,
+        compactionPolicy: const CompactionPolicy(
+          autoCompactRatio: 0.75, // 4500
+          targetPostCompactRatio: 0.55,
+          keepRecentTurns: 1,
+          minKeepRecentTurns: 1,
+          minCompactDeltaTokens: 200,
+          minNetSavingsTokens: 50,
+          estimatedSummaryTokens: 20,
+        ),
+      );
+      await provider.init();
+
+      await provider.sendMessage(
+        promptOverride: '第一轮较长问题用于累积足够多可压缩净收益，包含足够汉字以超过阈值' * 4,
+        consentGranted: true,
+      );
+      await provider.sendMessage(
+        promptOverride: '第二轮较长问题用于累积足够多可压缩净收益，包含足够汉字以超过阈值' * 4,
+        consentGranted: true,
+      );
+      await provider.sendMessage(
+        promptOverride: '第三轮触发自动压缩',
+        consentGranted: true,
+      );
+      await provider.waitForBackgroundCompaction();
+
+      expect(compactionCount, 1);
+      expect(provider.activeCompactions.length, 1);
+      // BUG check: After compacting Turns 1..2 (compactedThroughSeq < lastUsageSeq),
+      // contextUsageTokens MUST drop well below pre-compaction 5000!
+      expect(
+        provider.contextUsageTokens,
+        lessThan(4500),
+        reason: 'contextUsageTokens stayed stuck at pre-compaction lastTotalTokens=${provider.contextUsageTokens}',
+      );
+
+      // Turn 4 (short message, no usage returned): must NOT thrash into a 2nd compaction!
+      await provider.sendMessage(
+        promptOverride: '第四轮短提问',
+        consentGranted: true,
+      );
+      await provider.waitForBackgroundCompaction();
+      expect(
+        compactionCount,
+        1,
+        reason: 'Auto-compaction thrashed on Turn 4 because stale lastTotalTokens was not invalidated by compaction',
+      );
+      provider.dispose();
+    });
+
+    test('Probe 13 (BUG): non-SSE JSON tool_call omitting id must not break TurnGroup validation', () async {
+      final client = MockClient((request) async {
+        return http.Response.bytes(
+          utf8.encode(
+            jsonEncode({
+              'choices': [
+                {
+                  'finish_reason': 'tool_calls',
+                  'message': {
+                    'content': null,
+                    'tool_calls': [
+                      {
+                        'type': 'function',
+                        'function': {
+                          'name': 'query_schedule',
+                          'arguments': '{"scope":"today"}',
+                        },
+                      },
+                    ],
+                  },
+                },
+              ],
+            }),
+          ),
+          200,
+          headers: {'content-type': 'application/json'},
+        );
+      });
+
+      final gateway = UnifiedAiGateway(
+        config: const AiGatewayConfig(
+          routeMode: AiRouteMode.customApiKey,
+          apiUrl: 'https://api.deepseek.com',
+          apiKey: 'sk-test',
+          modelName: 'deepseek-chat',
+        ),
+        client: client,
+      );
+
+      final result = await gateway.completeAgentTurn(
+        messages: const [AiChatTurn(role: 'user', content: '今天有什么课')],
+      );
+      expect(result.toolCalls.length, 1);
+      expect(
+        result.toolCalls.first.id.trim().isNotEmpty,
+        isTrue,
+        reason: 'Non-SSE _parseToolCallsList left id empty while SSE synthesizes call_fallback_0, causing TurnGroup to be dropped!',
+      );
+    });
+
+    test('Probe 14: stream_options fallback is strictly blocked once onReasoningDelta has emitted', () async {
+      var requestCount = 0;
+      final client = MockClient.streaming((request, bodyStream) async {
+        requestCount++;
+        final sse = [
+          'data: {"choices":[{"delta":{"reasoning_content":"先思考一下"}}]}\n\n',
+          'data: {"error":{"message":"stream_options is not supported"}}\n\n',
+        ].join();
+        return http.StreamedResponse(
+          Stream.value(utf8.encode(sse)),
+          200,
+          headers: {'content-type': 'text/event-stream; charset=utf-8'},
+        );
+      });
+
+      final gateway = UnifiedAiGateway(
+        config: const AiGatewayConfig(
+          routeMode: AiRouteMode.customApiKey,
+          apiUrl: 'https://api.deepseek.com',
+          apiKey: 'sk-test',
+          modelName: 'deepseek-reasoner',
+        ),
+        client: client,
+      );
+
+      final reasoning = <String>[];
+      await expectLater(
+        () => gateway.completeAgentTurn(
+          messages: const [AiChatTurn(role: 'user', content: 'hi')],
+          onDelta: (_) {},
+          onReasoningDelta: reasoning.add,
+        ),
+        throwsA(isA<AiGatewayException>()),
+      );
+      expect(requestCount, 1);
+      expect(reasoning.join(), '先思考一下');
+    });
+
+    testWidgets(
+      'Probe 15: 380dp + 1.3x + 300px keyboard with full AiPlanPreviewCard (all 5 entity kinds, committed+undo) and QuickAiCommandOverlay streaming pills & committed state',
+      (tester) async {
+        final raw = await tester.runAsync(() async {
+          SharedPreferences.setMockInitialValues({});
+          return databaseFactoryFfi.openDatabase(
+            inMemoryDatabasePath,
+            options: OpenDatabaseOptions(
+              version: WorkspaceDatabaseSchema.version,
+              singleInstance: false,
+              onConfigure: DatabaseService.onConfigure,
+              onCreate: DatabaseService.onCreate,
+            ),
+          );
+        });
+        final db = DatabaseService.withDatabase(raw!);
+        final settings = SettingsProvider();
+        await tester.runAsync(() => settings.init());
+        await tester.runAsync(
+          () => settings.setAiDataConsent(settings.aiRouteMode, true),
+        );
+        final schedule = _TestScheduleProvider(semesterId: defaultSetId);
+        final workspace = WorkspaceProvider(db: db);
+        await tester.runAsync(() => workspace.syncSemester(defaultSetId));
+        final cloud = CloudSyncProvider(db: db);
+        await tester.runAsync(
+          () => cloud.init(supabaseUrl: '', supabaseAnonKey: ''),
+        );
+
+        final streamGate = Completer<AiCompletionResult>();
+        final gw = _CallbackAgentGateway((
+          messages,
+          tools,
+          toolChoice,
+          onDelta,
+          onReasoningDelta,
+        ) async {
+          if (messages.last.role == 'user') {
+            return const AiCompletionResult(
+              content: '',
+              toolCalls: [
+                AiToolCall(
+                  id: 'tc-long-1',
+                  name: 'generate_quizzes',
+                  argumentsJson: '{"subjectName":"数据结构与算法分析及高级应用课程"}',
+                ),
+              ],
+            );
+          }
+          onDelta?.call('正在汇总出题结果与课程知识点…');
+          return streamGate.future;
+        });
+
+        final chat = AiChatProvider(db: db, gatewayOverride: gw);
+        await tester.runAsync(() => chat.init());
+
+        await tester.runAsync(() async {
+          final conv = AiChatConversation(id: 'conv-full-card', title: '全量卡片');
+          await db.upsertAiConversation(conv);
+          await db.upsertAiMessage(
+            AiChatMessage(
+              id: 'u-fc',
+              conversationId: conv.id,
+              role: 'user',
+              content: '整理完整学习计划',
+            ),
+          );
+          await db.upsertAiMessage(
+            AiChatMessage(
+              id: 'a-fc',
+              conversationId: conv.id,
+              role: 'assistant',
+              mode: AiChatMessageMode.plan,
+              content: '已为您整理全模块学习计划。',
+              commitStatus: AiChatCommitStatus.committed,
+              plan: AiActionPlan(
+                workflowKind: AiWorkflowKind.syllabusInit,
+                summary: '全模块测试计划',
+                activeSemesterId: defaultSetId,
+                activeSemesterName: '2026年秋季学期超长课表名称测试',
+                subjects: [
+                  StagedSubjectOp(
+                    id: 'sub-op-1',
+                    resolutionKey: 'alg',
+                    subjectId: 'sub-1',
+                    semesterId: defaultSetId,
+                    name: '数据结构与算法分析',
+                    teacher: '张教授',
+                    colorValue: presetColors[0],
+                    isNew: true,
+                    sourceFile: 'syllabus_2026_fall_final_v2.pdf',
+                  ),
+                ],
+                scheduleSlots: [
+                  StagedScheduleSlotOp(
+                    id: 'slot-op-1',
+                    slotId: 'sl-1',
+                    resolutionKey: 'alg',
+                    subjectId: 'sub-1',
+                    subjectName: '数据结构与算法分析',
+                    day: 2,
+                    startPeriod: 3,
+                    duration: 2,
+                    room: '逸夫楼阶梯教室302',
+                    activeWeeks: const [1, 2, 3, 4],
+                  ),
+                ],
+                taskEvents: [
+                  StagedTaskEventOp(
+                    id: 'task-op-1',
+                    resolutionKey: 'alg',
+                    subjectName: '数据结构与算法分析',
+                    isPossibleDuplicate: true,
+                    event: TaskEvent(
+                      id: 't-fc-1',
+                      semesterId: defaultSetId,
+                      subjectId: 'sub-1',
+                      title: '红黑树与B+树综合实验报告提交',
+                      kind: TaskEventKind.exam,
+                      dueAt: DateTime(2026, 12, 20, 14, 30),
+                      location: '计算机学院实验中心机房A204',
+                    ),
+                  ),
+                ],
+                courseNotes: [
+                  StagedCourseNoteOp(
+                    id: 'note-op-1',
+                    resolutionKey: 'alg',
+                    subjectName: '数据结构与算法分析',
+                    note: CourseNote(
+                      id: 'cn-1',
+                      subjectId: 'sub-1',
+                      title: '第4章 平衡查找树核心性质归纳与旋转操作对比',
+                      markdown: 'AVL 与红黑树对比。',
+                      isPinned: true,
+                    ),
+                  ),
+                ],
+                quizQuestions: [
+                  StagedQuizQuestionOp(
+                    id: 'quiz-op-1',
+                    resolutionKey: 'alg',
+                    subjectName: '数据结构与算法分析',
+                    question: QuizQuestion(
+                      id: 'qq-1',
+                      subjectId: 'sub-1',
+                      chapter: '平衡树与索引结构专题',
+                      kind: QuizQuestionKind.single,
+                      stem: '红黑树插入后的旋转次数最多为几次？',
+                      options: const {'A': '1次', 'B': '2次', 'C': '3次', 'D': 'O(log n)次'},
+                      answer: 'B',
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          );
+          await chat.selectConversation(conv.id);
+        });
+
+        tester.view.physicalSize = const Size(380, 800);
+        tester.view.devicePixelRatio = 1.0;
+
+        final errors = <FlutterErrorDetails>[];
+        final oldOnError = FlutterError.onError;
+        FlutterError.onError = (details) {
+          errors.add(details);
+          oldOnError?.call(details);
+        };
+
+        try {
+          await tester.pumpWidget(
+            MultiProvider(
+              providers: [
+                ChangeNotifierProvider<ScheduleProvider>.value(value: schedule),
+                ChangeNotifierProvider<WorkspaceProvider>.value(value: workspace),
+                ChangeNotifierProvider<SettingsProvider>.value(value: settings),
+                ChangeNotifierProvider<CloudSyncProvider>.value(value: cloud),
+                ChangeNotifierProvider<AiChatProvider>.value(value: chat),
+              ],
+              child: MaterialApp(
+                theme: buildLightTheme(settings.seedColor),
+                builder: (context, child) {
+                  final mq = MediaQuery.of(context);
+                  return MediaQuery(
+                    data: mq.copyWith(
+                      size: const Size(380, 800),
+                      textScaler: const TextScaler.linear(1.3),
+                      viewInsets: const EdgeInsets.only(bottom: 300),
+                    ),
+                    child: child!,
+                  );
+                },
+                home: Scaffold(
+                  body: AiChatPage(
+                    dbOverride: db,
+                    gatewayOverride: gw,
+                    onOpenSubject: (_) {},
+                  ),
+                ),
+              ),
+            ),
+          );
+          await tester.pumpAndSettle();
+          expect(errors, isEmpty, reason: 'AiChatPage full committed plan card overflowed: $errors');
+
+          // QuickAiCommandOverlay streaming with long contextLabel + long tool pill
+          await tester.pumpWidget(
+            MultiProvider(
+              providers: [
+                ChangeNotifierProvider<ScheduleProvider>.value(value: schedule),
+                ChangeNotifierProvider<WorkspaceProvider>.value(value: workspace),
+                ChangeNotifierProvider<SettingsProvider>.value(value: settings),
+                ChangeNotifierProvider<CloudSyncProvider>.value(value: cloud),
+                ChangeNotifierProvider<AiChatProvider>.value(value: chat),
+              ],
+              child: MaterialApp(
+                theme: buildLightTheme(settings.seedColor),
+                builder: (context, child) {
+                  final mq = MediaQuery.of(context);
+                  return MediaQuery(
+                    data: mq.copyWith(
+                      size: const Size(380, 800),
+                      textScaler: const TextScaler.linear(1.3),
+                      viewInsets: const EdgeInsets.only(bottom: 300),
+                    ),
+                    child: child!,
+                  );
+                },
+                home: Scaffold(
+                  body: QuickAiCommandOverlay(
+                    contextLabel: '当前页：课程空间 · 数据结构与算法分析及高级应用',
+                    gatewayOverride: gw,
+                    dbOverride: db,
+                    onClose: () {},
+                    onJumpToFullAi: () {},
+                  ),
+                ),
+              ),
+            ),
+          );
+          await tester.pumpAndSettle();
+          await tester.enterText(find.byKey(const Key('quick_ai_input')), '出题');
+          await tester.tap(find.byKey(const Key('quick_ai_send_btn')));
+          for (var i = 0; i < 30; i++) {
+            await tester.pump(const Duration(milliseconds: 30));
+            if (chat.isStreaming && chat.streamingText.isNotEmpty) break;
+            await tester.runAsync(
+              () => Future<void>.delayed(const Duration(milliseconds: 30)),
+            );
+          }
+          await tester.pump();
+          expect(errors, isEmpty, reason: 'QuickAiCommandOverlay streaming overflowed: $errors');
+
+          streamGate.complete(const AiCompletionResult(content: '出题完成'));
+          for (var i = 0; i < 30; i++) {
+            await tester.pump(const Duration(milliseconds: 30));
+            if (!chat.isStreaming) break;
+            await tester.runAsync(
+              () => Future<void>.delayed(const Duration(milliseconds: 30)),
+            );
+          }
+          await tester.pumpAndSettle();
+          expect(errors, isEmpty, reason: 'QuickAiCommandOverlay settled overflowed: $errors');
+        } finally {
+          FlutterError.onError = oldOnError;
+          tester.view.resetPhysicalSize();
+          tester.view.resetDevicePixelRatio();
+          chat.dispose();
+          workspace.dispose();
+          schedule.dispose();
+          settings.dispose();
+          cloud.dispose();
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 40)),
+          );
+          await tester.runAsync(raw.close);
+        }
+      },
+    );
+  });
+}
+
+class _CallbackAgentGateway implements AgentAiGateway {
+  _CallbackAgentGateway(this._fn);
+
+  final Future<AiCompletionResult> Function(
+    List<AiChatTurn> messages,
+    List<AiToolDefinition> tools,
+    String? toolChoice,
+    ValueChanged<String>? onDelta,
+    ValueChanged<String>? onReasoningDelta,
+  ) _fn;
+
+  @override
+  Future<AiCompletionResult> completeAgentTurn({
+    required List<AiChatTurn> messages,
+    List<AiToolDefinition> tools = const [],
+    String? toolChoice,
+    AiResponseFormat responseFormat = AiResponseFormat.text,
+    int? maxTokens,
+    double temperature = 0.2,
+    AiCancelToken? cancelToken,
+    ValueChanged<String>? onDelta,
+    ValueChanged<String>? onReasoningDelta,
+  }) => _fn(messages, tools, toolChoice, onDelta, onReasoningDelta);
+
+  @override
+  Future<AiCompletionResult> completeRich({
+    required String systemPrompt,
+    required String userPrompt,
+    List<AiChatTurn> history = const [],
+    List<AiImagePayload> images = const [],
+    AiResponseFormat responseFormat = AiResponseFormat.text,
+    int? maxTokens,
+    double temperature = 0.2,
+    AiCancelToken? cancelToken,
+    ValueChanged<String>? onDelta,
+    ValueChanged<String>? onReasoningDelta,
+  }) => completeAgentTurn(
+    messages: [
+      AiChatTurn(role: 'system', content: systemPrompt),
+      ...history,
+      AiChatTurn(role: 'user', content: userPrompt, images: images),
+    ],
+    responseFormat: responseFormat,
+    maxTokens: maxTokens,
+    temperature: temperature,
+    cancelToken: cancelToken,
+    onDelta: onDelta,
+    onReasoningDelta: onReasoningDelta,
+  );
+
+  @override
+  Future<String> complete({
+    required String systemPrompt,
+    required String userPrompt,
+    List<int>? imageBytes,
+    String? imageMimeType,
+    List<AiImagePayload>? extraImages,
+    AiCancelToken? cancelToken,
+    ValueChanged<String>? onDelta,
+  }) async {
+    final r = await completeRich(
+      systemPrompt: systemPrompt,
+      userPrompt: userPrompt,
+      cancelToken: cancelToken,
+      onDelta: onDelta,
+    );
+    return r.content;
+  }
 }

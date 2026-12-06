@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:math' as math;
 
 import 'package:file_picker/file_picker.dart';
@@ -14,6 +15,7 @@ import '../../providers/cloud_sync_provider.dart';
 import '../../providers/schedule_provider.dart';
 import '../../providers/settings_provider.dart';
 import '../../providers/workspace_provider.dart';
+import '../../services/agent/agent_tools.dart';
 import '../../services/ai_commit_coordinator.dart';
 import '../../services/ai_gateway_service.dart';
 import '../../services/ai_orchestrator_service.dart';
@@ -228,7 +230,7 @@ class _AiChatPageState extends State<AiChatPage> {
     return null;
   }
 
-  Future<void> _send(BuildContext context) async {
+  Future<void> _send() async {
     final chat = context.read<AiChatProvider>();
     if (chat.isStreaming || _extractingFiles) return;
 
@@ -240,13 +242,36 @@ class _AiChatPageState extends State<AiChatPage> {
     }
 
     final settings = context.read<SettingsProvider>();
-    final snapshot = _buildContextSnapshot(context);
     final cloud = _tryReadCloud(context);
+    final effectiveGateway = _resolveEffectiveGateway(settings, cloud);
+
+    if ((prompt == '/compact' || prompt.startsWith('/compact ')) &&
+        usable.isEmpty) {
+      if (chat.isCompacting) return;
+      final beforeCount = chat.activeCompactions.length;
+      chat.setDraftPrompt(prompt);
+      await chat.sendMessage(
+        gateway: effectiveGateway,
+        settings: settings,
+      );
+      if (!mounted) return;
+      if (chat.activeCompactions.length > beforeCount) {
+        final latest = chat.activeCompactions.last;
+        AppToast.show(
+          context,
+          '已压缩上下文摘要（覆盖 ${latest.sourceMessageCount} 条记录）',
+        );
+      } else if (chat.errorMessage != null) {
+        AppToast.show(context, chat.errorMessage!);
+      }
+      return;
+    }
+
+    final snapshot = _buildContextSnapshot(context);
     final consented = await _ensureConsent(context, settings);
     if (!consented || !mounted) return;
 
     chat.setDraftPrompt(prompt);
-    final effectiveGateway = _resolveEffectiveGateway(settings, cloud);
 
     await chat.sendMessage(
       gateway: effectiveGateway,
@@ -257,10 +282,34 @@ class _AiChatPageState extends State<AiChatPage> {
     if (mounted) _scrollToBottomSoon();
   }
 
+  Future<void> _compactContext() async {
+    final chat = context.read<AiChatProvider>();
+    if (chat.isStreaming || chat.isCompacting) return;
+
+    final settings = context.read<SettingsProvider>();
+    final cloud = _tryReadCloud(context);
+    final effectiveGateway = _resolveEffectiveGateway(settings, cloud);
+    final created = await chat.compactNow(
+      gateway: effectiveGateway,
+      settings: settings,
+    );
+    if (!mounted) return;
+    if (created != null) {
+      AppToast.show(
+        context,
+        '已压缩上下文摘要（覆盖 ${created.sourceMessageCount} 条记录）',
+      );
+    } else {
+      AppToast.show(
+        context,
+        chat.errorMessage ?? '暂无可压缩的历史对话',
+      );
+    }
+  }
+
   Future<void> _retryMessage(
     BuildContext context,
     String messageId, {
-    bool forceChatMode = false,
     bool retryTextOnly = false,
   }) async {
     final chat = context.read<AiChatProvider>();
@@ -275,7 +324,6 @@ class _AiChatPageState extends State<AiChatPage> {
     final effectiveGateway = _resolveEffectiveGateway(settings, cloud);
     await chat.retryMessage(
       messageId,
-      forceChatMode: forceChatMode,
       retryTextOnly: retryTextOnly,
       gateway: effectiveGateway,
       settings: settings,
@@ -318,9 +366,6 @@ class _AiChatPageState extends State<AiChatPage> {
       if (!mounted) return;
       if (extracted.isNotEmpty) {
         chat.addDraftAttachments(extracted);
-        if (!chat.planMode) {
-          chat.setPlanMode(true);
-        }
       }
     } catch (e) {
       if (mounted) {
@@ -357,7 +402,6 @@ class _AiChatPageState extends State<AiChatPage> {
         );
         if (!mounted) return;
         chat.addDraftAttachments([att]);
-        if (!chat.planMode) chat.setPlanMode(true);
       } else if (imgPayload.hasBytes) {
         final att = await DocumentExtractService.extractFromBytes(
           bytes: imgPayload.bytes!,
@@ -367,7 +411,6 @@ class _AiChatPageState extends State<AiChatPage> {
         );
         if (!mounted) return;
         chat.addDraftAttachments([att]);
-        if (!chat.planMode) chat.setPlanMode(true);
       }
     } finally {
       if (mounted) {
@@ -390,7 +433,6 @@ class _AiChatPageState extends State<AiChatPage> {
         );
         if (!mounted) return;
         chat.addDraftAttachments([att]);
-        if (!chat.planMode) chat.setPlanMode(true);
         return;
       }
       if (imgPayload.hasBytes) {
@@ -402,7 +444,6 @@ class _AiChatPageState extends State<AiChatPage> {
         );
         if (!mounted) return;
         chat.addDraftAttachments([att]);
-        if (!chat.planMode) chat.setPlanMode(true);
         return;
       }
     }
@@ -428,7 +469,6 @@ class _AiChatPageState extends State<AiChatPage> {
           truncationNote: budgeted.truncationNote,
         ),
       ]);
-      if (!chat.planMode) chat.setPlanMode(true);
     } else {
       final current = _promptCtrl.text.trim();
       final next = current.isEmpty ? text : '$current\n$text';
@@ -1175,15 +1215,14 @@ class _AiChatPageState extends State<AiChatPage> {
                             avatar: Icon(tpl.icon, size: 14),
                             label: Text(
                               tpl.label,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
                               style: AppTypography.uiStyle(fontSize: 12),
                             ),
                             visualDensity: VisualDensity.compact,
-                            selected:
-                                chat.planMode &&
-                                chat.selectedWorkflow == tpl.kind,
+                            selected: chat.selectedWorkflow == tpl.kind,
                             onSelected: (sel) {
                               if (sel) {
-                                chat.setPlanMode(true);
                                 chat.setSelectedWorkflow(tpl.kind);
                                 if (_promptCtrl.text.trim().isEmpty) {
                                   chat.setDraftPrompt(tpl.hintPrompt);
@@ -1235,6 +1274,125 @@ class _AiChatPageState extends State<AiChatPage> {
     );
   }
 
+  static bool _isToolResultError(String rawJson) {
+    try {
+      final decoded = jsonDecode(rawJson);
+      if (decoded is Map && decoded['ok'] == false) return true;
+    } catch (_) {}
+    return false;
+  }
+
+  List<_ThreadDisplayEntry> _buildThreadEntries(
+    List<AiChatMessage> rawMessages,
+    List<AiChatCompaction> compactions,
+  ) {
+    final entries = <_ThreadDisplayEntry>[];
+    AiChatMessage? lastUser;
+    final pendingByCallId = <String, _ToolSummaryPillData>{};
+    final pendingOrder = <String>[];
+    final extraPending = <_ToolSummaryPillData>[];
+
+    void resetPendingTools() {
+      pendingByCallId.clear();
+      pendingOrder.clear();
+      extraPending.clear();
+    }
+
+    List<_ToolSummaryPillData> collectPendingTools() {
+      return [
+        for (final id in pendingOrder)
+          if (pendingByCallId[id] != null) pendingByCallId[id]!,
+        ...extraPending,
+      ];
+    }
+
+    for (final msg in rawMessages) {
+      if (msg.isArchived) continue;
+      switch (msg.entryType) {
+        case AiMessageEntryType.toolCall:
+          for (final tc in msg.toolCalls) {
+            final label = AgentToolRegistry.progressLabel(
+              tc.name,
+              tc.tryDecodeArguments(),
+              isCompleted: true,
+            );
+            if (!pendingByCallId.containsKey(tc.id)) {
+              pendingOrder.add(tc.id);
+            }
+            pendingByCallId[tc.id] = _ToolSummaryPillData(label: label);
+          }
+        case AiMessageEntryType.toolResult:
+          final isErr = _isToolResultError(msg.content);
+          final label = AgentToolRegistry.progressLabel(
+            msg.toolName ?? '',
+            null,
+            isCompleted: true,
+            isError: isErr,
+          );
+          final callId = msg.toolCallId;
+          if (callId != null && callId.isNotEmpty) {
+            if (!pendingByCallId.containsKey(callId)) {
+              pendingOrder.add(callId);
+            }
+            pendingByCallId[callId] = _ToolSummaryPillData(
+              label: label,
+              isError: isErr,
+            );
+          } else {
+            extraPending.add(
+              _ToolSummaryPillData(label: label, isError: isErr),
+            );
+          }
+        case AiMessageEntryType.message:
+          if (msg.isUser) {
+            resetPendingTools();
+            lastUser = msg;
+            entries.add(_ThreadDisplayEntry(message: msg));
+          } else if (msg.isAssistant) {
+            entries.add(
+              _ThreadDisplayEntry(
+                message: msg,
+                precedingUser: lastUser,
+                toolSummaries: List<_ToolSummaryPillData>.unmodifiable(
+                  collectPendingTools(),
+                ),
+              ),
+            );
+            resetPendingTools();
+          }
+      }
+    }
+
+    if (entries.isEmpty || compactions.isEmpty) {
+      return entries;
+    }
+
+    final sortedCompactions = List<AiChatCompaction>.from(compactions)
+      ..sort((a, b) => a.compactedThroughSeq.compareTo(b.compactedThroughSeq));
+    final compactionAtIndex = <int, AiChatCompaction>{};
+    for (final comp in sortedCompactions) {
+      if (comp.compactedThroughSeq <= 0) continue;
+      var matchedIndex = -1;
+      for (var i = 0; i < entries.length; i++) {
+        if (entries[i].message.seq == comp.compactedThroughSeq) {
+          matchedIndex = i;
+          break;
+        }
+        if (entries[i].message.seq < comp.compactedThroughSeq) {
+          matchedIndex = i;
+        }
+      }
+      if (matchedIndex != -1) {
+        compactionAtIndex[matchedIndex] = comp;
+      }
+    }
+
+    return [
+      for (var i = 0; i < entries.length; i++)
+        entries[i].copyWith(compactionAfter: compactionAtIndex[i]),
+    ];
+  }
+
   Widget _buildThreadCanvas(
     BuildContext context, {
     required AiChatProvider chat,
@@ -1242,7 +1400,10 @@ class _AiChatPageState extends State<AiChatPage> {
     required bool wide,
   }) {
     final horizontalPad = wide ? 24.0 : 12.0;
-    final messages = chat.activeMessages;
+    final entries = _buildThreadEntries(
+      chat.activeMessages,
+      chat.activeCompactions,
+    );
 
     return Column(
       children: [
@@ -1259,25 +1420,29 @@ class _AiChatPageState extends State<AiChatPage> {
                   horizontalPad,
                   16,
                 ),
-                itemCount: messages.length + (chat.isStreaming ? 1 : 0),
+                itemCount: entries.length + (chat.isStreaming ? 1 : 0),
                 itemBuilder: (context, index) {
-                  if (index < messages.length) {
-                    final msg = messages[index];
-                    if (msg.isUser) {
-                      return _buildUserBubble(context, msg);
+                  if (index < entries.length) {
+                    final entry = entries[index];
+                    final msg = entry.message;
+                    final bubble = msg.isUser
+                        ? _buildUserBubble(context, msg)
+                        : _buildAssistantTurn(
+                            context,
+                            chat: chat,
+                            message: msg,
+                            precedingUser: entry.precedingUser,
+                            toolSummaries: entry.toolSummaries,
+                          );
+                    if (entry.compactionAfter == null) {
+                      return bubble;
                     }
-                    AiChatMessage? precedingUser;
-                    for (var i = index - 1; i >= 0; i--) {
-                      if (messages[i].isUser) {
-                        precedingUser = messages[i];
-                        break;
-                      }
-                    }
-                    return _buildAssistantTurn(
-                      context,
-                      chat: chat,
-                      message: msg,
-                      precedingUser: precedingUser,
+                    return Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        bubble,
+                        _CompactionDivider(compaction: entry.compactionAfter!),
+                      ],
                     );
                   }
                   return _buildStreamingAssistantTurn(context, chat);
@@ -1414,16 +1579,13 @@ class _AiChatPageState extends State<AiChatPage> {
     required AiChatProvider chat,
     required AiChatMessage message,
     required AiChatMessage? precedingUser,
+    List<_ToolSummaryPillData> toolSummaries = const [],
   }) {
     final cs = Theme.of(context).colorScheme;
     final wsColors = WorkspaceColors.of(context);
     final hasReasoning = message.reasoningContent.trim().isNotEmpty;
     final reasoningExpanded = _expandedReasoningIds.contains(message.id);
 
-    final isJsonError =
-        message.hasError &&
-        (message.errorMessage!.contains('JSON') ||
-            message.mode == AiChatMessageMode.plan);
     final isAuthOrQuotaError =
         message.hasError &&
         (message.errorMessage!.contains('设置') ||
@@ -1457,6 +1619,23 @@ class _AiChatPageState extends State<AiChatPage> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
+                if (toolSummaries.isNotEmpty) ...[
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 8),
+                    child: Wrap(
+                      spacing: 6,
+                      runSpacing: 6,
+                      children: [
+                        for (final tool in toolSummaries)
+                          _ToolStatusPill(
+                            label: tool.label,
+                            isCompleted: true,
+                            isError: tool.isError,
+                          ),
+                      ],
+                    ),
+                  ),
+                ],
                 if (hasReasoning) ...[
                   InkWell(
                     borderRadius: BorderRadius.circular(6),
@@ -1478,12 +1657,16 @@ class _AiChatPageState extends State<AiChatPage> {
                             color: cs.onSurfaceVariant,
                           ),
                           const SizedBox(width: 5),
-                          Text(
-                            '思考过程',
-                            style: AppTypography.uiStyle(
-                              fontSize: 12,
-                              fontWeight: FontWeight.w600,
-                              color: cs.onSurfaceVariant,
+                          Flexible(
+                            child: Text(
+                              '思考过程',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: AppTypography.uiStyle(
+                                fontSize: 12,
+                                fontWeight: FontWeight.w600,
+                                color: cs.onSurfaceVariant,
+                              ),
                             ),
                           ),
                           Icon(
@@ -1625,16 +1808,6 @@ class _AiChatPageState extends State<AiChatPage> {
                                 ),
                                 icon: const Icon(Icons.refresh, size: 14),
                                 label: const Text('纯文本重试'),
-                              ),
-                            if (isJsonError)
-                              TextButton(
-                                onPressed: () => _retryMessage(
-                                  context,
-                                  message.id,
-                                  forceChatMode: true,
-                                  retryTextOnly: needsTextOnlyRetry,
-                                ),
-                                child: const Text('改为普通对话重试'),
                               ),
                             if (isAuthOrQuotaError &&
                                 widget.onOpenAiSettings != null)
@@ -1781,6 +1954,8 @@ class _AiChatPageState extends State<AiChatPage> {
                         chat.stageStatus.isNotEmpty
                             ? chat.stageStatus
                             : '正在思考…',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
                         style: AppTypography.uiStyle(
                           fontSize: 12.5,
                           fontWeight: FontWeight.w600,
@@ -1790,6 +1965,21 @@ class _AiChatPageState extends State<AiChatPage> {
                     ),
                   ],
                 ),
+                if (chat.activeToolCalls.isNotEmpty) ...[
+                  const SizedBox(height: 8),
+                  Wrap(
+                    spacing: 6,
+                    runSpacing: 6,
+                    children: [
+                      for (final item in chat.activeToolCalls)
+                        _ToolStatusPill(
+                          label: item.label,
+                          isCompleted: item.isCompleted,
+                          isError: item.isError,
+                        ),
+                    ],
+                  ),
+                ],
                 if (chat.streamingReasoning.trim().isNotEmpty) ...[
                   const SizedBox(height: 8),
                   Container(
@@ -1812,7 +2002,7 @@ class _AiChatPageState extends State<AiChatPage> {
                     ),
                   ),
                 ],
-                if (chat.streamingText.isNotEmpty && !chat.planMode) ...[
+                if (chat.streamingText.isNotEmpty) ...[
                   const SizedBox(height: 8),
                   AiMarkdownBody(
                     markdown: chat.streamingText,
@@ -1924,8 +2114,7 @@ class _AiChatPageState extends State<AiChatPage> {
 
     return CallbackShortcuts(
       bindings: {
-        const SingleActivator(LogicalKeyboardKey.enter, control: true): () =>
-            _send(context),
+        const SingleActivator(LogicalKeyboardKey.enter, control: true): _send,
       },
       child: Container(
         padding: const EdgeInsets.fromLTRB(14, 10, 12, 10),
@@ -2006,12 +2195,6 @@ class _AiChatPageState extends State<AiChatPage> {
                     crossAxisAlignment: WrapCrossAlignment.center,
                     children: [
                       _CapabilityTogglePill(
-                        icon: Icons.auto_fix_high_outlined,
-                        label: '规划落库',
-                        selected: chat.planMode,
-                        onTap: () => chat.setPlanMode(!chat.planMode),
-                      ),
-                      _CapabilityTogglePill(
                         icon: Icons.calendar_today_outlined,
                         label: '携带课表',
                         selected: settings.aiShareWorkspaceContext,
@@ -2019,26 +2202,13 @@ class _AiChatPageState extends State<AiChatPage> {
                           !settings.aiShareWorkspaceContext,
                         ),
                       ),
-                      if (chat.planMode)
-                        _CapabilityTogglePill(
-                          icon: Icons.quiz_outlined,
-                          label: chat.generateQuizzes
-                              ? '出题 · ${chat.quizCount}题'
-                              : '不出题',
-                          selected: chat.generateQuizzes,
-                          onTap: () {
-                            if (!chat.generateQuizzes) {
-                              chat.setGenerateQuizzes(true);
-                              chat.setQuizCount(4);
-                            } else if (chat.quizCount == 4) {
-                              chat.setQuizCount(6);
-                            } else if (chat.quizCount == 6) {
-                              chat.setQuizCount(10);
-                            } else {
-                              chat.setGenerateQuizzes(false);
-                            }
-                          },
-                        ),
+                      _ContextUsageCompactPill(
+                        usageTokens: chat.contextUsageTokens,
+                        windowLimit: chat.contextWindowLimit,
+                        isCompacting: chat.isCompacting,
+                        enabled: !chat.isStreaming && !chat.isCompacting,
+                        onTap: _compactContext,
+                      ),
                     ],
                   ),
                 ),
@@ -2114,7 +2284,7 @@ class _AiChatPageState extends State<AiChatPage> {
                     customBorder: const CircleBorder(),
                     onTap: chat.isStreaming
                         ? () => chat.cancelActive()
-                        : (_extractingFiles ? null : () => _send(context)),
+                        : (_extractingFiles ? null : _send),
                     child: SizedBox(
                       width: 34,
                       height: 34,
@@ -2464,18 +2634,287 @@ class _CapabilityTogglePill extends StatelessWidget {
                 color: selected ? cs.primary : cs.onSurfaceVariant,
               ),
               const SizedBox(width: 5),
-              Text(
-                label,
-                style: AppTypography.uiStyle(
-                  fontSize: 12,
-                  fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
-                  color: selected ? cs.primary : cs.onSurfaceVariant,
+              Flexible(
+                child: Text(
+                  label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: AppTypography.uiStyle(
+                    fontSize: 12,
+                    fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
+                    color: selected ? cs.primary : cs.onSurfaceVariant,
+                  ),
                 ),
               ),
             ],
           ),
         ),
       ),
+    );
+  }
+}
+
+class _ContextUsageCompactPill extends StatelessWidget {
+  const _ContextUsageCompactPill({
+    required this.usageTokens,
+    required this.windowLimit,
+    required this.isCompacting,
+    required this.enabled,
+    required this.onTap,
+  });
+
+  final int usageTokens;
+  final int windowLimit;
+  final bool isCompacting;
+  final bool enabled;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    final wsColors = WorkspaceColors.of(context);
+    final pct = windowLimit > 0
+        ? ((usageTokens * 100) / windowLimit).round().clamp(0, 999)
+        : 0;
+    final isHigh = windowLimit > 0 && usageTokens >= (windowLimit * 0.65);
+    final isCritical = windowLimit > 0 && usageTokens >= (windowLimit * 0.85);
+    final accentColor = isCritical
+        ? cs.error
+        : (isHigh ? wsColors.exam : cs.onSurfaceVariant);
+    final bgColor = isCompacting
+        ? cs.primary.withValues(alpha: 0.10)
+        : (isHigh
+              ? accentColor.withValues(alpha: 0.10)
+              : cs.onSurface.withValues(alpha: 0.04));
+    final borderColor = isCompacting
+        ? cs.primary.withValues(alpha: 0.35)
+        : (isHigh
+              ? accentColor.withValues(alpha: 0.35)
+              : wsColors.subtleBorder);
+
+    return Tooltip(
+      message: isCompacting
+          ? '正在压缩上下文摘要…'
+          : '点击压缩上下文摘要（/compact）· $usageTokens / $windowLimit tokens',
+      child: Material(
+        color: bgColor,
+        borderRadius: BorderRadius.circular(999),
+        child: InkWell(
+          key: const Key('ai_context_compact_pill'),
+          borderRadius: BorderRadius.circular(999),
+          onTap: enabled ? onTap : null,
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(999),
+              border: Border.all(color: borderColor, width: 0.75),
+            ),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                if (isCompacting)
+                  const SizedBox(
+                    width: 12,
+                    height: 12,
+                    child: CircularProgressIndicator(strokeWidth: 1.8),
+                  )
+                else
+                  Icon(
+                    Icons.compress_rounded,
+                    size: 13.5,
+                    color: accentColor,
+                  ),
+                const SizedBox(width: 5),
+                Flexible(
+                  child: Text(
+                    isCompacting ? '正在压缩…' : '上下文 $pct%',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: AppTypography.uiStyle(
+                      fontSize: 12,
+                      fontWeight: (isHigh || isCompacting)
+                          ? FontWeight.w600
+                          : FontWeight.w500,
+                      color: isCompacting ? cs.primary : accentColor,
+                      fontFeatures: tabularFigureFeatures,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _ToolStatusPill extends StatelessWidget {
+  const _ToolStatusPill({
+    required this.label,
+    required this.isCompleted,
+    this.isError = false,
+  });
+
+  final String label;
+  final bool isCompleted;
+  final bool isError;
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    final wsColors = WorkspaceColors.of(context);
+    final fgColor = isError
+        ? cs.error
+        : (isCompleted ? cs.onSurfaceVariant : cs.primary);
+    final bgColor = isError
+        ? cs.error.withValues(alpha: 0.08)
+        : (isCompleted
+              ? cs.onSurface.withValues(alpha: 0.04)
+              : cs.primary.withValues(alpha: 0.09));
+    final borderColor = isError
+        ? cs.error.withValues(alpha: 0.35)
+        : (isCompleted
+              ? wsColors.subtleBorder
+              : cs.primary.withValues(alpha: 0.3));
+
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
+      decoration: BoxDecoration(
+        color: bgColor,
+        borderRadius: BorderRadius.circular(999),
+        border: Border.all(color: borderColor, width: 0.75),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          if (!isCompleted)
+            const SizedBox(
+              width: 11,
+              height: 11,
+              child: CircularProgressIndicator(strokeWidth: 1.8),
+            )
+          else
+            Icon(
+              isError ? Icons.error_outline : Icons.check_circle_outline,
+              size: 13,
+              color: isError ? cs.error : wsColors.done,
+            ),
+          const SizedBox(width: 5),
+          Flexible(
+            child: Text(
+              label,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: AppTypography.uiStyle(
+                fontSize: 11.5,
+                fontWeight: isCompleted ? FontWeight.w500 : FontWeight.w600,
+                color: fgColor,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _CompactionDivider extends StatelessWidget {
+  const _CompactionDivider({required this.compaction});
+
+  final AiChatCompaction compaction;
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    final wsColors = WorkspaceColors.of(context);
+    return Padding(
+      key: Key('ai_compaction_divider_${compaction.id}'),
+      padding: const EdgeInsets.only(bottom: 18, top: 2),
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          return Row(
+            children: [
+              Expanded(child: Divider(color: wsColors.subtleBorder)),
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 10),
+                child: ConstrainedBox(
+                  constraints: BoxConstraints(
+                    maxWidth: math.max(120.0, constraints.maxWidth * 0.72),
+                  ),
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 10,
+                      vertical: 3,
+                    ),
+                    decoration: BoxDecoration(
+                      color: cs.onSurface.withValues(alpha: 0.04),
+                      borderRadius: BorderRadius.circular(999),
+                      border: Border.all(
+                        color: wsColors.subtleBorder,
+                        width: 0.75,
+                      ),
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(
+                          Icons.compress_rounded,
+                          size: 12,
+                          color: cs.onSurfaceVariant,
+                        ),
+                        const SizedBox(width: 4),
+                        Flexible(
+                          child: Text(
+                            '以上对话已压缩为上下文摘要',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: AppTypography.uiStyle(
+                              fontSize: 11,
+                              color: cs.onSurfaceVariant,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+              Expanded(child: Divider(color: wsColors.subtleBorder)),
+            ],
+          );
+        },
+      ),
+    );
+  }
+}
+
+class _ToolSummaryPillData {
+  const _ToolSummaryPillData({required this.label, this.isError = false});
+
+  final String label;
+  final bool isError;
+}
+
+class _ThreadDisplayEntry {
+  const _ThreadDisplayEntry({
+    required this.message,
+    this.precedingUser,
+    this.toolSummaries = const [],
+    this.compactionAfter,
+  });
+
+  final AiChatMessage message;
+  final AiChatMessage? precedingUser;
+  final List<_ToolSummaryPillData> toolSummaries;
+  final AiChatCompaction? compactionAfter;
+
+  _ThreadDisplayEntry copyWith({AiChatCompaction? compactionAfter}) {
+    return _ThreadDisplayEntry(
+      message: message,
+      precedingUser: precedingUser,
+      toolSummaries: toolSummaries,
+      compactionAfter: compactionAfter ?? this.compactionAfter,
     );
   }
 }

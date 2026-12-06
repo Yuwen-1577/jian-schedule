@@ -3,7 +3,26 @@ import 'dart:convert';
 import 'package:uuid/uuid.dart';
 
 import '../../services/document_extract_service.dart';
+import '../../services/server_contracts.dart';
 import 'ai_action_plan.dart';
+
+/// 本地 AI 消息账本条目类型（仅允许普通消息、工具调用声明、工具返回结果；压缩节点独立存储于 `ai_chat_compactions`）。
+enum AiMessageEntryType {
+  message('message'),
+  toolCall('tool_call'),
+  toolResult('tool_result');
+
+  const AiMessageEntryType(this.value);
+  final String value;
+
+  static AiMessageEntryType fromValue(String? raw) {
+    final normalized = (raw ?? '').trim().toLowerCase();
+    for (final item in values) {
+      if (item.value == normalized) return item;
+    }
+    return AiMessageEntryType.message;
+  }
+}
 
 /// AI 规划消息的本地入库提交状态。
 enum AiChatCommitStatus {
@@ -135,6 +154,11 @@ class AiChatConversation {
     this.isPinned = false,
     this.lastMessagePreview = '',
     this.messageCount = 0,
+    this.lastPromptTokens = 0,
+    this.lastTotalTokens = 0,
+    this.lastUsageSeq = 0,
+    this.contextWindowLimit = 64000,
+    this.latestCompactionSeq = 0,
     DateTime? createdAt,
     DateTime? updatedAt,
   }) : id = (id == null || id.isEmpty) ? const Uuid().v4() : id,
@@ -147,6 +171,11 @@ class AiChatConversation {
   final bool isPinned;
   final String lastMessagePreview;
   final int messageCount;
+  final int lastPromptTokens;
+  final int lastTotalTokens;
+  final int lastUsageSeq;
+  final int contextWindowLimit;
+  final int latestCompactionSeq;
   final DateTime createdAt;
   final DateTime updatedAt;
 
@@ -157,6 +186,11 @@ class AiChatConversation {
     'is_pinned': isPinned ? 1 : 0,
     'last_message_preview': lastMessagePreview,
     'message_count': messageCount,
+    'last_prompt_tokens': lastPromptTokens,
+    'last_total_tokens': lastTotalTokens,
+    'last_usage_seq': lastUsageSeq,
+    'context_window_limit': contextWindowLimit,
+    'latest_compaction_seq': latestCompactionSeq,
     'created_at': createdAt.toUtc().toIso8601String(),
     'updated_at': updatedAt.toUtc().toIso8601String(),
   };
@@ -168,6 +202,7 @@ class AiChatConversation {
     final updated =
         DateTime.tryParse((map['updated_at'] ?? '').toString())?.toUtc() ??
         created;
+    final parsedWindow = _asInt(map['context_window_limit'], 64000);
     return AiChatConversation(
       id: map['id'] as String?,
       title: (map['title'] ?? '新对话').toString(),
@@ -175,6 +210,11 @@ class AiChatConversation {
       isPinned: _asInt(map['is_pinned'], 0) != 0,
       lastMessagePreview: (map['last_message_preview'] ?? '').toString(),
       messageCount: _asInt(map['message_count'], 0),
+      lastPromptTokens: _asInt(map['last_prompt_tokens'], 0),
+      lastTotalTokens: _asInt(map['last_total_tokens'], 0),
+      lastUsageSeq: _asInt(map['last_usage_seq'], 0),
+      contextWindowLimit: parsedWindow > 0 ? parsedWindow : 64000,
+      latestCompactionSeq: _asInt(map['latest_compaction_seq'], 0),
       createdAt: created,
       updatedAt: updated,
     );
@@ -188,6 +228,11 @@ class AiChatConversation {
     bool? isPinned,
     String? lastMessagePreview,
     int? messageCount,
+    int? lastPromptTokens,
+    int? lastTotalTokens,
+    int? lastUsageSeq,
+    int? contextWindowLimit,
+    int? latestCompactionSeq,
     DateTime? createdAt,
     DateTime? updatedAt,
   }) {
@@ -198,13 +243,18 @@ class AiChatConversation {
       isPinned: isPinned ?? this.isPinned,
       lastMessagePreview: lastMessagePreview ?? this.lastMessagePreview,
       messageCount: messageCount ?? this.messageCount,
+      lastPromptTokens: lastPromptTokens ?? this.lastPromptTokens,
+      lastTotalTokens: lastTotalTokens ?? this.lastTotalTokens,
+      lastUsageSeq: lastUsageSeq ?? this.lastUsageSeq,
+      contextWindowLimit: contextWindowLimit ?? this.contextWindowLimit,
+      latestCompactionSeq: latestCompactionSeq ?? this.latestCompactionSeq,
       createdAt: createdAt ?? this.createdAt,
       updatedAt: updatedAt ?? this.updatedAt,
     );
   }
 }
 
-/// 本地 AI 会话消息（支持纯对话、思维链展示、附件元数据与结构化 `AiActionPlan` 卡片）。
+/// 本地 AI 会话消息（Append-Only 账本条目：支持普通消息、工具调用/结果、思维链展示、附件元数据与结构化 `AiActionPlan` 卡片）。
 class AiChatMessage {
   AiChatMessage({
     String? id,
@@ -219,17 +269,29 @@ class AiChatMessage {
     this.workflowKind,
     this.errorMessage,
     this.errorDetail,
+    this.seq = 0,
+    this.entryType = AiMessageEntryType.message,
+    this.toolCallId,
+    this.toolName,
+    List<AiToolCall> toolCalls = const [],
+    this.promptTokens,
+    this.completionTokens,
+    this.totalTokens,
+    this.cacheHitTokens,
+    this.estimatedTokens = 0,
+    this.isArchived = false,
     DateTime? createdAt,
     DateTime? updatedAt,
   }) : id = (id == null || id.isEmpty) ? const Uuid().v4() : id,
        attachments = List<AiChatAttachmentMeta>.unmodifiable(attachments),
+       toolCalls = List<AiToolCall>.unmodifiable(toolCalls),
        createdAt = (createdAt ?? DateTime.now()).toUtc(),
        updatedAt = (updatedAt ?? createdAt ?? DateTime.now()).toUtc();
 
   final String id;
   final String conversationId;
 
-  /// `'user'` | `'assistant'` | `'system'`
+  /// `'user'` | `'assistant'` | `'system'` | `'tool'`
   final String role;
   final AiChatMessageMode mode;
   final String content;
@@ -240,11 +302,23 @@ class AiChatMessage {
   final AiWorkflowKind? workflowKind;
   final String? errorMessage;
   final String? errorDetail;
+  final int seq;
+  final AiMessageEntryType entryType;
+  final String? toolCallId;
+  final String? toolName;
+  final List<AiToolCall> toolCalls;
+  final int? promptTokens;
+  final int? completionTokens;
+  final int? totalTokens;
+  final int? cacheHitTokens;
+  final int estimatedTokens;
+  final bool isArchived;
   final DateTime createdAt;
   final DateTime updatedAt;
 
   bool get isUser => role == 'user';
   bool get isAssistant => role == 'assistant';
+  bool get isTool => role == 'tool';
   bool get hasError => errorMessage != null && errorMessage!.trim().isNotEmpty;
   bool get hasAttachments => attachments.isNotEmpty;
 
@@ -263,6 +337,19 @@ class AiChatMessage {
     'workflow_kind': workflowKind?.value,
     'error_message': errorMessage,
     'error_detail': errorDetail,
+    'seq': seq,
+    'entry_type': entryType.value,
+    'tool_call_id': toolCallId,
+    'tool_name': toolName,
+    'tool_calls_json': toolCalls.isEmpty
+        ? null
+        : jsonEncode(toolCalls.map((t) => t.toJson()).toList()),
+    'prompt_tokens': promptTokens,
+    'completion_tokens': completionTokens,
+    'total_tokens': totalTokens,
+    'cache_hit_tokens': cacheHitTokens,
+    'estimated_tokens': estimatedTokens,
+    'is_archived': isArchived ? 1 : 0,
     'created_at': createdAt.toUtc().toIso8601String(),
     'updated_at': updatedAt.toUtc().toIso8601String(),
   };
@@ -303,6 +390,23 @@ class AiChatMessage {
       } catch (_) {}
     }
 
+    final toolCalls = <AiToolCall>[];
+    final tcRaw = map['tool_calls_json'];
+    if (tcRaw is String && tcRaw.trim().isNotEmpty) {
+      try {
+        final decoded = jsonDecode(tcRaw);
+        if (decoded is List) {
+          for (final item in decoded) {
+            if (item is Map) {
+              toolCalls.add(
+                AiToolCall.fromJson(Map<String, dynamic>.from(item)),
+              );
+            }
+          }
+        }
+      } catch (_) {}
+    }
+
     final wfRaw = map['workflow_kind'] as String?;
     return AiChatMessage(
       id: map['id'] as String?,
@@ -321,6 +425,17 @@ class AiChatMessage {
           : null,
       errorMessage: map['error_message'] as String?,
       errorDetail: map['error_detail'] as String?,
+      seq: _asInt(map['seq'], 0),
+      entryType: AiMessageEntryType.fromValue(map['entry_type'] as String?),
+      toolCallId: map['tool_call_id'] as String?,
+      toolName: map['tool_name'] as String?,
+      toolCalls: toolCalls,
+      promptTokens: _asNullableInt(map['prompt_tokens']),
+      completionTokens: _asNullableInt(map['completion_tokens']),
+      totalTokens: _asNullableInt(map['total_tokens']),
+      cacheHitTokens: _asNullableInt(map['cache_hit_tokens']),
+      estimatedTokens: _asInt(map['estimated_tokens'], 0),
+      isArchived: _asInt(map['is_archived'], 0) != 0,
       createdAt: created,
       updatedAt: updated,
     );
@@ -343,6 +458,23 @@ class AiChatMessage {
     bool clearErrorMessage = false,
     String? errorDetail,
     bool clearErrorDetail = false,
+    int? seq,
+    AiMessageEntryType? entryType,
+    String? toolCallId,
+    bool clearToolCallId = false,
+    String? toolName,
+    bool clearToolName = false,
+    List<AiToolCall>? toolCalls,
+    int? promptTokens,
+    bool clearPromptTokens = false,
+    int? completionTokens,
+    bool clearCompletionTokens = false,
+    int? totalTokens,
+    bool clearTotalTokens = false,
+    int? cacheHitTokens,
+    bool clearCacheHitTokens = false,
+    int? estimatedTokens,
+    bool? isArchived,
     DateTime? createdAt,
     DateTime? updatedAt,
   }) {
@@ -363,8 +495,92 @@ class AiChatMessage {
           ? null
           : (errorMessage ?? this.errorMessage),
       errorDetail: clearErrorDetail ? null : (errorDetail ?? this.errorDetail),
+      seq: seq ?? this.seq,
+      entryType: entryType ?? this.entryType,
+      toolCallId: clearToolCallId ? null : (toolCallId ?? this.toolCallId),
+      toolName: clearToolName ? null : (toolName ?? this.toolName),
+      toolCalls: toolCalls ?? this.toolCalls,
+      promptTokens: clearPromptTokens
+          ? null
+          : (promptTokens ?? this.promptTokens),
+      completionTokens: clearCompletionTokens
+          ? null
+          : (completionTokens ?? this.completionTokens),
+      totalTokens: clearTotalTokens ? null : (totalTokens ?? this.totalTokens),
+      cacheHitTokens: clearCacheHitTokens
+          ? null
+          : (cacheHitTokens ?? this.cacheHitTokens),
+      estimatedTokens: estimatedTokens ?? this.estimatedTokens,
+      isArchived: isArchived ?? this.isArchived,
       createdAt: createdAt ?? this.createdAt,
       updatedAt: updatedAt ?? this.updatedAt,
+    );
+  }
+}
+
+/// 本地 AI 对话压缩摘要节点（专表存储于 `ai_chat_compactions`，Append-Only 账本原文不受破坏）。
+class AiChatCompaction {
+  AiChatCompaction({
+    String? id,
+    required this.conversationId,
+    required this.summary,
+    required this.compactedThroughSeq,
+    this.sourceMessageCount = 0,
+    this.summaryTokens = 0,
+    DateTime? createdAt,
+  }) : id = (id == null || id.isEmpty) ? const Uuid().v4() : id,
+       createdAt = (createdAt ?? DateTime.now()).toUtc();
+
+  final String id;
+  final String conversationId;
+  final String summary;
+  final int compactedThroughSeq;
+  final int sourceMessageCount;
+  final int summaryTokens;
+  final DateTime createdAt;
+
+  Map<String, dynamic> toMap() => {
+    'id': id,
+    'conversation_id': conversationId,
+    'summary': summary,
+    'compacted_through_seq': compactedThroughSeq,
+    'source_message_count': sourceMessageCount,
+    'summary_tokens': summaryTokens,
+    'created_at': createdAt.toUtc().toIso8601String(),
+  };
+
+  factory AiChatCompaction.fromMap(Map<String, dynamic> map) {
+    final now = DateTime.now().toUtc();
+    final created =
+        DateTime.tryParse((map['created_at'] ?? '').toString())?.toUtc() ?? now;
+    return AiChatCompaction(
+      id: map['id'] as String?,
+      conversationId: (map['conversation_id'] ?? '').toString(),
+      summary: (map['summary'] ?? '').toString(),
+      compactedThroughSeq: _asInt(map['compacted_through_seq'], 0),
+      sourceMessageCount: _asInt(map['source_message_count'], 0),
+      summaryTokens: _asInt(map['summary_tokens'], 0),
+      createdAt: created,
+    );
+  }
+
+  AiChatCompaction copyWith({
+    String? id,
+    String? conversationId,
+    String? summary,
+    int? compactedThroughSeq,
+    int? sourceMessageCount,
+    int? summaryTokens,
+    DateTime? createdAt,
+  }) {
+    return AiChatCompaction(
+      id: id ?? this.id,
+      conversationId: conversationId ?? this.conversationId,
+      summary: summary ?? this.summary,
+      compactedThroughSeq: compactedThroughSeq ?? this.compactedThroughSeq,
+      sourceMessageCount: sourceMessageCount ?? this.sourceMessageCount,
+      summaryTokens: summaryTokens ?? this.summaryTokens,
+      createdAt: createdAt ?? this.createdAt,
     );
   }
 }
@@ -419,4 +635,12 @@ int _asInt(dynamic value, int fallback) {
   if (value is num) return value.toInt();
   if (value is String) return int.tryParse(value.trim()) ?? fallback;
   return fallback;
+}
+
+int? _asNullableInt(dynamic value) {
+  if (value == null) return null;
+  if (value is int) return value;
+  if (value is num) return value.toInt();
+  if (value is String) return int.tryParse(value.trim());
+  return null;
 }

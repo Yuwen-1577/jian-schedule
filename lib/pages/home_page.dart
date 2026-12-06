@@ -150,7 +150,6 @@ class _HomePageState extends State<HomePage> {
 
     if (initialWorkflow != null) {
       chat.setSelectedWorkflow(initialWorkflow);
-      chat.setPlanMode(true);
     }
 
     final trimmedPrompt = initialPrompt.trim();
@@ -179,7 +178,6 @@ class _HomePageState extends State<HomePage> {
       if (!mounted) return;
       if (extracted.isNotEmpty) {
         chat.addDraftAttachments(extracted);
-        chat.setPlanMode(true);
       }
     }
 

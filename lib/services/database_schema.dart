@@ -8,13 +8,13 @@ import '../models/time_slot.dart';
 import '../models/workspace/workspace_models.dart';
 import '../utils/constants.dart';
 
-/// SQLite Schema v6 — 面向「以课程为中心 + 云端账号双向同步 + 本地 AI 对话持久化」的个人学习工作台。
+/// SQLite Schema v7 — 面向「以课程为中心 + 云端账号双向同步 + 本地 AI Append-Only 对话账本」的个人学习工作台。
 ///
 /// 所有同步业务表均包含统一的同步元字段：
 /// `owner_id`, `created_at`, `updated_at`, `deleted_at`, `sync_status`
-/// AI 对话表（`ai_chat_conversations` / `ai_chat_messages`）仅保存在本机，不参与云同步。
+/// AI 对话表（`ai_chat_conversations` / `ai_chat_messages` / `ai_chat_compactions`）仅保存在本机，不参与云同步。
 class WorkspaceDatabaseSchema {
-  static const int version = 6;
+  static const int version = 7;
 
   /// 按外键依赖从父表到子表的拓扑序排列；云同步 push/pull 严格遵守此顺序。
   static const List<String> syncableTables = [
@@ -147,6 +147,11 @@ class WorkspaceDatabaseSchema {
       'is_pinned',
       'last_message_preview',
       'message_count',
+      'last_prompt_tokens',
+      'last_total_tokens',
+      'last_usage_seq',
+      'context_window_limit',
+      'latest_compaction_seq',
       'created_at',
       'updated_at',
     },
@@ -163,8 +168,28 @@ class WorkspaceDatabaseSchema {
       'workflow_kind',
       'error_message',
       'error_detail',
+      'seq',
+      'entry_type',
+      'tool_call_id',
+      'tool_name',
+      'tool_calls_json',
+      'prompt_tokens',
+      'completion_tokens',
+      'total_tokens',
+      'cache_hit_tokens',
+      'estimated_tokens',
+      'is_archived',
       'created_at',
       'updated_at',
+    },
+    'ai_chat_compactions': {
+      'id',
+      'conversation_id',
+      'summary',
+      'compacted_through_seq',
+      'source_message_count',
+      'summary_tokens',
+      'created_at',
     },
   };
 
@@ -395,8 +420,8 @@ class WorkspaceDatabaseSchema {
     'ai_chat_tables_ensured',
   );
 
-  /// 创建 SQLite v6 本地 AI 对话与结构化规划持久化表（仅存本机，不进 `syncableTables`）。
-  static Future<void> createAiChatTablesV6(DatabaseExecutor db) async {
+  /// 创建 SQLite v7 本地 AI 对话 Append-Only 账本与压缩摘要持久化表（仅存本机，不进 `syncableTables`）。
+  static Future<void> createAiChatTablesV7(DatabaseExecutor db) async {
     await db.execute('''
       CREATE TABLE IF NOT EXISTS ai_chat_conversations (
         id TEXT PRIMARY KEY,
@@ -405,6 +430,11 @@ class WorkspaceDatabaseSchema {
         is_pinned INTEGER NOT NULL DEFAULT 0,
         last_message_preview TEXT NOT NULL DEFAULT '',
         message_count INTEGER NOT NULL DEFAULT 0,
+        last_prompt_tokens INTEGER NOT NULL DEFAULT 0,
+        last_total_tokens INTEGER NOT NULL DEFAULT 0,
+        last_usage_seq INTEGER NOT NULL DEFAULT 0,
+        context_window_limit INTEGER NOT NULL DEFAULT 64000,
+        latest_compaction_seq INTEGER NOT NULL DEFAULT 0,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
       )
@@ -424,8 +454,32 @@ class WorkspaceDatabaseSchema {
         workflow_kind TEXT,
         error_message TEXT,
         error_detail TEXT,
+        seq INTEGER NOT NULL DEFAULT 0,
+        entry_type TEXT NOT NULL DEFAULT 'message',
+        tool_call_id TEXT,
+        tool_name TEXT,
+        tool_calls_json TEXT,
+        prompt_tokens INTEGER,
+        completion_tokens INTEGER,
+        total_tokens INTEGER,
+        cache_hit_tokens INTEGER,
+        estimated_tokens INTEGER NOT NULL DEFAULT 0,
+        is_archived INTEGER NOT NULL DEFAULT 0,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL,
+        FOREIGN KEY (conversation_id) REFERENCES ai_chat_conversations(id) ON DELETE CASCADE
+      )
+    ''');
+
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS ai_chat_compactions (
+        id TEXT PRIMARY KEY,
+        conversation_id TEXT NOT NULL,
+        summary TEXT NOT NULL,
+        compacted_through_seq INTEGER NOT NULL,
+        source_message_count INTEGER NOT NULL DEFAULT 0,
+        summary_tokens INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
         FOREIGN KEY (conversation_id) REFERENCES ai_chat_conversations(id) ON DELETE CASCADE
       )
     ''');
@@ -440,15 +494,177 @@ class WorkspaceDatabaseSchema {
     );
   }
 
-  /// 幂等补齐 AI 对话表（按 `Database` 实例 `Expando<bool>` 缓存，兼容注入的 v5 内存测试库）。
+  /// 兼容旧名：委托到 [upgradeAiChatTablesToV7] 完成表创建与 v7 幂等列补齐。
+  static Future<void> createAiChatTablesV6(DatabaseExecutor db) =>
+      upgradeAiChatTablesToV7(db);
+
+  static Future<void> _addColumnIfMissing(
+    DatabaseExecutor db,
+    String table,
+    String column,
+    String definition,
+  ) async {
+    final cols = await db.rawQuery('PRAGMA table_info($table)');
+    if (cols.any((c) => c['name'] == column)) return;
+    await db.execute('ALTER TABLE $table ADD COLUMN $column $definition');
+  }
+
+  /// 幂等执行 v6 -> v7 AI 账本表结构升级与存量 `seq` 回填。
+  static Future<void> upgradeAiChatTablesToV7(DatabaseExecutor db) async {
+    await createAiChatTablesV7(db);
+
+    await _addColumnIfMissing(
+      db,
+      'ai_chat_conversations',
+      'last_prompt_tokens',
+      'INTEGER NOT NULL DEFAULT 0',
+    );
+    await _addColumnIfMissing(
+      db,
+      'ai_chat_conversations',
+      'last_total_tokens',
+      'INTEGER NOT NULL DEFAULT 0',
+    );
+    await _addColumnIfMissing(
+      db,
+      'ai_chat_conversations',
+      'last_usage_seq',
+      'INTEGER NOT NULL DEFAULT 0',
+    );
+    await _addColumnIfMissing(
+      db,
+      'ai_chat_conversations',
+      'context_window_limit',
+      'INTEGER NOT NULL DEFAULT 64000',
+    );
+    await _addColumnIfMissing(
+      db,
+      'ai_chat_conversations',
+      'latest_compaction_seq',
+      'INTEGER NOT NULL DEFAULT 0',
+    );
+
+    await _addColumnIfMissing(
+      db,
+      'ai_chat_messages',
+      'seq',
+      'INTEGER NOT NULL DEFAULT 0',
+    );
+    await _addColumnIfMissing(
+      db,
+      'ai_chat_messages',
+      'entry_type',
+      "TEXT NOT NULL DEFAULT 'message'",
+    );
+    await _addColumnIfMissing(
+      db,
+      'ai_chat_messages',
+      'tool_call_id',
+      'TEXT',
+    );
+    await _addColumnIfMissing(
+      db,
+      'ai_chat_messages',
+      'tool_name',
+      'TEXT',
+    );
+    await _addColumnIfMissing(
+      db,
+      'ai_chat_messages',
+      'tool_calls_json',
+      'TEXT',
+    );
+    await _addColumnIfMissing(
+      db,
+      'ai_chat_messages',
+      'prompt_tokens',
+      'INTEGER',
+    );
+    await _addColumnIfMissing(
+      db,
+      'ai_chat_messages',
+      'completion_tokens',
+      'INTEGER',
+    );
+    await _addColumnIfMissing(
+      db,
+      'ai_chat_messages',
+      'total_tokens',
+      'INTEGER',
+    );
+    await _addColumnIfMissing(
+      db,
+      'ai_chat_messages',
+      'cache_hit_tokens',
+      'INTEGER',
+    );
+    await _addColumnIfMissing(
+      db,
+      'ai_chat_messages',
+      'estimated_tokens',
+      'INTEGER NOT NULL DEFAULT 0',
+    );
+    await _addColumnIfMissing(
+      db,
+      'ai_chat_messages',
+      'is_archived',
+      'INTEGER NOT NULL DEFAULT 0',
+    );
+
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_ai_msg_conv_seq '
+      'ON ai_chat_messages (conversation_id, seq ASC, created_at ASC)',
+    );
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_ai_compact_conv_seq '
+      'ON ai_chat_compactions (conversation_id, compacted_through_seq DESC)',
+    );
+
+    // 按 conversation_id 分组，依据 created_at ASC, rowid ASC 回填 seq = 1, 2, ...
+    final zeroSeqRows = await db.rawQuery(
+      'SELECT id, conversation_id FROM ai_chat_messages '
+      'WHERE seq IS NULL OR seq <= 0 '
+      'ORDER BY conversation_id ASC, created_at ASC, rowid ASC',
+    );
+    if (zeroSeqRows.isNotEmpty) {
+      final maxSeqByConv = <String, int>{};
+      for (final row in zeroSeqRows) {
+        final convId = (row['conversation_id'] ?? '').toString();
+        final msgId = (row['id'] ?? '').toString();
+        if (convId.isEmpty || msgId.isEmpty) continue;
+        var currentMax = maxSeqByConv[convId];
+        if (currentMax == null) {
+          final maxRows = await db.rawQuery(
+            'SELECT COALESCE(MAX(seq), 0) AS max_seq FROM ai_chat_messages '
+            'WHERE conversation_id = ?',
+            [convId],
+          );
+          currentMax = (maxRows.first['max_seq'] as num?)?.toInt() ?? 0;
+        }
+        final nextSeq = currentMax + 1;
+        maxSeqByConv[convId] = nextSeq;
+        await db.update(
+          'ai_chat_messages',
+          {'seq': nextSeq},
+          where: 'id = ?',
+          whereArgs: [msgId],
+        );
+      }
+    }
+
+    if (db is Database) {
+      _aiChatTablesEnsured[db] = true;
+    }
+  }
+
+  /// 幂等补齐 AI 对话表（按 `Database` 实例 `Expando<bool>` 缓存，兼容注入的 v5/v6 内存测试库）。
   static Future<void> ensureAiChatTables(DatabaseExecutor db) async {
     if (db is Database) {
       if (_aiChatTablesEnsured[db] == true) return;
-      await createAiChatTablesV6(db);
-      _aiChatTablesEnsured[db] = true;
+      await upgradeAiChatTablesToV7(db);
       return;
     }
-    await createAiChatTablesV6(db);
+    await upgradeAiChatTablesToV7(db);
   }
 
   /// 幂等补齐本地部分唯一索引（兼容既有 v5 老库：先将重复活动行转软删除墓碑再建唯一索引，P2-4.4）。
