@@ -682,6 +682,190 @@ void main() {
       expect(plan.courseNotes.length, 1);
       expect(plan.taskEvents.length, 1);
     });
+
+    test(
+      'WF-5 multi-subject wrongQuizReview isolates Step B quiz generation per subject without mislabeling',
+      () async {
+        final db = await _createInMemoryDb();
+        final subHistory = Subject(
+          id: 'sub-history',
+          semesterId: defaultSetId,
+          name: '中国近现代史纲要',
+          colorValue: presetColors[0],
+        );
+        final subDsa = Subject(
+          id: 'sub-dsa',
+          semesterId: defaultSetId,
+          name: '数据结构与算法',
+          colorValue: presetColors[1],
+        );
+        final subNet = Subject(
+          id: 'sub-net',
+          semesterId: defaultSetId,
+          name: '计算机网络',
+          colorValue: presetColors[2],
+        );
+        await db.upsertSubject(subHistory);
+        await db.upsertSubject(subDsa);
+        await db.upsertSubject(subNet);
+
+        final qHist = QuizQuestion(
+          id: 'q-wrong-hist',
+          subjectId: subHistory.id,
+          chapter: '辛亥革命',
+          kind: QuizQuestionKind.single,
+          stem: '中国历史上第一部具有资产阶级共和国宪法性质的法典是？',
+          options: const {'A': '中华民国临时约法', 'B': '钦定宪法大纲'},
+          answer: 'A',
+        );
+        final qDsa = QuizQuestion(
+          id: 'q-wrong-dsa',
+          subjectId: subDsa.id,
+          chapter: '排序与查找',
+          kind: QuizQuestionKind.single,
+          stem: 'Floyd 自底向上建堆的时间复杂度是？',
+          options: const {'A': 'O(n)', 'B': 'O(n log n)'},
+          answer: 'A',
+        );
+        final qNet = QuizQuestion(
+          id: 'q-wrong-net',
+          subjectId: subNet.id,
+          chapter: '传输层 TCP/UDP',
+          kind: QuizQuestionKind.single,
+          stem: 'TCP Reno 收到 3 个冗余 ACK 时如何调整 cwnd？',
+          options: const {'A': '降至 1 MSS', 'B': '减半并快恢复'},
+          answer: 'B',
+        );
+        await db.insertQuizQuestions([qHist, qDsa, qNet]);
+        await db.recordQuizAttempt(questionId: qHist.id, correct: false);
+        await db.recordQuizAttempt(questionId: qDsa.id, correct: false);
+        await db.recordQuizAttempt(questionId: qNet.id, correct: false);
+
+        final gateway = _FakeAiGateway([
+          // Step A 规划：返回跨 3 门课的 quizTopics（中国近现代史纲要排在第一）
+          jsonEncode({
+            'workflowKind': 'wrong_quiz_review',
+            'summary': '已整理三科高频错题并拆分为分科变式题计划',
+            'quizTopics': [
+              {
+                'subjectName': '中国近现代史纲要',
+                'chapter': '辛亥革命',
+                'focus': '临时约法历史意义',
+                'count': 2,
+              },
+              {
+                'subjectName': '数据结构与算法',
+                'chapter': '排序与查找',
+                'focus': 'Floyd 建堆复杂度',
+                'count': 2,
+              },
+              {
+                'subjectName': '计算机网络',
+                'chapter': '传输层 TCP/UDP',
+                'focus': 'Reno 拥塞控制',
+                'count': 2,
+              },
+            ],
+          }),
+          // Step B 第 1 科：中国近现代史纲要
+          jsonEncode({
+            'questions': [
+              {
+                'chapter': '辛亥革命',
+                'kind': 'single',
+                'stem': '《中华民国临时约法》确立的政治体制原则包括？',
+                'options': {'A': '主权在民与三权分立', 'B': '君主立宪', 'C': '议行合一', 'D': '联省自治'},
+                'answer': 'A',
+                'explanation': '临时约法确立了资产阶级民主共和制与三权分立。',
+              },
+            ],
+          }),
+          // Step B 第 2 科：数据结构与算法
+          jsonEncode({
+            'questions': [
+              {
+                'chapter': '排序与查找',
+                'kind': 'flashcard',
+                'stem': '为什么 Floyd 自底向上建堆复杂度是 O(n)？',
+                'options': {},
+                'answer': '高层节点少、底层节点下沉高度小，按层求和收敛为线性 O(n)。',
+                'explanation': '',
+              },
+            ],
+          }),
+          // Step B 第 3 科：计算机网络
+          jsonEncode({
+            'questions': [
+              {
+                'chapter': '传输层 TCP/UDP',
+                'kind': 'single',
+                'stem': 'TCP Reno 收到 3 个冗余 ACK 进入哪种状态？',
+                'options': {'A': '快重传与快恢复', 'B': '慢启动重置为 1 MSS', 'C': '连接复位', 'D': '零窗口探测'},
+                'answer': 'A',
+                'explanation': '3 个冗余 ACK 触发快重传与快恢复。',
+              },
+            ],
+          }),
+        ]);
+
+        final orchestrator = AiOrchestratorService(gateway: gateway, db: db);
+        final plan = await orchestrator.analyzeAndPlan(
+          request: const AiOrchestrationRequest(
+            prompt: '整理最近错题本中的高频错因，出几道针对性变式题',
+            workflowHint: AiWorkflowKind.wrongQuizReview,
+            generateQuizzes: true,
+            quizCount: 6,
+          ),
+          context: AiContextSnapshot(
+            semesterId: defaultSetId,
+            semesterName: '测试学期',
+            semesterStart: DateTime(2026, 9, 7),
+            timeSlots: defaultTimeSlots,
+            subjects: [subHistory, subDsa, subNet],
+            courses: const [],
+            pendingTasks: const [],
+            now: DateTime(2026, 11, 25),
+          ),
+        );
+
+        // Step A (1 次) + Step B 分 3 科独立出题 (3 次) = 4 次调用
+        expect(gateway.capturedUserPrompts.length, 4);
+        // 严格隔离：中国近现代史纲要的出题材料绝不能混入 Floyd 或 TCP
+        expect(gateway.capturedUserPrompts[1], contains('中国近现代史纲要'));
+        expect(gateway.capturedUserPrompts[1], isNot(contains('Floyd')));
+        expect(gateway.capturedUserPrompts[1], isNot(contains('TCP Reno')));
+        // 数据结构出题材料不含辛亥革命或 TCP
+        expect(gateway.capturedUserPrompts[2], contains('数据结构与算法'));
+        expect(gateway.capturedUserPrompts[2], isNot(contains('临时约法')));
+        expect(gateway.capturedUserPrompts[2], isNot(contains('TCP Reno')));
+        // 计算机网络出题材料不含辛亥革命或 Floyd
+        expect(gateway.capturedUserPrompts[3], contains('计算机网络'));
+        expect(gateway.capturedUserPrompts[3], isNot(contains('临时约法')));
+        expect(gateway.capturedUserPrompts[3], isNot(contains('Floyd')));
+
+        // 归属校验：每道题精确落回各自真实课程，不再全部贴成「中国近现代史纲要」
+        expect(plan.quizQuestions.length, 3);
+        final byStem = {
+          for (final op in plan.quizQuestions) op.question.stem: op,
+        };
+        final histOp = byStem.entries
+            .firstWhere((e) => e.key.contains('临时约法'))
+            .value;
+        final dsaOp = byStem.entries
+            .firstWhere((e) => e.key.contains('Floyd'))
+            .value;
+        final netOp = byStem.entries
+            .firstWhere((e) => e.key.contains('TCP Reno'))
+            .value;
+
+        expect(histOp.subjectName, '中国近现代史纲要');
+        expect(histOp.question.subjectId, subHistory.id);
+        expect(dsaOp.subjectName, '数据结构与算法');
+        expect(dsaOp.question.subjectId, subDsa.id);
+        expect(netOp.subjectName, '计算机网络');
+        expect(netOp.question.subjectId, subNet.id);
+      },
+    );
   });
 
   group('Task reminders & SecureCredentialStorage', () {
@@ -831,17 +1015,16 @@ void main() {
       await tester.pumpWidget(app.widget);
       await tester.pumpAndSettle();
 
-      expect(find.text('AI 助手 · 拖入文档'), findsOneWidget);
-      expect(find.text('Ctrl J'), findsOneWidget);
+      expect(find.text('AI 助手'), findsAtLeastNWidgets(1));
 
       // 打开 Ctrl+K 命令面板并验证自然语言兜底项
       await tester.tap(find.text('搜索或跳转…'));
       await tester.pumpAndSettle();
-      expect(find.text('全局 AI 工作台（文档 / 调课 / 出题）'), findsOneWidget);
+      expect(find.text('AI 助手（对话 / 文档 / 调课 / 出题）'), findsOneWidget);
 
       await tester.enterText(find.byType(TextField).first, '把明天高数课改到教三201');
       await tester.pumpAndSettle();
-      expect(find.text('使用全局 AI 处理「把明天高数课改到教三201」'), findsOneWidget);
+      expect(find.text('向 AI 助手提问或编排「把明天高数课改到教三201」'), findsOneWidget);
     });
 
     testWidgets('Desktop AiAssistantSheet enforces disambiguation before commit', (
@@ -946,10 +1129,10 @@ void main() {
       await tester.pumpWidget(app.widget);
       await tester.pumpAndSettle();
 
-      expect(find.byTooltip('全局 AI 助手'), findsAtLeastNWidgets(1));
-      await tester.tap(find.byTooltip('全局 AI 助手').first);
+      expect(find.byTooltip('AI 助手'), findsAtLeastNWidgets(1));
+      await tester.tap(find.byTooltip('AI 助手').first);
       await tester.pumpAndSettle();
-      expect(find.text('全局 AI 工作台'), findsOneWidget);
+      expect(find.text('你好，有什么我能帮你的吗？'), findsOneWidget);
     });
   });
 }

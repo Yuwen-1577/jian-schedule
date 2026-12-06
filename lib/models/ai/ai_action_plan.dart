@@ -43,6 +43,24 @@ class AiSubjectCandidate {
   final String teacher;
   final int colorValue;
   final double score;
+
+  Map<String, dynamic> toJson() => {
+    'subjectId': subjectId,
+    'name': name,
+    'teacher': teacher,
+    'colorValue': colorValue,
+    'score': score,
+  };
+
+  factory AiSubjectCandidate.fromJson(Map<String, dynamic> json) {
+    return AiSubjectCandidate(
+      subjectId: (json['subjectId'] ?? '').toString(),
+      name: (json['name'] ?? '').toString(),
+      teacher: (json['teacher'] ?? '').toString(),
+      colorValue: _asInt(json['colorValue'], 0xFFC6613F),
+      score: _asDouble(json['score'], 0.0),
+    );
+  }
 }
 
 /// 单个提取出的课程名称到当前学期 `Subject` 的消歧结果。
@@ -84,6 +102,47 @@ class AiSubjectResolution {
 
   String get displayTargetName =>
       createNew ? proposedName : (matchedSubjectName ?? proposedName);
+
+  Map<String, dynamic> toJson() => {
+    'key': key,
+    'proposedName': proposedName,
+    'proposedTeacher': proposedTeacher,
+    'proposedColorValue': proposedColorValue,
+    'proposedNote': proposedNote,
+    'assignedSubjectId': assignedSubjectId,
+    'matchedSubjectId': matchedSubjectId,
+    'matchedSubjectName': matchedSubjectName,
+    'confidence': confidence,
+    'candidates': candidates.map((c) => c.toJson()).toList(),
+    'isAmbiguous': isAmbiguous,
+    'createNew': createNew,
+    'userConfirmed': userConfirmed,
+  };
+
+  factory AiSubjectResolution.fromJson(Map<String, dynamic> json) {
+    final rawCandidates = json['candidates'];
+    final candidates = <AiSubjectCandidate>[
+      if (rawCandidates is List)
+        for (final item in rawCandidates)
+          if (item is Map)
+            AiSubjectCandidate.fromJson(Map<String, dynamic>.from(item)),
+    ];
+    return AiSubjectResolution(
+      key: (json['key'] ?? '').toString(),
+      proposedName: (json['proposedName'] ?? '').toString(),
+      proposedTeacher: (json['proposedTeacher'] ?? '').toString(),
+      proposedColorValue: _asInt(json['proposedColorValue'], 0xFFC6613F),
+      proposedNote: (json['proposedNote'] ?? '').toString(),
+      assignedSubjectId: (json['assignedSubjectId'] ?? '').toString(),
+      matchedSubjectId: json['matchedSubjectId'] as String?,
+      matchedSubjectName: json['matchedSubjectName'] as String?,
+      confidence: _asDouble(json['confidence'], 0.0),
+      candidates: candidates,
+      isAmbiguous: json['isAmbiguous'] == true,
+      createNew: json['createNew'] != false,
+      userConfirmed: json['userConfirmed'] == true,
+    );
+  }
 }
 
 /// 待确认的科目新建或备注更新操作。
@@ -117,6 +176,38 @@ class StagedSubjectOp {
   final String? sourceFile;
 
   bool get isValid => validationWarning == null;
+
+  Map<String, dynamic> toJson() => {
+    'id': id,
+    'resolutionKey': resolutionKey,
+    'subjectId': subjectId,
+    'semesterId': semesterId,
+    'name': name,
+    'teacher': teacher,
+    'colorValue': colorValue,
+    'note': note,
+    'isNew': isNew,
+    'selected': selected,
+    'validationWarning': validationWarning,
+    'sourceFile': sourceFile,
+  };
+
+  factory StagedSubjectOp.fromJson(Map<String, dynamic> json) {
+    return StagedSubjectOp(
+      id: (json['id'] ?? '').toString(),
+      resolutionKey: (json['resolutionKey'] ?? '').toString(),
+      subjectId: (json['subjectId'] ?? '').toString(),
+      semesterId: (json['semesterId'] ?? '').toString(),
+      name: (json['name'] ?? '').toString(),
+      teacher: (json['teacher'] ?? '').toString(),
+      colorValue: _asInt(json['colorValue'], 0xFFC6613F),
+      note: (json['note'] ?? '').toString(),
+      isNew: json['isNew'] != false,
+      selected: json['selected'] != false,
+      validationWarning: json['validationWarning'] as String?,
+      sourceFile: json['sourceFile'] as String?,
+    );
+  }
 }
 
 /// 待确认的排课新增或调课拆分操作。
@@ -165,6 +256,52 @@ class StagedScheduleSlotOp {
 
   bool get isValid => validationWarning == null;
   int get endPeriod => startPeriod + duration - 1;
+
+  Map<String, dynamic> toJson() => {
+    'id': id,
+    'slotId': slotId,
+    'resolutionKey': resolutionKey,
+    'subjectId': subjectId,
+    'subjectName': subjectName,
+    'day': day,
+    'startPeriod': startPeriod,
+    'duration': duration,
+    'room': room,
+    'activeWeeks': activeWeeks,
+    'isReschedule': isReschedule,
+    'beforeSummary': beforeSummary,
+    'splitOriginalSlotId': splitOriginalSlotId,
+    'splitRemainingWeeks': splitRemainingWeeks,
+    'conflictWarning': conflictWarning,
+    'selected': selected,
+    'validationWarning': validationWarning,
+    'sourceFile': sourceFile,
+  };
+
+  factory StagedScheduleSlotOp.fromJson(Map<String, dynamic> json) {
+    return StagedScheduleSlotOp(
+      id: (json['id'] ?? '').toString(),
+      slotId: (json['slotId'] ?? '').toString(),
+      resolutionKey: (json['resolutionKey'] ?? '').toString(),
+      subjectId: (json['subjectId'] ?? '').toString(),
+      subjectName: (json['subjectName'] ?? '').toString(),
+      day: _asInt(json['day'], 1),
+      startPeriod: _asInt(json['startPeriod'], 1),
+      duration: _asInt(json['duration'], 2),
+      room: (json['room'] ?? '').toString(),
+      activeWeeks: _asIntList(json['activeWeeks']),
+      isReschedule: json['isReschedule'] == true,
+      beforeSummary: json['beforeSummary'] as String?,
+      splitOriginalSlotId: json['splitOriginalSlotId'] as String?,
+      splitRemainingWeeks: json['splitRemainingWeeks'] is List
+          ? _asIntList(json['splitRemainingWeeks'])
+          : null,
+      conflictWarning: json['conflictWarning'] as String?,
+      selected: json['selected'] != false,
+      validationWarning: json['validationWarning'] as String?,
+      sourceFile: json['sourceFile'] as String?,
+    );
+  }
 }
 
 /// 待确认的 DDL / 考试写入操作。
@@ -192,6 +329,36 @@ class StagedTaskEventOp {
   final String? sourceFile;
 
   bool get isValid => validationWarning == null;
+
+  Map<String, dynamic> toJson() => {
+    'id': id,
+    'event': event.toMap(),
+    'resolutionKey': resolutionKey,
+    'subjectName': subjectName,
+    'isPossibleDuplicate': isPossibleDuplicate,
+    'duplicateReason': duplicateReason,
+    'selected': selected,
+    'validationWarning': validationWarning,
+    'sourceFile': sourceFile,
+  };
+
+  factory StagedTaskEventOp.fromJson(Map<String, dynamic> json) {
+    final rawEvent = json['event'];
+    final eventMap = rawEvent is Map
+        ? Map<String, dynamic>.from(rawEvent)
+        : <String, dynamic>{};
+    return StagedTaskEventOp(
+      id: (json['id'] ?? '').toString(),
+      event: TaskEvent.fromMap(eventMap),
+      resolutionKey: json['resolutionKey'] as String?,
+      subjectName: json['subjectName'] as String?,
+      isPossibleDuplicate: json['isPossibleDuplicate'] == true,
+      duplicateReason: json['duplicateReason'] as String?,
+      selected: json['selected'] != false,
+      validationWarning: json['validationWarning'] as String?,
+      sourceFile: json['sourceFile'] as String?,
+    );
+  }
 }
 
 /// 待确认的课程 Markdown 速记操作。
@@ -215,6 +382,32 @@ class StagedCourseNoteOp {
   final String? sourceFile;
 
   bool get isValid => validationWarning == null;
+
+  Map<String, dynamic> toJson() => {
+    'id': id,
+    'note': note.toMap(),
+    'resolutionKey': resolutionKey,
+    'subjectName': subjectName,
+    'selected': selected,
+    'validationWarning': validationWarning,
+    'sourceFile': sourceFile,
+  };
+
+  factory StagedCourseNoteOp.fromJson(Map<String, dynamic> json) {
+    final rawNote = json['note'];
+    final noteMap = rawNote is Map
+        ? Map<String, dynamic>.from(rawNote)
+        : <String, dynamic>{};
+    return StagedCourseNoteOp(
+      id: (json['id'] ?? '').toString(),
+      note: CourseNote.fromMap(noteMap),
+      resolutionKey: (json['resolutionKey'] ?? '').toString(),
+      subjectName: (json['subjectName'] ?? '').toString(),
+      selected: json['selected'] != false,
+      validationWarning: json['validationWarning'] as String?,
+      sourceFile: json['sourceFile'] as String?,
+    );
+  }
 }
 
 /// 待确认的课程题库写入操作。
@@ -238,6 +431,32 @@ class StagedQuizQuestionOp {
   final String? sourceFile;
 
   bool get isValid => validationWarning == null;
+
+  Map<String, dynamic> toJson() => {
+    'id': id,
+    'question': question.toMap(),
+    'resolutionKey': resolutionKey,
+    'subjectName': subjectName,
+    'selected': selected,
+    'validationWarning': validationWarning,
+    'sourceFile': sourceFile,
+  };
+
+  factory StagedQuizQuestionOp.fromJson(Map<String, dynamic> json) {
+    final rawQuestion = json['question'];
+    final questionMap = rawQuestion is Map
+        ? Map<String, dynamic>.from(rawQuestion)
+        : <String, dynamic>{};
+    return StagedQuizQuestionOp(
+      id: (json['id'] ?? '').toString(),
+      question: QuizQuestion.fromMap(questionMap),
+      resolutionKey: (json['resolutionKey'] ?? '').toString(),
+      subjectName: (json['subjectName'] ?? '').toString(),
+      selected: json['selected'] != false,
+      validationWarning: json['validationWarning'] as String?,
+      sourceFile: json['sourceFile'] as String?,
+    );
+  }
 }
 
 /// 完整的 AI 预览操作计划（100% Preview-Before-Write 的单一事实源）。
@@ -245,6 +464,7 @@ class AiActionPlan {
   AiActionPlan({
     required this.workflowKind,
     required this.summary,
+    this.reply = '',
     required this.activeSemesterId,
     required this.activeSemesterName,
     this.targetSemesterMode = AiTargetSemesterMode.activeSemester,
@@ -262,6 +482,9 @@ class AiActionPlan {
 
   final AiWorkflowKind workflowKind;
   final String summary;
+
+  /// 面向用户的自然中文 Markdown 回复正文（查询类直接呈现结论，写入类作为审阅清单前的引导说明）。
+  final String reply;
   final String activeSemesterId;
   final String activeSemesterName;
   AiTargetSemesterMode targetSemesterMode;
@@ -359,6 +582,106 @@ class AiActionPlan {
       quiz.subjectName = nextName;
     }
   }
+
+  Map<String, dynamic> toJson() => {
+    'workflowKind': workflowKind.value,
+    'summary': summary,
+    'reply': reply,
+    'activeSemesterId': activeSemesterId,
+    'activeSemesterName': activeSemesterName,
+    'targetSemesterMode': targetSemesterMode.name,
+    'newSemesterName': newSemesterName,
+    'newSemesterStart': newSemesterStart?.toIso8601String(),
+    'subjectResolutions': subjectResolutions.map((r) => r.toJson()).toList(),
+    'subjects': subjects.map((s) => s.toJson()).toList(),
+    'scheduleSlots': scheduleSlots.map((s) => s.toJson()).toList(),
+    'taskEvents': taskEvents.map((t) => t.toJson()).toList(),
+    'courseNotes': courseNotes.map((n) => n.toJson()).toList(),
+    'quizQuestions': quizQuestions.map((q) => q.toJson()).toList(),
+    'warnings': warnings,
+    'truncationNotes': truncationNotes,
+  };
+
+  factory AiActionPlan.fromJson(Map<String, dynamic> json) {
+    final modeRaw = (json['targetSemesterMode'] ?? '').toString();
+    final targetMode = AiTargetSemesterMode.values.firstWhere(
+      (m) => m.name == modeRaw,
+      orElse: () => AiTargetSemesterMode.activeSemester,
+    );
+    final newSemStartRaw = json['newSemesterStart'] as String?;
+
+    return AiActionPlan(
+      workflowKind: AiWorkflowKind.fromValue(
+        (json['workflowKind'] ?? '').toString(),
+      ),
+      summary: (json['summary'] ?? '').toString(),
+      reply: (json['reply'] ?? '').toString(),
+      activeSemesterId: (json['activeSemesterId'] ?? '').toString(),
+      activeSemesterName: (json['activeSemesterName'] ?? '').toString(),
+      targetSemesterMode: targetMode,
+      newSemesterName: (json['newSemesterName'] ?? '').toString(),
+      newSemesterStart: newSemStartRaw != null && newSemStartRaw.isNotEmpty
+          ? DateTime.tryParse(newSemStartRaw)
+          : null,
+      subjectResolutions: _mapList(
+        json['subjectResolutions'],
+        AiSubjectResolution.fromJson,
+      ),
+      subjects: _mapList(json['subjects'], StagedSubjectOp.fromJson),
+      scheduleSlots: _mapList(
+        json['scheduleSlots'],
+        StagedScheduleSlotOp.fromJson,
+      ),
+      taskEvents: _mapList(json['taskEvents'], StagedTaskEventOp.fromJson),
+      courseNotes: _mapList(json['courseNotes'], StagedCourseNoteOp.fromJson),
+      quizQuestions: _mapList(
+        json['quizQuestions'],
+        StagedQuizQuestionOp.fromJson,
+      ),
+      warnings: _asStringList(json['warnings']),
+      truncationNotes: _asStringList(json['truncationNotes']),
+    );
+  }
+}
+
+int _asInt(dynamic value, int fallback) {
+  if (value is int) return value;
+  if (value is num) return value.toInt();
+  if (value is String) return int.tryParse(value.trim()) ?? fallback;
+  return fallback;
+}
+
+double _asDouble(dynamic value, double fallback) {
+  if (value is double) return value;
+  if (value is num) return value.toDouble();
+  if (value is String) return double.tryParse(value.trim()) ?? fallback;
+  return fallback;
+}
+
+List<int> _asIntList(dynamic value) {
+  if (value is! List) return <int>[];
+  return [
+    for (final item in value)
+      if (item is int)
+        item
+      else if (item is num)
+        item.toInt()
+      else if (item is String && int.tryParse(item.trim()) != null)
+        int.parse(item.trim()),
+  ];
+}
+
+List<String> _asStringList(dynamic value) {
+  if (value is! List) return <String>[];
+  return [for (final item in value) item.toString()];
+}
+
+List<T> _mapList<T>(dynamic raw, T Function(Map<String, dynamic>) parser) {
+  if (raw is! List) return <T>[];
+  return [
+    for (final item in raw)
+      if (item is Map) parser(Map<String, dynamic>.from(item)),
+  ];
 }
 
 /// 单次 AI 批量写入的前置快照，用于 Toast 与工作台内的“一键撤销本次 AI 导入”。

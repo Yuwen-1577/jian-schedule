@@ -5,6 +5,7 @@ import 'package:home_widget/home_widget.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'dart:io';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
+import 'providers/ai_chat_provider.dart';
 import 'providers/cloud_sync_provider.dart';
 import 'providers/schedule_provider.dart';
 import 'providers/settings_provider.dart';
@@ -71,6 +72,7 @@ Future<void> main() async {
             return ws;
           },
         ),
+        ChangeNotifierProvider(create: (_) => AiChatProvider()..init()),
         ChangeNotifierProvider.value(value: settings),
         ChangeNotifierProxyProvider<SettingsProvider, CloudSyncProvider>(
           create: (_) => cloudSync,

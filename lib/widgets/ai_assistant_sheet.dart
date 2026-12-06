@@ -1241,9 +1241,8 @@ class _AiAssistantSheetState extends State<AiAssistantSheet> {
                       const SizedBox(height: 4),
                       Text(
                         tail,
-                        style: TextStyle(
+                        style: AppTypography.monoStyle(
                           fontSize: 11,
-                          fontFamily: 'monospace',
                           color: cs.onSurfaceVariant,
                           height: 1.35,
                         ),

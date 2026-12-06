@@ -140,11 +140,11 @@ class _DesktopCommandPaletteState extends State<DesktopCommandPalette> {
       if (widget.onOpenAiAssistant != null)
         _PaletteAction(
           group: '快捷操作',
-          title: '全局 AI 工作台（文档 / 调课 / 出题）',
-          subtitle: '拖入课程大纲、PPT、课表截图或输入自然语言，预览确认后写入',
+          title: 'AI 助手（对话 / 文档 / 调课 / 出题）',
+          subtitle: '进入 AI 对话工作台，拖入课程大纲、PPT、课表截图或直接提问',
           icon: Icons.auto_awesome_outlined,
           shortcutHint: 'Ctrl+J',
-          keywords: 'ai assistant syllabus pdf ppt docx quiz ddl 助手 大纲 出题 调课',
+          keywords: 'ai assistant syllabus pdf ppt docx quiz ddl chat 助手 大纲 出题 调课',
           onRun: () {
             nav.pop();
             widget.onOpenAiAssistant!('');
@@ -440,9 +440,9 @@ class _DesktopCommandPaletteState extends State<DesktopCommandPalette> {
       final nav = Navigator.of(context);
       filtered.add(
         _PaletteAction(
-          group: '全局 AI 工作台',
-          title: '使用全局 AI 处理「$query」',
-          subtitle: '自动识别调课、DDL、考试、大纲速记或错题复盘，并先预览确认',
+          group: 'AI 助手',
+          title: '向 AI 助手提问或编排「$query」',
+          subtitle: '支持课程问答、调课、DDL、考试、大纲速记与错题复盘',
           icon: Icons.auto_awesome,
           accentColor: cs.primary,
           shortcutHint: 'Enter',

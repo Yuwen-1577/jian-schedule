@@ -770,7 +770,7 @@ class _TodayWorkspacePageState extends State<TodayWorkspacePage> {
                     child: const Text('今天', style: TextStyle(fontSize: 12.5)),
                   ),
                 IconButton(
-                  tooltip: '全局 AI 助手',
+                  tooltip: 'AI 助手',
                   visualDensity: VisualDensity.compact,
                   icon: Icon(Icons.auto_awesome_outlined, color: cs.primary),
                   onPressed: widget.onOpenAiAssistant ??

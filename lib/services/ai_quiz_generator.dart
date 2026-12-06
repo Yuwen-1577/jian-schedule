@@ -14,7 +14,7 @@ class AiQuizGenerator {
 你是一位严谨的高校专业课命题专家。请根据用户提供的课程 Markdown 笔记或复习提纲，生成高质量的考试复习题目，并严格输出纯净 JSON。
 
 出题规则：
-1. 题目必须紧扣材料核心概念、易错点、对比关系与计算逻辑，杜绝空泛或脱离材料的题目。
+1. 题目必须严格限定在指定「课程名称」的学科范围内，紧扣材料核心概念、易错点、对比关系与计算逻辑，严禁跨科目混入其他学科题目或脱离材料编造。
 2. 每道题包含以下字段：
    - chapter: 章节或专题名称（字符串，如"树与图"）
    - kind: 题型，仅限 "single"（单选）、"multi"（多选）、"judge"（判断）、"flashcard"（问答闪卡）
@@ -94,17 +94,116 @@ $truncatedMaterial
 ---
 ''';
 
-    final rawOutput = await gateway.complete(
+    final firstResult = await _invokeGateway(
+      gateway: gateway,
       systemPrompt: _systemPrompt,
       userPrompt: userPrompt,
+      temperature: 0.2,
       cancelToken: cancelToken,
     );
 
-    return parseGeneratedQuestions(
-      rawOutput: rawOutput,
-      subjectId: subjectId,
-      fallbackChapter: chapterHint.trim().isEmpty ? 'AI 智能出题' : chapterHint.trim(),
+    final fallbackChapter =
+        chapterHint.trim().isEmpty ? 'AI 智能出题' : chapterHint.trim();
+
+    if (firstResult.finishReason != 'length') {
+      try {
+        return parseGeneratedQuestions(
+          rawOutput: firstResult.content,
+          subjectId: subjectId,
+          fallbackChapter: fallbackChapter,
+        );
+      } on AiGatewayException {
+        // 进入一次严格 JSON 修复重试
+      }
+    }
+
+    if (cancelToken?.isCancelled ?? false) {
+      throw const AiCancelledException();
+    }
+
+    final repairPrompt = '''
+上次出题输出${firstResult.finishReason == 'length' ? '因达到长度上限被截断 (finish_reason=length)' : '格式异常'}。
+请重新生成紧凑、严格合法的 JSON（以 { 开头、} 结尾，禁止任何 Markdown 代码块围栏），保留 $clampedCount 道以内最核心的题目并精简解析字数。
+
+原请求：
+$userPrompt
+
+上次无效/截断输出片段：
+${firstResult.content.trim().length > 2500 ? firstResult.content.trim().substring(0, 2500) : firstResult.content.trim()}
+''';
+
+    final repairedResult = await _invokeGateway(
+      gateway: gateway,
+      systemPrompt: _systemPrompt,
+      userPrompt: repairPrompt,
+      temperature: 0,
+      cancelToken: cancelToken,
     );
+
+    if (repairedResult.finishReason == 'length') {
+      throw AiGatewayException(
+        'AI 出题输出超出长度上限被截断，请减少目标题量或精简笔记后重试',
+        technicalDetail: _buildTechnicalDetail(repairedResult),
+      );
+    }
+
+    try {
+      return parseGeneratedQuestions(
+        rawOutput: repairedResult.content,
+        subjectId: subjectId,
+        fallbackChapter: fallbackChapter,
+      );
+    } on AiGatewayException catch (e) {
+      if (firstResult.finishReason == 'length') {
+        throw AiGatewayException(
+          'AI 出题输出超出长度上限被截断，请减少目标题量或精简笔记后重试',
+          technicalDetail:
+              e.technicalDetail ?? _buildTechnicalDetail(repairedResult),
+        );
+      }
+      throw AiGatewayException(
+        e.message,
+        technicalDetail:
+            e.technicalDetail ?? _buildTechnicalDetail(repairedResult),
+      );
+    }
+  }
+
+  static Future<AiCompletionResult> _invokeGateway({
+    required AiGateway gateway,
+    required String systemPrompt,
+    required String userPrompt,
+    required double temperature,
+    AiCancelToken? cancelToken,
+  }) async {
+    if (gateway is RichAiGateway) {
+      return gateway.completeRich(
+        systemPrompt: systemPrompt,
+        userPrompt: userPrompt,
+        responseFormat: AiResponseFormat.jsonObject,
+        maxTokens: 8192,
+        temperature: temperature,
+        cancelToken: cancelToken,
+      );
+    }
+    final content = await gateway.complete(
+      systemPrompt: systemPrompt,
+      userPrompt: userPrompt,
+      cancelToken: cancelToken,
+    );
+    return AiCompletionResult(content: content);
+  }
+
+  static String? _buildTechnicalDetail(AiCompletionResult result) {
+    final compact = result.content.replaceAll(RegExp(r'\s+'), ' ').trim();
+    final clipped = compact.length > 360
+        ? '${compact.substring(0, 360)}…'
+        : compact;
+    final reason = result.finishReason != null
+        ? 'finish_reason=${result.finishReason}; '
+        : '';
+    final out = '$reason${clipped.isEmpty ? '' : 'raw=$clipped'}'.trim();
+    return out.isEmpty ? null : out;
   }
 
   /// 解析并严格清洗模型输出的题目 JSON，过滤掉缺题干/缺答案/格式异常的脏题。
@@ -117,8 +216,15 @@ $truncatedMaterial
     dynamic decoded;
     try {
       decoded = jsonDecode(jsonText);
-    } on FormatException {
-      throw const AiGatewayException('AI 输出的题目内容不是有效 JSON，请重试');
+    } on FormatException catch (e) {
+      final compact = rawOutput.replaceAll(RegExp(r'\s+'), ' ').trim();
+      final clipped = compact.length > 360
+          ? '${compact.substring(0, 360)}…'
+          : compact;
+      throw AiGatewayException(
+        'AI 输出的题目内容不是有效 JSON，请重试',
+        technicalDetail: 'error=${e.message} | raw=$clipped',
+      );
     }
 
     final List<dynamic> rawList;

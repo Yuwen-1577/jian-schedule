@@ -556,10 +556,10 @@ class _MarkdownPreview extends StatelessWidget {
           ),
           child: Text(
             codeBuffer.join('\n'),
-            style: const TextStyle(
-              fontFamily: 'monospace',
+            style: AppTypography.monoStyle(
               fontSize: 13,
               height: 1.55,
+              color: cs.onSurface,
             ),
           ),
         ),
@@ -818,8 +818,7 @@ class _RichInlineText extends StatelessWidget {
               ),
               child: Text(
                 code,
-                style: TextStyle(
-                  fontFamily: 'monospace',
+                style: AppTypography.monoStyle(
                   fontSize: (baseStyle.fontSize ?? 15) - 1.5,
                   fontWeight: bold ? FontWeight.w700 : FontWeight.w500,
                   color: cs.onSurface,

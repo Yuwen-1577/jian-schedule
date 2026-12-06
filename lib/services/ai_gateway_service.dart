@@ -8,6 +8,8 @@ import 'package:uuid/uuid.dart';
 
 import 'server_contracts.dart';
 
+export 'server_contracts.dart' show AiGatewayException;
+
 /// 统一 AI 网关配置（支持官方服务端托管配额 + BYOK 自备 DeepSeek/OpenAI 协议密钥）。
 class AiGatewayConfig {
   const AiGatewayConfig({
@@ -39,20 +41,10 @@ class AiGatewayConfig {
   }
 }
 
-class AiGatewayException implements Exception {
-  const AiGatewayException(this.message, {this.statusCode});
-
-  final String message;
-  final int? statusCode;
-
-  @override
-  String toString() => message;
-}
-
 /// 统一 AI 网关实现：
 /// - `serverManaged`：走 `<supabaseUrl>/functions/v1/ai-proxy`，DeepSeek Key 仅留服务端，客户端凭 JWT 鉴权计额，并透传 `remainingQuota`；
-/// - `customApiKey`：直连用户配置的 OpenAI / DeepSeek 兼容接口（自动补全 `/chat/completions`，支持 SSE 流式输出与主动取消）。
-class UnifiedAiGateway implements AiGateway {
+/// - `customApiKey`：直连用户配置的 OpenAI / DeepSeek 兼容接口（自动补全 `/chat/completions`，支持 SSE 流式输出、思维链分离、JSON Mode 与主动取消）。
+class UnifiedAiGateway implements RichAiGateway {
   UnifiedAiGateway({
     required this.config,
     http.Client? client,
@@ -61,7 +53,12 @@ class UnifiedAiGateway implements AiGateway {
 
   static const Duration defaultTimeout = Duration(seconds: 75);
   static const int maxResponseBytes = 2 * 1024 * 1024;
+  /// SSE 流式响应的原始线路字节上限（每个 token 均带 ~300–450B JSON 信封，带思维链的长流式响应易超 2MB 线路流量）。
+  static const int maxStreamWireBytes = 16 * 1024 * 1024;
+  /// SSE 流式解包后的正文 + 思维链总字符上限（按实际驻留内存精确限流）。
+  static const int maxStreamContentChars = 512 * 1024;
   static const int maxServerProxyImages = 3;
+  static const int defaultJsonMaxTokens = 8192;
 
   final AiGatewayConfig config;
   final http.Client? _client;
@@ -78,9 +75,6 @@ class UnifiedAiGateway implements AiGateway {
     ValueChanged<String>? onDelta,
     double temperature = 0.2,
   }) async {
-    if (cancelToken?.isCancelled ?? false) {
-      throw const AiCancelledException();
-    }
     final allImages = <AiImagePayload>[
       if (imageBytes != null && imageBytes.isNotEmpty)
         AiImagePayload(
@@ -90,23 +84,59 @@ class UnifiedAiGateway implements AiGateway {
       if (extraImages != null)
         ...extraImages.where((img) => img.bytes.isNotEmpty),
     ];
+    final result = await completeRich(
+      systemPrompt: systemPrompt,
+      userPrompt: userPrompt,
+      images: allImages,
+      cancelToken: cancelToken,
+      onDelta: onDelta,
+      temperature: temperature,
+    );
+    return result.content;
+  }
+
+  @override
+  Future<AiCompletionResult> completeRich({
+    required String systemPrompt,
+    required String userPrompt,
+    List<AiChatTurn> history = const [],
+    List<AiImagePayload> images = const [],
+    AiResponseFormat responseFormat = AiResponseFormat.text,
+    int? maxTokens,
+    double temperature = 0.2,
+    AiCancelToken? cancelToken,
+    ValueChanged<String>? onDelta,
+    ValueChanged<String>? onReasoningDelta,
+  }) async {
+    if (cancelToken?.isCancelled ?? false) {
+      throw const AiCancelledException();
+    }
+    final usableImages = images.where((img) => img.bytes.isNotEmpty).toList();
 
     if (config.routeMode == AiRouteMode.serverManaged) {
       return _completeViaServerProxy(
         systemPrompt: systemPrompt,
         userPrompt: userPrompt,
-        images: allImages,
+        history: history,
+        images: usableImages,
+        responseFormat: responseFormat,
+        maxTokens: maxTokens,
         cancelToken: cancelToken,
         onDelta: onDelta,
+        onReasoningDelta: onReasoningDelta,
         temperature: temperature,
       );
     }
     return _completeViaCustomKey(
       systemPrompt: systemPrompt,
       userPrompt: userPrompt,
-      images: allImages,
+      history: history,
+      images: usableImages,
+      responseFormat: responseFormat,
+      maxTokens: maxTokens,
       cancelToken: cancelToken,
       onDelta: onDelta,
+      onReasoningDelta: onReasoningDelta,
       temperature: temperature,
     );
   }
@@ -120,12 +150,16 @@ class UnifiedAiGateway implements AiGateway {
     );
   }
 
-  Future<String> _completeViaServerProxy({
+  Future<AiCompletionResult> _completeViaServerProxy({
     required String systemPrompt,
     required String userPrompt,
+    required List<AiChatTurn> history,
     required List<AiImagePayload> images,
+    required AiResponseFormat responseFormat,
+    int? maxTokens,
     AiCancelToken? cancelToken,
     ValueChanged<String>? onDelta,
+    ValueChanged<String>? onReasoningDelta,
     required double temperature,
   }) async {
     final baseUrl = config.supabaseUrl.trim();
@@ -142,12 +176,20 @@ class UnifiedAiGateway implements AiGateway {
       label: '云端 AI 代理地址',
     );
 
+    final effectiveUserPrompt = _composeServerProxyPrompt(
+      userPrompt: userPrompt,
+      history: history,
+    );
+
     final cappedImages = images.take(maxServerProxyImages).toList();
     final body = <String, dynamic>{
       'requestId': const Uuid().v4(),
       'systemPrompt': systemPrompt,
-      'userPrompt': userPrompt,
+      'userPrompt': effectiveUserPrompt,
       'temperature': temperature,
+      if (responseFormat == AiResponseFormat.jsonObject)
+        'responseFormat': 'json_object',
+      if (maxTokens != null) 'maxTokens': maxTokens,
       if (cappedImages.length == 1) ...{
         'imageBase64': base64Encode(cappedImages.first.bytes),
         'imageMimeType': cappedImages.first.mimeType,
@@ -192,27 +234,45 @@ class UnifiedAiGateway implements AiGateway {
       throw AiGatewayException(
         _extractErrorMessage(response, fallback: '官方 AI 服务异常（HTTP ${response.statusCode}）'),
         statusCode: response.statusCode,
+        technicalDetail: _truncateResponseDetail(response),
       );
     }
 
     final decoded = _decodeJsonMap(response);
     final directContent = decoded['content'];
     if (directContent is String && directContent.trim().isNotEmpty) {
-      final result = directContent.trim();
-      onDelta?.call(result);
-      return result;
+      final resultText = directContent.trim();
+      final directReasoning = decoded['reasoningContent'] is String
+          ? (decoded['reasoningContent'] as String).trim()
+          : '';
+      if (directReasoning.isNotEmpty) {
+        onReasoningDelta?.call(directReasoning);
+      }
+      onDelta?.call(resultText);
+      return AiCompletionResult(
+        content: resultText,
+        reasoningContent: directReasoning,
+        finishReason: decoded['finishReason']?.toString(),
+      );
     }
-    final result = _extractOpenAiChoiceContent(decoded);
-    onDelta?.call(result);
+    final result = _extractOpenAiChoiceResult(decoded);
+    if (result.reasoningContent.isNotEmpty) {
+      onReasoningDelta?.call(result.reasoningContent);
+    }
+    onDelta?.call(result.content);
     return result;
   }
 
-  Future<String> _completeViaCustomKey({
+  Future<AiCompletionResult> _completeViaCustomKey({
     required String systemPrompt,
     required String userPrompt,
+    required List<AiChatTurn> history,
     required List<AiImagePayload> images,
+    required AiResponseFormat responseFormat,
+    int? maxTokens,
     AiCancelToken? cancelToken,
     ValueChanged<String>? onDelta,
+    ValueChanged<String>? onReasoningDelta,
     required double temperature,
   }) async {
     final apiUrl = config.apiUrl.trim();
@@ -229,79 +289,157 @@ class UnifiedAiGateway implements AiGateway {
     final normalizedUrl = normalizeChatCompletionsUrl(apiUrl);
     final uri = validateSecureUri(normalizedUrl, label: 'AI API 地址');
 
-    final dynamic userContent;
-    if (images.isNotEmpty) {
-      userContent = <Map<String, dynamic>>[
-        {'type': 'text', 'text': userPrompt},
-        for (final img in images)
+    final messages = <Map<String, dynamic>>[
+      {'role': 'system', 'content': systemPrompt},
+      for (final turn in history)
+        _buildOpenAiMessage(
+          role: turn.role,
+          text: turn.content,
+          images: turn.images,
+        ),
+      _buildOpenAiMessage(role: 'user', text: userPrompt, images: images),
+    ];
+
+    final wantsStream = onDelta != null;
+    final resolvedMaxTokens = maxTokens ??
+        (responseFormat == AiResponseFormat.jsonObject
+            ? defaultJsonMaxTokens
+            : null);
+
+    Future<AiCompletionResult> sendAttempt({
+      required bool includeResponseFormat,
+    }) async {
+      final body = <String, dynamic>{
+        'model': model,
+        'messages': messages,
+        'temperature': temperature,
+        if (resolvedMaxTokens != null) 'max_tokens': resolvedMaxTokens,
+        if (includeResponseFormat &&
+            responseFormat == AiResponseFormat.jsonObject)
+          'response_format': const {'type': 'json_object'},
+        if (wantsStream) 'stream': true,
+      };
+
+      final headers = <String, String>{
+        'Content-Type': 'application/json; charset=utf-8',
+        'Authorization': 'Bearer $apiKey',
+        if (wantsStream) 'Accept': 'text/event-stream, application/json',
+      };
+
+      if (wantsStream) {
+        return _postOpenAiStream(
+          uri,
+          headers: headers,
+          body: body,
+          cancelToken: cancelToken,
+          onDelta: onDelta,
+          onReasoningDelta: onReasoningDelta,
+        );
+      }
+
+      final response = await _postJson(
+        uri,
+        headers: headers,
+        body: body,
+        cancelToken: cancelToken,
+      );
+
+      if (response.statusCode == 401) {
+        throw const AiGatewayException('API Key 无效或已过期，请检查配置', statusCode: 401);
+      }
+      if (response.statusCode == 429) {
+        throw const AiGatewayException('模型服务触发速率限制或余额不足（HTTP 429）', statusCode: 429);
+      }
+      if (response.statusCode != 200) {
+        throw AiGatewayException(
+          _extractErrorMessage(response, fallback: '模型请求失败（HTTP ${response.statusCode}）'),
+          statusCode: response.statusCode,
+          technicalDetail: _truncateResponseDetail(response),
+        );
+      }
+
+      final decoded = _decodeJsonMap(response);
+      final result = _extractOpenAiChoiceResult(decoded);
+      if (result.reasoningContent.isNotEmpty) {
+        onReasoningDelta?.call(result.reasoningContent);
+      }
+      return result;
+    }
+
+    try {
+      return await sendAttempt(
+        includeResponseFormat: responseFormat == AiResponseFormat.jsonObject,
+      );
+    } on AiGatewayException catch (e) {
+      if (responseFormat == AiResponseFormat.jsonObject &&
+          _shouldFallbackWithoutResponseFormat(e)) {
+        return sendAttempt(includeResponseFormat: false);
+      }
+      rethrow;
+    }
+  }
+
+  static Map<String, dynamic> _buildOpenAiMessage({
+    required String role,
+    required String text,
+    required List<AiImagePayload> images,
+  }) {
+    final usable = images.where((img) => img.bytes.isNotEmpty).toList();
+    if (usable.isEmpty) {
+      return {'role': role, 'content': text};
+    }
+    return {
+      'role': role,
+      'content': <Map<String, dynamic>>[
+        {'type': 'text', 'text': text},
+        for (final img in usable)
           {
             'type': 'image_url',
             'image_url': {
               'url': 'data:${img.mimeType};base64,${base64Encode(img.bytes)}',
             },
           },
-      ];
-    } else {
-      userContent = userPrompt;
-    }
-
-    final wantsStream = onDelta != null;
-    final body = <String, dynamic>{
-      'model': model,
-      'messages': [
-        {'role': 'system', 'content': systemPrompt},
-        {'role': 'user', 'content': userContent},
       ],
-      'temperature': temperature,
-      if (wantsStream) 'stream': true,
     };
-
-    final headers = <String, String>{
-      'Content-Type': 'application/json; charset=utf-8',
-      'Authorization': 'Bearer $apiKey',
-      if (wantsStream) 'Accept': 'text/event-stream, application/json',
-    };
-
-    if (wantsStream) {
-      return _postOpenAiStream(
-        uri,
-        headers: headers,
-        body: body,
-        cancelToken: cancelToken,
-        onDelta: onDelta,
-      );
-    }
-
-    final response = await _postJson(
-      uri,
-      headers: headers,
-      body: body,
-      cancelToken: cancelToken,
-    );
-
-    if (response.statusCode == 401) {
-      throw const AiGatewayException('API Key 无效或已过期，请检查配置', statusCode: 401);
-    }
-    if (response.statusCode == 429) {
-      throw const AiGatewayException('模型服务触发速率限制或余额不足（HTTP 429）', statusCode: 429);
-    }
-    if (response.statusCode != 200) {
-      throw AiGatewayException(
-        _extractErrorMessage(response, fallback: '模型请求失败（HTTP ${response.statusCode}）'),
-        statusCode: response.statusCode,
-      );
-    }
-
-    final decoded = _decodeJsonMap(response);
-    return _extractOpenAiChoiceContent(decoded);
   }
 
-  Future<String> _postOpenAiStream(
+  static String _composeServerProxyPrompt({
+    required String userPrompt,
+    required List<AiChatTurn> history,
+  }) {
+    if (history.isEmpty) return userPrompt;
+    final buf = StringBuffer('## 对话历史\n');
+    for (final turn in history) {
+      final roleLabel = switch (turn.role) {
+        'assistant' => '助手',
+        'system' => '系统',
+        _ => '用户',
+      };
+      buf.writeln('$roleLabel：${turn.content.trim()}');
+    }
+    buf
+      ..writeln()
+      ..writeln('## 当前消息')
+      ..write(userPrompt);
+    return buf.toString();
+  }
+
+  static bool _shouldFallbackWithoutResponseFormat(AiGatewayException error) {
+    if (error.statusCode != 400 && error.statusCode != 422) {
+      return false;
+    }
+    final combined = '${error.message} ${error.technicalDetail ?? ''}'.toLowerCase();
+    return combined.contains('response_format') ||
+        combined.contains('json_object');
+  }
+
+  Future<AiCompletionResult> _postOpenAiStream(
     Uri uri, {
     required Map<String, String> headers,
     required Map<String, dynamic> body,
     AiCancelToken? cancelToken,
     required ValueChanged<String> onDelta,
+    ValueChanged<String>? onReasoningDelta,
   }) async {
     final ownsClient = _client == null;
     final client = _client ?? http.Client();
@@ -336,15 +474,21 @@ class UnifiedAiGateway implements AiGateway {
           throw AiGatewayException(
             _extractErrorMessage(full, fallback: '模型请求失败（HTTP ${full.statusCode}）'),
             statusCode: full.statusCode,
+            technicalDetail: _truncateResponseDetail(full),
           );
         }
         final decoded = _decodeJsonMap(full);
-        final content = _extractOpenAiChoiceContent(decoded);
-        onDelta(content);
-        return content;
+        final result = _extractOpenAiChoiceResult(decoded);
+        if (result.reasoningContent.isNotEmpty) {
+          onReasoningDelta?.call(result.reasoningContent);
+        }
+        onDelta(result.content);
+        return result;
       }
 
-      final buffer = StringBuffer();
+      final contentBuffer = StringBuffer();
+      final reasoningBuffer = StringBuffer();
+      String? finishReason;
       var totalBytes = 0;
       final lines = streamed.stream
           .map((chunk) {
@@ -352,8 +496,8 @@ class UnifiedAiGateway implements AiGateway {
               throw const AiCancelledException();
             }
             totalBytes += chunk.length;
-            if (totalBytes > maxResponseBytes) {
-              throw const AiGatewayException('模型返回内容过大，已停止解析');
+            if (totalBytes > maxStreamWireBytes) {
+              throw const AiGatewayException('模型流式响应流量异常过大，已停止解析');
             }
             return chunk;
           })
@@ -368,33 +512,80 @@ class UnifiedAiGateway implements AiGateway {
         if (line.isEmpty || !line.startsWith('data:')) continue;
         final payload = line.substring(5).trim();
         if (payload == '[DONE]') break;
+
+        dynamic event;
         try {
-          final event = jsonDecode(payload);
-          if (event is Map) {
-            final choices = event['choices'];
-            if (choices is List && choices.isNotEmpty && choices.first is Map) {
-              final delta = (choices.first as Map)['delta'];
-              if (delta is Map) {
-                final text = delta['content'];
-                if (text is String && text.isNotEmpty) {
-                  buffer.write(text);
-                  onDelta(text);
-                }
+          event = jsonDecode(payload);
+        } on FormatException {
+          // 忽略偶发非 JSON 注释行或心跳包
+          continue;
+        }
+        if (event is! Map) continue;
+
+        final streamError = event['error'];
+        if (streamError != null) {
+          final msg = _extractErrorValue(streamError) ?? '模型流式返回错误';
+          throw AiGatewayException(
+            msg,
+            technicalDetail: _truncateDetail(payload),
+          );
+        }
+
+        final choices = event['choices'];
+        if (choices is List && choices.isNotEmpty && choices.first is Map) {
+          final firstChoice = choices.first as Map;
+          final fr = firstChoice['finish_reason'];
+          if (fr is String && fr.trim().isNotEmpty) {
+            finishReason = fr.trim();
+          }
+          final delta = firstChoice['delta'];
+          if (delta is Map) {
+            final reasoning = delta['reasoning_content'];
+            if (reasoning is String && reasoning.isNotEmpty) {
+              reasoningBuffer.write(reasoning);
+              if (contentBuffer.length + reasoningBuffer.length >
+                  maxStreamContentChars) {
+                throw const AiGatewayException('模型返回文本内容过长，已停止解析');
               }
+              onReasoningDelta?.call(reasoning);
+            }
+            final chunkText = _extractDeltaContentText(delta['content']);
+            if (chunkText.isNotEmpty) {
+              contentBuffer.write(chunkText);
+              if (contentBuffer.length + reasoningBuffer.length >
+                  maxStreamContentChars) {
+                throw const AiGatewayException('模型返回文本内容过长，已停止解析');
+              }
+              onDelta(chunkText);
             }
           }
-        } catch (_) {
-          // 忽略偶发非 JSON 注释行或心跳包
         }
       }
 
-      final finalContent = buffer.toString().trim();
+      final finalContent = contentBuffer.toString().trim();
+      final finalReasoning = reasoningBuffer.toString().trim();
       if (finalContent.isEmpty) {
-        throw const AiGatewayException('模型流式返回了空内容');
+        throw AiGatewayException(
+          '模型流式返回了空内容',
+          technicalDetail: finalReasoning.isNotEmpty
+              ? '仅收到思维链内容，未收到正文输出'
+              : null,
+        );
       }
-      return finalContent;
+      return AiCompletionResult(
+        content: finalContent,
+        reasoningContent: finalReasoning,
+        finishReason: finishReason,
+      );
     } on AiCancelledException {
       rethrow;
+    } on AiGatewayException {
+      rethrow;
+    } on FormatException catch (e) {
+      throw AiGatewayException(
+        '模型流式响应编码异常（UTF-8 解码失败）',
+        technicalDetail: _truncateDetail(e.toString()),
+      );
     } on TimeoutException {
       throw const AiGatewayException('AI 请求超时，请检查网络或稍后重试');
     } on http.ClientException catch (e) {
@@ -479,7 +670,9 @@ class UnifiedAiGateway implements AiGateway {
     return Map<String, dynamic>.from(decoded);
   }
 
-  static String _extractOpenAiChoiceContent(Map<String, dynamic> decoded) {
+  static AiCompletionResult _extractOpenAiChoiceResult(
+    Map<String, dynamic> decoded,
+  ) {
     final choices = decoded['choices'] as List?;
     if (choices == null || choices.isEmpty) {
       throw const AiGatewayException('模型返回格式异常：缺少 choices');
@@ -488,20 +681,94 @@ class UnifiedAiGateway implements AiGateway {
     if (first is! Map || first['message'] is! Map) {
       throw const AiGatewayException('模型返回格式异常：缺少 message');
     }
-    final rawContent = (first['message'] as Map)['content'];
+    final finishReasonRaw = first['finish_reason'];
+    final finishReason =
+        finishReasonRaw is String && finishReasonRaw.trim().isNotEmpty
+            ? finishReasonRaw.trim()
+            : null;
+    final message = first['message'] as Map;
+    final rawReasoning = message['reasoning_content'];
+    final reasoningContent = rawReasoning is String ? rawReasoning.trim() : '';
+    final rawContent = message['content'];
     if (rawContent is String && rawContent.trim().isNotEmpty) {
-      return rawContent.trim();
+      return AiCompletionResult(
+        content: rawContent.trim(),
+        reasoningContent: reasoningContent,
+        finishReason: finishReason,
+      );
     }
     // 兼容部分多模态协议返回 content 为数组 [{type:'text', text:'...'}]
     if (rawContent is List) {
       final joined = rawContent
-          .whereType<Map>()
-          .map((item) => item['text']?.toString() ?? '')
+          .map((item) {
+            if (item is Map) return item['text']?.toString() ?? '';
+            if (item is String) return item;
+            return '';
+          })
           .join('\n')
           .trim();
-      if (joined.isNotEmpty) return joined;
+      if (joined.isNotEmpty) {
+        return AiCompletionResult(
+          content: joined,
+          reasoningContent: reasoningContent,
+          finishReason: finishReason,
+        );
+      }
     }
-    throw const AiGatewayException('模型返回了空内容');
+    throw AiGatewayException(
+      '模型返回了空内容',
+      technicalDetail: reasoningContent.isNotEmpty
+          ? '仅收到思维链内容，未收到正文输出'
+          : null,
+    );
+  }
+
+  static String _extractDeltaContentText(dynamic rawContent) {
+    if (rawContent is String) return rawContent;
+    if (rawContent is List) {
+      final buf = StringBuffer();
+      for (final item in rawContent) {
+        if (item is Map) {
+          final text = item['text'];
+          if (text != null) buf.write(text.toString());
+        } else if (item is String) {
+          buf.write(item);
+        }
+      }
+      return buf.toString();
+    }
+    return '';
+  }
+
+  static String? _extractErrorValue(dynamic err) {
+    if (err is Map && err['message'] is String) {
+      final msg = (err['message'] as String).trim();
+      if (msg.isNotEmpty) return msg;
+    }
+    if (err is String && err.trim().isNotEmpty) {
+      return err.trim();
+    }
+    if (err != null) {
+      final raw = err.toString().trim();
+      if (raw.isNotEmpty) return raw;
+    }
+    return null;
+  }
+
+  static String? _truncateResponseDetail(http.Response response) {
+    try {
+      final body = utf8.decode(response.bodyBytes, allowMalformed: true).trim();
+      return _truncateDetail(body);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  static String? _truncateDetail(String raw, {int maxChars = 500}) {
+    final normalized = raw.replaceAll(RegExp(r'\s+'), ' ').trim();
+    if (normalized.isEmpty) return null;
+    if (normalized.length <= maxChars) return normalized;
+    return '${normalized.substring(0, maxChars)}…';
   }
 
   static String _extractErrorMessage(
@@ -511,14 +778,8 @@ class UnifiedAiGateway implements AiGateway {
     try {
       final decoded = jsonDecode(utf8.decode(response.bodyBytes));
       if (decoded is Map) {
-        final err = decoded['error'];
-        if (err is Map && err['message'] is String) {
-          final msg = (err['message'] as String).trim();
-          if (msg.isNotEmpty) return '$fallback：$msg';
-        }
-        if (err is String && err.trim().isNotEmpty) {
-          return '$fallback：${err.trim()}';
-        }
+        final errMsg = _extractErrorValue(decoded['error']);
+        if (errMsg != null) return '$fallback：$errMsg';
         if (decoded['message'] is String &&
             (decoded['message'] as String).trim().isNotEmpty) {
           return '$fallback：${(decoded['message'] as String).trim()}';
@@ -539,29 +800,355 @@ class UnifiedAiGateway implements AiGateway {
     return '$trimmed/chat/completions';
   }
 
-  /// 剥离模型偶发输出的 ```json ... ``` 代码块围栏，提取纯净 JSON 文本。
+  /// 剥离 `<think>` / 孤立 `</think>` 推理块与外层 Markdown 围栏（保留字符串字面量内的嵌套代码块），
+  /// 跳过非 JSON 代码块及正文干扰标签（如 `[标签]` / `{注释}`），使用字符串感知的括号平衡扫描提取并校验真实 JSON。
   static String extractJsonPayload(String raw) {
-    final trimmed = raw.trim();
-    final fenceMatch = RegExp(r'```(?:json)?\s*([\s\S]*?)```').firstMatch(trimmed);
-    if (fenceMatch != null) {
-      return fenceMatch.group(1)!.trim();
+    var text = _stripThinkBlocks(raw);
+    if (!text.contains('{') &&
+        !text.contains('[') &&
+        RegExp(r'</?think>', caseSensitive: false).hasMatch(raw)) {
+      text = raw
+          .replaceAll(RegExp(r'</?think>', caseSensitive: false), '')
+          .trim();
     }
-    // 若模型在 JSON 前后附带了客套语，尝试截取最外层 {...} 或 [...]
-    final firstBrace = trimmed.indexOf('{');
-    final firstBracket = trimmed.indexOf('[');
-    if (firstBrace != -1 &&
-        (firstBracket == -1 || firstBrace < firstBracket)) {
-      final lastBrace = trimmed.lastIndexOf('}');
-      if (lastBrace > firstBrace) {
-        return trimmed.substring(firstBrace, lastBrace + 1);
-      }
-    } else if (firstBracket != -1) {
-      final lastBracket = trimmed.lastIndexOf(']');
-      if (lastBracket > firstBracket) {
-        return trimmed.substring(firstBracket, lastBracket + 1);
+
+    final candidates = _collectJsonCandidates(text);
+    for (final candidate in candidates) {
+      if (candidate.isFencedJson && _canJsonDecode(candidate.sanitized)) {
+        return candidate.sanitized;
       }
     }
-    return trimmed;
+    for (final candidate in candidates) {
+      if (_canJsonDecode(candidate.sanitized)) {
+        return candidate.sanitized;
+      }
+    }
+    for (final candidate in candidates) {
+      if (candidate.isFencedJson) {
+        return candidate.sanitized;
+      }
+    }
+    if (candidates.isNotEmpty) {
+      return candidates.first.sanitized;
+    }
+    return sanitizeJsonCandidate(text);
+  }
+
+  static String _stripThinkBlocks(String input) {
+    var cleaned = input.replaceAll(
+      RegExp(r'<think>[\s\S]*?</think>', caseSensitive: false),
+      '',
+    );
+
+    // 处理孤立闭合标签 `</think>`（模型仅输出思考结束符而省略起始 `<think>` 的情况）
+    final closeMatches = RegExp(
+      r'</think>',
+      caseSensitive: false,
+    ).allMatches(cleaned).toList();
+    if (closeMatches.isNotEmpty) {
+      final lastClose = closeMatches.last;
+      final trimmedLeft = cleaned.trimLeft();
+      var insideTopLevelJson = false;
+      if (trimmedLeft.startsWith('{') || trimmedLeft.startsWith('[')) {
+        final offset = cleaned.length - trimmedLeft.length;
+        final span = _scanBalancedSpan(cleaned, offset);
+        if (span != null &&
+            span.balanced &&
+            span.end > lastClose.start &&
+            _canJsonDecode(
+              sanitizeJsonCandidate(cleaned.substring(span.start, span.end)),
+            )) {
+          insideTopLevelJson = true;
+        }
+      }
+      if (!insideTopLevelJson) {
+        final afterClose = cleaned.substring(lastClose.end);
+        if (afterClose.contains('{') || afterClose.contains('[')) {
+          cleaned = afterClose;
+        } else {
+          cleaned = cleaned.replaceAll(
+            RegExp(r'</think>', caseSensitive: false),
+            '',
+          );
+        }
+      }
+    }
+
+    cleaned = cleaned.replaceAll(
+      RegExp(r'<think>[\s\S]*$', caseSensitive: false),
+      '',
+    );
+    return cleaned.trim();
+  }
+
+  static List<({String sanitized, bool isFencedJson})> _collectJsonCandidates(
+    String text,
+  ) {
+    final trimmed = text.trim();
+    if (trimmed.isEmpty) return const [];
+
+    final candidates = <({String sanitized, bool isFencedJson})>[];
+    final openFenceRegex = RegExp(r'```([a-zA-Z0-9_-]*)[^\r\n]*');
+    final closeFenceRegex = RegExp(r'(?:^|\n)\s*```(?:\s*$|\r?\n)');
+
+    var i = 0;
+    while (i < trimmed.length) {
+      final ch = trimmed[i];
+
+      // 1. 识别顶层 Markdown 代码块围栏
+      if (ch == '`' && trimmed.startsWith('```', i)) {
+        final fenceMatch = openFenceRegex.matchAsPrefix(trimmed, i);
+        if (fenceMatch != null) {
+          final lang = (fenceMatch.group(1) ?? '').trim().toLowerCase();
+          var contentStart = fenceMatch.end;
+          while (contentStart < trimmed.length &&
+              (trimmed[contentStart] == ' ' ||
+                  trimmed[contentStart] == '\t' ||
+                  trimmed[contentStart] == '\r' ||
+                  trimmed[contentStart] == '\n')) {
+            contentStart++;
+          }
+
+          final isJsonOrPlainFence = lang.isEmpty || lang == 'json';
+          if (isJsonOrPlainFence && contentStart < trimmed.length) {
+            final firstChar = trimmed[contentStart];
+            if (firstChar == '{' || firstChar == '[') {
+              final span = _scanBalancedSpan(trimmed, contentStart);
+              if (span != null) {
+                final rawSlice = span.balanced
+                    ? trimmed.substring(span.start, span.end)
+                    : trimmed
+                        .substring(span.start)
+                        .replaceFirst(RegExp(r'\s*```\s*$'), '')
+                        .trim();
+                final sanitized = sanitizeJsonCandidate(rawSlice);
+                candidates.add((sanitized: sanitized, isFencedJson: true));
+                if (span.balanced) {
+                  var nextPos = span.end;
+                  while (nextPos < trimmed.length &&
+                      (trimmed[nextPos] == ' ' ||
+                          trimmed[nextPos] == '\t' ||
+                          trimmed[nextPos] == '\r' ||
+                          trimmed[nextPos] == '\n')) {
+                    nextPos++;
+                  }
+                  if (trimmed.startsWith('```', nextPos)) {
+                    nextPos += 3;
+                  }
+                  i = nextPos;
+                  continue;
+                }
+                break;
+              }
+            }
+          }
+
+          // 非 JSON 围栏（如 ```python ... ```）或非 JSON 起始：跳至匹配的闭合 ```
+          final closeMatch = closeFenceRegex.firstMatch(
+            trimmed.substring(fenceMatch.end),
+          );
+          if (closeMatch != null) {
+            i = fenceMatch.end + closeMatch.end;
+          } else {
+            i = fenceMatch.end;
+          }
+          continue;
+        }
+      }
+
+      // 2. 识别顶层裸露 `{...}` 或 `[...]`
+      if (ch == '{' || ch == '[') {
+        final span = _scanBalancedSpan(trimmed, i);
+        if (span != null) {
+          final rawSlice = span.balanced
+              ? trimmed.substring(span.start, span.end)
+              : trimmed
+                  .substring(span.start)
+                  .replaceFirst(RegExp(r'\s*```\s*$'), '')
+                  .trim();
+          final sanitized = sanitizeJsonCandidate(rawSlice);
+          candidates.add((sanitized: sanitized, isFencedJson: false));
+          if (span.balanced && _canJsonDecode(sanitized)) {
+            i = span.end;
+            continue;
+          }
+        }
+      }
+
+      i++;
+    }
+
+    return candidates;
+  }
+
+  static ({int start, int end, bool balanced})? _scanBalancedSpan(
+    String text,
+    int start,
+  ) {
+    if (start < 0 || start >= text.length) return null;
+    final open = text[start];
+    if (open != '{' && open != '[') return null;
+
+    var inString = false;
+    var escaped = false;
+    var depth = 0;
+
+    for (var i = start; i < text.length; i++) {
+      final ch = text[i];
+      if (inString) {
+        if (escaped) {
+          escaped = false;
+        } else if (ch == '\\') {
+          escaped = true;
+        } else if (ch == '"') {
+          inString = false;
+        }
+        continue;
+      }
+
+      if (ch == '"') {
+        inString = true;
+      } else if (ch == '{' || ch == '[') {
+        depth++;
+      } else if (ch == '}' || ch == ']') {
+        depth--;
+        if (depth == 0) {
+          return (start: start, end: i + 1, balanced: true);
+        }
+      }
+    }
+
+    return (start: start, end: text.length, balanced: false);
+  }
+
+  static bool _canJsonDecode(String candidate) {
+    if (candidate.isEmpty) return false;
+    try {
+      final decoded = jsonDecode(candidate);
+      return decoded is Map || decoded is List;
+    } on FormatException {
+      return false;
+    }
+  }
+
+  /// 对提取出的 JSON 候选串做安全清洗：
+  /// 1. 剔除对象/数组闭合前的多余尾逗号；
+  /// 2. 转义字符串字面量内部未转义的真实换行/回车/制表及控制字符；
+  /// 3. 将非法单反斜杠转义（如 `\alpha`、`\_`、`\sum`、非 4 位十六进制的 `\u`）补全为 `\\...`，
+  ///    同时严格保留合法 JSON 转义（`\"`、`\\`、`\/`、`\\b`、`\\f`、`\\n`、`\\r`、`\\t`、`\uXXXX`）。
+  static String sanitizeJsonCandidate(String candidate) {
+    final s = candidate.trim();
+    if (s.isEmpty) return s;
+
+    final buf = StringBuffer();
+    var inString = false;
+    var i = 0;
+
+    while (i < s.length) {
+      final ch = s[i];
+      if (inString) {
+        if (ch == '"') {
+          inString = false;
+          buf.write('"');
+          i++;
+          continue;
+        }
+        if (ch == '\\') {
+          if (i + 1 >= s.length) {
+            buf.write('\\\\');
+            i++;
+            continue;
+          }
+          final next = s[i + 1];
+          if (next == '"' ||
+              next == '\\' ||
+              next == '/' ||
+              next == 'b' ||
+              next == 'f' ||
+              next == 'n' ||
+              next == 'r' ||
+              next == 't') {
+            buf.write('\\');
+            buf.write(next);
+            i += 2;
+            continue;
+          }
+          if (next == 'u') {
+            if (i + 5 < s.length &&
+                _isHex4(s.substring(i + 2, i + 6))) {
+              buf.write(s.substring(i, i + 6));
+              i += 6;
+              continue;
+            }
+            buf.write('\\\\u');
+            i += 2;
+            continue;
+          }
+          buf.write('\\\\');
+          buf.write(next);
+          i += 2;
+          continue;
+        }
+        if (ch == '\n') {
+          buf.write('\\n');
+          i++;
+          continue;
+        }
+        if (ch == '\r') {
+          buf.write('\\r');
+          i++;
+          continue;
+        }
+        if (ch == '\t') {
+          buf.write('\\t');
+          i++;
+          continue;
+        }
+        final code = ch.codeUnitAt(0);
+        if (code < 0x20) {
+          buf.write('\\u${code.toRadixString(16).padLeft(4, '0')}');
+          i++;
+          continue;
+        }
+        buf.write(ch);
+        i++;
+        continue;
+      }
+
+      if (ch == '"') {
+        inString = true;
+        buf.write('"');
+        i++;
+        continue;
+      }
+      if (ch == ',') {
+        var j = i + 1;
+        while (j < s.length &&
+            (s[j] == ' ' || s[j] == '\t' || s[j] == '\n' || s[j] == '\r')) {
+          j++;
+        }
+        if (j < s.length && (s[j] == '}' || s[j] == ']')) {
+          i++;
+          continue;
+        }
+      }
+      buf.write(ch);
+      i++;
+    }
+
+    return buf.toString();
+  }
+
+  static bool _isHex4(String s) {
+    if (s.length != 4) return false;
+    for (var i = 0; i < 4; i++) {
+      final c = s.codeUnitAt(i);
+      final isDigit = c >= 0x30 && c <= 0x39;
+      final isUpper = c >= 0x41 && c <= 0x46;
+      final isLower = c >= 0x61 && c <= 0x66;
+      if (!isDigit && !isUpper && !isLower) return false;
+    }
+    return true;
   }
 
   static Uri validateSecureUri(

@@ -269,6 +269,53 @@ class AiQuotaStore {
   }
 }
 
+/// 期望的 AI 输出格式。
+enum AiResponseFormat { text, jsonObject }
+
+/// 多轮对话历史消息载体。
+@immutable
+class AiChatTurn {
+  const AiChatTurn({
+    required this.role, // 'user' | 'assistant' | 'system'
+    required this.content,
+    this.images = const [],
+  });
+
+  final String role;
+  final String content;
+  final List<AiImagePayload> images;
+}
+
+/// 富 AI 网关完成结果（包含正文、可选思维链与终止原因）。
+@immutable
+class AiCompletionResult {
+  const AiCompletionResult({
+    required this.content,
+    this.reasoningContent = '',
+    this.finishReason,
+  });
+
+  final String content;
+  final String reasoningContent;
+  final String? finishReason;
+}
+
+/// AI 网关调用异常（包含用户可读提示、可选 HTTP 状态码与技术诊断摘要）。
+class AiGatewayException implements Exception {
+  const AiGatewayException(
+    this.message, {
+    this.statusCode,
+    this.technicalDetail,
+  });
+
+  final String message;
+  final int? statusCode;
+  final String? technicalDetail;
+
+  @override
+  String toString() => message;
+}
+
 /// 统一 AI 网关契约（同时服务：课表识图、课程 Markdown 提纲生成题库、全局文档编排与复习辅助）。
 abstract class AiGateway {
   Future<String> complete({
@@ -279,5 +326,21 @@ abstract class AiGateway {
     List<AiImagePayload>? extraImages,
     AiCancelToken? cancelToken,
     ValueChanged<String>? onDelta,
+  });
+}
+
+/// 扩展 AI 网关契约：支持多轮对话历史、`response_format`、`max_tokens`、`finish_reason` 与独立思维链流回调。
+abstract class RichAiGateway implements AiGateway {
+  Future<AiCompletionResult> completeRich({
+    required String systemPrompt,
+    required String userPrompt,
+    List<AiChatTurn> history = const [],
+    List<AiImagePayload> images = const [],
+    AiResponseFormat responseFormat = AiResponseFormat.text,
+    int? maxTokens,
+    double temperature = 0.2,
+    AiCancelToken? cancelToken,
+    ValueChanged<String>? onDelta,
+    ValueChanged<String>? onReasoningDelta,
   });
 }

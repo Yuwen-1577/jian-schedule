@@ -8,6 +8,7 @@ import 'package:sqflite/sqflite.dart';
 import 'package:uuid/uuid.dart';
 
 import '../models/ai/ai_action_plan.dart';
+import '../models/ai/ai_chat_models.dart';
 import '../models/course.dart';
 import '../models/schedule_set.dart';
 import '../models/time_slot.dart';
@@ -129,6 +130,7 @@ class DatabaseService {
   @visibleForTesting
   Future<void> onOpen(Database db) async {
     await WorkspaceDatabaseSchema.ensureUniqueConstraints(db);
+    await WorkspaceDatabaseSchema.ensureAiChatTables(db);
   }
 
   static const List<int> _sqliteMagicHeader = <int>[
@@ -295,6 +297,7 @@ class DatabaseService {
   @visibleForTesting
   static Future<void> onCreate(Database db, int version) async {
     await WorkspaceDatabaseSchema.createV5Tables(db);
+    await WorkspaceDatabaseSchema.ensureAiChatTables(db);
     await WorkspaceDatabaseSchema.seedDefaultWorkspace(db);
   }
 
@@ -345,6 +348,9 @@ class DatabaseService {
     }
     if (oldVersion < 5) {
       await WorkspaceDatabaseSchema.migrateFromLegacyV4(db);
+    }
+    if (oldVersion < 6) {
+      await WorkspaceDatabaseSchema.ensureAiChatTables(db);
     }
   }
 
@@ -3420,5 +3426,248 @@ class DatabaseService {
       if ((count ?? 0) > 0) return true;
     }
     return false;
+  }
+
+  // ============ v6 本地 AI 对话与规划历史 CRUD（仅存本机） ============
+
+  Future<List<AiChatConversation>> listAiConversations({
+    int limit = 200,
+  }) async {
+    final db = await database;
+    await WorkspaceDatabaseSchema.ensureAiChatTables(db);
+    final rows = await db.query(
+      'ai_chat_conversations',
+      orderBy: 'is_pinned DESC, updated_at DESC',
+      limit: limit,
+    );
+    return rows.map(AiChatConversation.fromMap).toList();
+  }
+
+  Future<List<AiChatConversation>> searchAiConversations(
+    String query, {
+    int limit = 200,
+  }) async {
+    final db = await database;
+    await WorkspaceDatabaseSchema.ensureAiChatTables(db);
+    final trimmed = query.trim();
+    if (trimmed.isEmpty) {
+      return listAiConversations(limit: limit);
+    }
+    final escaped = trimmed
+        .replaceAll(r'\', r'\\')
+        .replaceAll('%', r'\%')
+        .replaceAll('_', r'\_');
+    final pattern = '%$escaped%';
+    final rows = await db.rawQuery(
+      '''
+      SELECT c.* FROM ai_chat_conversations c
+      WHERE c.title LIKE ? ESCAPE '\\'
+         OR c.last_message_preview LIKE ? ESCAPE '\\'
+         OR EXISTS (
+           SELECT 1 FROM ai_chat_messages m
+           WHERE m.conversation_id = c.id
+             AND m.content LIKE ? ESCAPE '\\'
+         )
+      ORDER BY c.is_pinned DESC, c.updated_at DESC
+      LIMIT ?
+      ''',
+      [pattern, pattern, pattern, limit],
+    );
+    return rows.map(AiChatConversation.fromMap).toList();
+  }
+
+  Future<void> upsertAiConversation(AiChatConversation conversation) async {
+    final db = await database;
+    await WorkspaceDatabaseSchema.ensureAiChatTables(db);
+    await WorkspaceDatabaseSchema.upsertRowSafe(
+      db,
+      'ai_chat_conversations',
+      conversation.toMap(),
+    );
+  }
+
+  Future<void> renameAiConversation(
+    String conversationId,
+    String newTitle,
+  ) async {
+    final db = await database;
+    await WorkspaceDatabaseSchema.ensureAiChatTables(db);
+    final cleaned = newTitle.trim().isEmpty ? '新对话' : newTitle.trim();
+    await db.update(
+      'ai_chat_conversations',
+      {'title': cleaned},
+      where: 'id = ?',
+      whereArgs: [conversationId],
+    );
+  }
+
+  Future<void> setAiConversationPinned(
+    String conversationId,
+    bool isPinned,
+  ) async {
+    final db = await database;
+    await WorkspaceDatabaseSchema.ensureAiChatTables(db);
+    await db.update(
+      'ai_chat_conversations',
+      {'is_pinned': isPinned ? 1 : 0},
+      where: 'id = ?',
+      whereArgs: [conversationId],
+    );
+  }
+
+  Future<void> deleteAiConversation(String conversationId) async {
+    final db = await database;
+    await WorkspaceDatabaseSchema.ensureAiChatTables(db);
+    await db.transaction((txn) async {
+      await txn.delete(
+        'ai_chat_messages',
+        where: 'conversation_id = ?',
+        whereArgs: [conversationId],
+      );
+      await txn.delete(
+        'ai_chat_conversations',
+        where: 'id = ?',
+        whereArgs: [conversationId],
+      );
+    });
+  }
+
+  Future<bool> aiConversationExists(String conversationId) async {
+    final db = await database;
+    await WorkspaceDatabaseSchema.ensureAiChatTables(db);
+    final rows = await db.query(
+      'ai_chat_conversations',
+      columns: ['id'],
+      where: 'id = ?',
+      whereArgs: [conversationId],
+      limit: 1,
+    );
+    return rows.isNotEmpty;
+  }
+
+  Future<List<AiChatMessage>> listAiMessages(
+    String conversationId, {
+    int? limit,
+  }) async {
+    final db = await database;
+    await WorkspaceDatabaseSchema.ensureAiChatTables(db);
+    final rows = await db.query(
+      'ai_chat_messages',
+      where: 'conversation_id = ?',
+      whereArgs: [conversationId],
+      orderBy: 'created_at ASC, rowid ASC',
+      limit: limit,
+    );
+    return rows.map(AiChatMessage.fromMap).toList();
+  }
+
+  Future<void> upsertAiMessage(
+    AiChatMessage message, {
+    bool updateConversationMeta = true,
+  }) async {
+    final db = await database;
+    await WorkspaceDatabaseSchema.ensureAiChatTables(db);
+    await db.transaction((txn) async {
+      await WorkspaceDatabaseSchema.upsertRowSafe(
+        txn,
+        'ai_chat_messages',
+        message.toMap(),
+      );
+      if (updateConversationMeta) {
+        await _refreshConversationMetaInTxn(
+          txn,
+          message.conversationId,
+          candidateUpdatedAt: message.updatedAt,
+        );
+      }
+    });
+  }
+
+  Future<void> deleteAiMessage(String messageId) async {
+    final db = await database;
+    await WorkspaceDatabaseSchema.ensureAiChatTables(db);
+    await db.transaction((txn) async {
+      final rows = await txn.query(
+        'ai_chat_messages',
+        columns: ['conversation_id'],
+        where: 'id = ?',
+        whereArgs: [messageId],
+        limit: 1,
+      );
+      if (rows.isEmpty) return;
+      final convId = rows.first['conversation_id'] as String?;
+      await txn.delete(
+        'ai_chat_messages',
+        where: 'id = ?',
+        whereArgs: [messageId],
+      );
+      if (convId != null && convId.isNotEmpty) {
+        await _refreshConversationMetaInTxn(txn, convId);
+      }
+    });
+  }
+
+  Future<void> _refreshConversationMetaInTxn(
+    Transaction txn,
+    String conversationId, {
+    DateTime? candidateUpdatedAt,
+  }) async {
+    final convRows = await txn.query(
+      'ai_chat_conversations',
+      columns: ['updated_at'],
+      where: 'id = ?',
+      whereArgs: [conversationId],
+      limit: 1,
+    );
+    if (convRows.isEmpty) return;
+
+    final existingUpdated = DateTime.tryParse(
+      (convRows.first['updated_at'] ?? '').toString(),
+    )?.toUtc();
+    final msgRows = await txn.query(
+      'ai_chat_messages',
+      where: 'conversation_id = ?',
+      whereArgs: [conversationId],
+      orderBy: 'created_at DESC, rowid DESC',
+    );
+    final preview = msgRows.isEmpty
+        ? ''
+        : _buildAiMessagePreview(AiChatMessage.fromMap(msgRows.first));
+
+    var nextUpdated = existingUpdated ?? DateTime.now().toUtc();
+    if (candidateUpdatedAt != null) {
+      final candidateUtc = candidateUpdatedAt.toUtc();
+      if (candidateUtc.isAfter(nextUpdated)) {
+        nextUpdated = candidateUtc;
+      }
+    }
+
+    await txn.update(
+      'ai_chat_conversations',
+      {
+        'message_count': msgRows.length,
+        'last_message_preview': preview,
+        'updated_at': nextUpdated.toUtc().toIso8601String(),
+      },
+      where: 'id = ?',
+      whereArgs: [conversationId],
+    );
+  }
+
+  static String _buildAiMessagePreview(AiChatMessage msg) {
+    final compact = msg.content.replaceAll(RegExp(r'\s+'), ' ').trim();
+    if (compact.isNotEmpty) {
+      return compact.length > 120 ? '${compact.substring(0, 120)}…' : compact;
+    }
+    if (msg.plan != null && msg.plan!.summary.trim().isNotEmpty) {
+      return msg.plan!.summary.trim();
+    }
+    if (msg.errorMessage != null && msg.errorMessage!.trim().isNotEmpty) {
+      return msg.errorMessage!.trim();
+    }
+    if (msg.attachments.isNotEmpty) {
+      return '[附件] ${msg.attachments.map((a) => a.name).join('、')}';
+    }
+    return '';
   }
 }

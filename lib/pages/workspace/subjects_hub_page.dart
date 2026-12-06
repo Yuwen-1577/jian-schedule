@@ -208,7 +208,7 @@ class _SubjectsHubPageState extends State<SubjectsHubPage> {
                   onPressed: _showCreateSubjectDialog,
                   style: FilledButton.styleFrom(
                     padding: const EdgeInsets.symmetric(horizontal: 10),
-                    textStyle: const TextStyle(
+                    textStyle: AppTypography.uiStyle(
                       fontSize: 12,
                       fontWeight: FontWeight.w500,
                     ),
@@ -294,7 +294,7 @@ class _SubjectsHubPageState extends State<SubjectsHubPage> {
                   ),
                 ),
                 IconButton(
-                  tooltip: '全局 AI 助手',
+                  tooltip: 'AI 助手',
                   icon: Icon(Icons.auto_awesome_outlined, color: cs.primary),
                   onPressed: widget.onOpenAiAssistant ??
                       () => AiAssistantSheet.show(context),

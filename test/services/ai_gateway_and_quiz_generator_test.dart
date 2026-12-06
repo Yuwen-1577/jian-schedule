@@ -1,12 +1,86 @@
 import 'dart:convert';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
+import 'package:simple_schedule/models/ai/ai_action_plan.dart';
+import 'package:simple_schedule/models/time_slot.dart';
 import 'package:simple_schedule/models/workspace/quiz_question.dart';
+import 'package:simple_schedule/models/workspace/subject.dart';
 import 'package:simple_schedule/services/ai_gateway_service.dart';
+import 'package:simple_schedule/services/ai_orchestrator_service.dart';
 import 'package:simple_schedule/services/ai_quiz_generator.dart';
+import 'package:simple_schedule/services/database_schema.dart';
+import 'package:simple_schedule/services/database_service.dart';
 import 'package:simple_schedule/services/server_contracts.dart';
+import 'package:simple_schedule/utils/constants.dart';
+import 'package:sqflite_common_ffi/sqflite_ffi.dart';
+
+class _RecordingRichGateway implements RichAiGateway {
+  _RecordingRichGateway(this.results);
+
+  final List<AiCompletionResult> results;
+  final List<
+    ({
+      AiResponseFormat responseFormat,
+      int? maxTokens,
+      double temperature,
+      bool hasOnDelta,
+      String userPrompt,
+    })
+  >
+  calls = [];
+  int _index = 0;
+
+  @override
+  Future<String> complete({
+    required String systemPrompt,
+    required String userPrompt,
+    List<int>? imageBytes,
+    String? imageMimeType,
+    List<AiImagePayload>? extraImages,
+    AiCancelToken? cancelToken,
+    ValueChanged<String>? onDelta,
+  }) async {
+    final res = await completeRich(
+      systemPrompt: systemPrompt,
+      userPrompt: userPrompt,
+      cancelToken: cancelToken,
+      onDelta: onDelta,
+    );
+    return res.content;
+  }
+
+  @override
+  Future<AiCompletionResult> completeRich({
+    required String systemPrompt,
+    required String userPrompt,
+    List<AiChatTurn> history = const [],
+    List<AiImagePayload> images = const [],
+    AiResponseFormat responseFormat = AiResponseFormat.text,
+    int? maxTokens,
+    double temperature = 0.2,
+    AiCancelToken? cancelToken,
+    ValueChanged<String>? onDelta,
+    ValueChanged<String>? onReasoningDelta,
+  }) async {
+    calls.add((
+      responseFormat: responseFormat,
+      maxTokens: maxTokens,
+      temperature: temperature,
+      hasOnDelta: onDelta != null,
+      userPrompt: userPrompt,
+    ));
+    final res = results[_index.clamp(0, results.length - 1)];
+    _index++;
+    if (res.reasoningContent.isNotEmpty) {
+      onReasoningDelta?.call(res.reasoningContent);
+    }
+    onDelta?.call(res.content);
+    return res;
+  }
+}
 
 void main() {
   group('UnifiedAiGateway', () {
@@ -158,6 +232,575 @@ void main() {
         '{"courses": []}',
       );
     });
+
+    test(
+      'extractJsonPayload handles <think>, nested markdown fences, trailing commas, raw newlines and LaTeX escapes',
+      () {
+        const raw = r'''
+<think>
+先思考一下：如果我输出 {"wrong": true} 会不会被误截断？
+</think>
+好的，下面是结构化 JSON：
+```json
+{
+  "workflowKind": "wrong_quiz_review",
+  "summary": "公式 \frac{1}{2} + \alpha + \sum + \_ + \underline{x} 与中文\u4e2d",
+  "courseNotes": [
+    {
+      "subjectName": "数据结构",
+      "title": "堆排序复盘",
+      "markdown": "# 代码模板
+```python
+def heapify(arr, n, i):
+    return arr
+```
+重点：时间复杂度 \"O(n)\"\t稳定度\n下一行",
+    },
+  ],
+  "quizTopics": [
+    {"subjectName": "数据结构", "chapter": "排序", "focus": "建堆复杂度", "count": 4,},
+  ],
+}
+```
+希望这份复盘有帮助！
+''';
+
+        final extracted = UnifiedAiGateway.extractJsonPayload(raw);
+        final decoded = jsonDecode(extracted) as Map<String, dynamic>;
+        expect(decoded['workflowKind'], 'wrong_quiz_review');
+        expect(decoded['summary'], contains('中文中'));
+        expect(decoded['summary'], contains(r'\alpha'));
+        expect(decoded['summary'], contains(r'\sum'));
+        expect(decoded['summary'], contains(r'\_'));
+        expect(decoded['summary'], contains(r'\underline{x}'));
+
+        final notes = decoded['courseNotes'] as List<dynamic>;
+        final md = (notes.first as Map<String, dynamic>)['markdown'] as String;
+        expect(md, contains('```python'));
+        expect(md, contains('def heapify(arr, n, i):'));
+        expect(md, contains('"O(n)"\t稳定度\n下一行'));
+
+        final topics = decoded['quizTopics'] as List<dynamic>;
+        expect((topics.first as Map<String, dynamic>)['count'], 4);
+      },
+    );
+
+    test(
+      'extractJsonPayload ignores prose [tag]/{note}, non-json code fences, and orphan </think> preambles',
+      () {
+        // 1. Prose [tag] / {note} before ```json fence
+        const proseTags = r'''
+以下是 [错题复盘] 结果（参考 {v3}）：
+```json
+{"workflowKind": "wrong_quiz_review", "summary": "提取成功"}
+```
+''';
+        expect(
+          (jsonDecode(UnifiedAiGateway.extractJsonPayload(proseTags)) as Map)['summary'],
+          '提取成功',
+        );
+
+        // 2. Non-JSON ```python block with braces before ```json block
+        const multiFence = r'''
+示例：
+```python
+def f():
+    return {"not_the_plan": True}
+```
+真实输出：
+```json
+{"workflowKind": "wrong_quiz_review", "summary": "真实 JSON"}
+```
+''';
+        expect(
+          (jsonDecode(UnifiedAiGateway.extractJsonPayload(multiFence)) as Map)['summary'],
+          '真实 JSON',
+        );
+
+        // 3. Orphan </think> without opening <think>
+        const orphanCloseThink = '''
+思考 {"draft": true}
+</think>
+{"workflowKind": "wrong_quiz_review", "summary": "正文结果"}
+''';
+        expect(
+          (jsonDecode(UnifiedAiGateway.extractJsonPayload(orphanCloseThink)) as Map)['summary'],
+          '正文结果',
+        );
+
+        // 4. Unfenced JSON containing ```json and </think> inside string literal
+        const innerFencesUnfenced = r'''
+{"workflowKind": "notes_to_quiz", "courseNotes": [{"markdown": "示例：\n```json\n{\"inner\": 1}\n```\n与 </think> 标签"}]}
+''';
+        final decodedInner =
+            jsonDecode(UnifiedAiGateway.extractJsonPayload(innerFencesUnfenced))
+                as Map<String, dynamic>;
+        expect(decodedInner['workflowKind'], 'notes_to_quiz');
+        expect((decodedInner['courseNotes'] as List).length, 1);
+      },
+    );
+
+    test(
+      'completeRich sends response_format and max_tokens, and falls back on HTTP 400 rejecting response_format',
+      () async {
+        final sentBodies = <Map<String, dynamic>>[];
+        var attempt = 0;
+        final client = MockClient((request) async {
+          attempt++;
+          final body = jsonDecode(request.body) as Map<String, dynamic>;
+          sentBodies.add(body);
+          if (attempt == 1) {
+            return http.Response(
+              jsonEncode({
+                'error': {'message': 'Unknown parameter: response_format json_object'},
+              }),
+              400,
+            );
+          }
+          return http.Response.bytes(
+            utf8.encode(
+              jsonEncode({
+                'choices': [
+                  {
+                    'finish_reason': 'stop',
+                    'message': {'content': '{"summary":"recovered"}'},
+                  },
+                ],
+              }),
+            ),
+            200,
+          );
+        });
+
+        final gateway = UnifiedAiGateway(
+          config: const AiGatewayConfig(
+            routeMode: AiRouteMode.customApiKey,
+            apiUrl: 'https://api.deepseek.com',
+            apiKey: 'sk-test-123',
+            modelName: 'deepseek-flash',
+          ),
+          client: client,
+        );
+
+        final result = await gateway.completeRich(
+          systemPrompt: 'sys',
+          userPrompt: 'usr',
+          history: const [
+            AiChatTurn(role: 'user', content: 'hi'),
+            AiChatTurn(role: 'assistant', content: 'hello'),
+          ],
+          responseFormat: AiResponseFormat.jsonObject,
+        );
+
+        expect(attempt, 2);
+        expect(sentBodies[0]['response_format'], {'type': 'json_object'});
+        expect(sentBodies[0]['max_tokens'], 8192);
+        expect((sentBodies[0]['messages'] as List).length, 4);
+        expect(sentBodies[1].containsKey('response_format'), isFalse);
+        expect(sentBodies[1]['max_tokens'], 8192);
+        expect(result.content, '{"summary":"recovered"}');
+        expect(result.finishReason, 'stop');
+      },
+    );
+
+    test(
+      'serverManaged completeRich passes optional responseFormat and maxTokens',
+      () async {
+        late Map<String, dynamic> capturedBody;
+        final client = MockClient((request) async {
+          capturedBody = jsonDecode(request.body) as Map<String, dynamic>;
+          return http.Response.bytes(
+            utf8.encode(jsonEncode({'content': '{"ok":true}'})),
+            200,
+          );
+        });
+
+        final gateway = UnifiedAiGateway(
+          config: const AiGatewayConfig(
+            routeMode: AiRouteMode.serverManaged,
+            supabaseUrl: 'https://demo.supabase.co',
+            supabaseAnonKey: 'anon-key',
+            userAccessToken: 'jwt-token',
+          ),
+          client: client,
+        );
+
+        final res = await gateway.completeRich(
+          systemPrompt: 'sys',
+          userPrompt: 'usr',
+          responseFormat: AiResponseFormat.jsonObject,
+          maxTokens: 8192,
+        );
+        expect(res.content, '{"ok":true}');
+        expect(capturedBody['responseFormat'], 'json_object');
+        expect(capturedBody['maxTokens'], 8192);
+      },
+    );
+
+    test(
+      'SSE stream separates reasoning_content, handles list parts, captures finish_reason and handles non-[DONE] EOF',
+      () async {
+        final sseBody = [
+          'data: {"choices":[{"delta":{"reasoning_content":"先分析错题"}}]}\n',
+          'data: {"choices":[{"delta":{"content":[{"type":"text","text":"{\\"summary\\":"}]}}]}\n',
+          'data: {"choices":[{"delta":{"content":"\\"被截断"},"finish_reason":"length"}]}\n',
+        ].join('\n');
+
+        final client = MockClient.streaming((request, bodyStream) async {
+          return http.StreamedResponse(
+            Stream.value(utf8.encode(sseBody)),
+            200,
+            headers: {'content-type': 'text/event-stream; charset=utf-8'},
+          );
+        });
+
+        final gateway = UnifiedAiGateway(
+          config: const AiGatewayConfig(
+            routeMode: AiRouteMode.customApiKey,
+            apiUrl: 'https://api.deepseek.com',
+            apiKey: 'sk-test-123',
+            modelName: 'deepseek-flash',
+          ),
+          client: client,
+        );
+
+        final contentChunks = <String>[];
+        final reasoningChunks = <String>[];
+        final res = await gateway.completeRich(
+          systemPrompt: 'sys',
+          userPrompt: 'usr',
+          responseFormat: AiResponseFormat.jsonObject,
+          onDelta: contentChunks.add,
+          onReasoningDelta: reasoningChunks.add,
+        );
+
+        expect(reasoningChunks, ['先分析错题']);
+        expect(contentChunks.join(), '{"summary":"被截断');
+        expect(res.reasoningContent, '先分析错题');
+        expect(res.content, '{"summary":"被截断');
+        expect(res.finishReason, 'length');
+      },
+    );
+
+    test('SSE stream surfaces mid-stream error event as AiGatewayException', () async {
+      final sseBody = [
+        'data: {"choices":[{"delta":{"content":"{\\"a\\":"}}]}\n',
+        'data: {"error":{"message":"context length exceeded"}}\n',
+      ].join('\n');
+
+      final client = MockClient.streaming((request, bodyStream) async {
+        return http.StreamedResponse(
+          Stream.value(utf8.encode(sseBody)),
+          200,
+          headers: {'content-type': 'text/event-stream; charset=utf-8'},
+        );
+      });
+
+      final gateway = UnifiedAiGateway(
+        config: const AiGatewayConfig(
+          routeMode: AiRouteMode.customApiKey,
+          apiUrl: 'https://api.deepseek.com',
+          apiKey: 'sk-test-123',
+          modelName: 'deepseek-flash',
+        ),
+        client: client,
+      );
+
+      await expectLater(
+        () => gateway.completeRich(
+          systemPrompt: 'sys',
+          userPrompt: 'usr',
+          onDelta: (_) {},
+        ),
+        throwsA(
+          isA<AiGatewayException>().having(
+            (e) => e.message,
+            'message',
+            contains('context length exceeded'),
+          ),
+        ),
+      );
+    });
+
+    test('SSE stream maps malformed UTF-8 bytes to AiGatewayException', () async {
+      final client = MockClient.streaming((request, bodyStream) async {
+        return http.StreamedResponse(
+          Stream.fromIterable([
+            utf8.encode('data: {"choices":[{"delta":{"content":"hi"}}]}\n\n'),
+            <int>[0xFF, 0xFE, 0xFD],
+          ]),
+          200,
+          headers: {'content-type': 'text/event-stream; charset=utf-8'},
+        );
+      });
+
+      final gateway = UnifiedAiGateway(
+        config: const AiGatewayConfig(
+          routeMode: AiRouteMode.customApiKey,
+          apiUrl: 'https://api.deepseek.com',
+          apiKey: 'sk-test-123',
+          modelName: 'deepseek-flash',
+        ),
+        client: client,
+      );
+
+      await expectLater(
+        () => gateway.completeRich(
+          systemPrompt: 'sys',
+          userPrompt: 'usr',
+          onDelta: (_) {},
+        ),
+        throwsA(
+          isA<AiGatewayException>()
+              .having((e) => e.message, 'message', contains('编码异常'))
+              .having((e) => e.technicalDetail, 'technicalDetail', isNotNull),
+        ),
+      );
+    });
+
+    test(
+      'SSE stream tolerates >2MB raw SSE envelope bytes when decoded content stays within memory budget',
+      () async {
+        // 模拟带思维链的长 SSE 流：每帧 ~380B 信封，7000 帧约 2.66MB 原始流量，但解包后仅 7KB 正文
+        const envelopePrefix =
+            'data: {"id":"chatcmpl-long-1234567890abcdef","object":"chat.completion.chunk",'
+            '"created":1765000000,"model":"deepseek-flash","system_fingerprint":"fp_abcdef1234567890",'
+            '"choices":[{"index":0,"delta":{"reasoning_content":"思"},"logprobs":null,"finish_reason":null}]}\n\n';
+        final chunkBytes = utf8.encode(envelopePrefix);
+        final count = (2300 * 1024 / chunkBytes.length).ceil(); // > 2.2 MB
+
+        final client = MockClient.streaming((request, bodyStream) async {
+          return http.StreamedResponse(
+            Stream<List<int>>.fromIterable([
+              for (int i = 0; i < count; i++) chunkBytes,
+              utf8.encode(
+                'data: {"choices":[{"delta":{"content":"最终回答完成"},"finish_reason":"stop"}]}\n\n',
+              ),
+              utf8.encode('data: [DONE]\n\n'),
+            ]),
+            200,
+            headers: {'content-type': 'text/event-stream; charset=utf-8'},
+          );
+        });
+
+        final gateway = UnifiedAiGateway(
+          config: const AiGatewayConfig(
+            routeMode: AiRouteMode.customApiKey,
+            apiUrl: 'https://api.deepseek.com',
+            apiKey: 'sk-test-123',
+            modelName: 'deepseek-flash',
+          ),
+          client: client,
+        );
+
+        final res = await gateway.completeRich(
+          systemPrompt: 'sys',
+          userPrompt: 'usr',
+          onDelta: (_) {},
+        );
+        expect(res.content, '最终回答完成');
+        expect(res.reasoningContent.length, count);
+      },
+    );
+  });
+
+  group('AiOrchestratorService R2 hardening & strict-JSON recovery', () {
+    setUpAll(() {
+      sqfliteFfiInit();
+      databaseFactory = databaseFactoryFfi;
+    });
+
+    Future<DatabaseService> openMemoryDb() async {
+      final raw = await databaseFactoryFfi.openDatabase(
+        inMemoryDatabasePath,
+        options: OpenDatabaseOptions(
+          version: WorkspaceDatabaseSchema.version,
+          singleInstance: false,
+          onConfigure: (db) async => db.execute('PRAGMA foreign_keys = ON'),
+          onCreate: (db, _) async {
+            await WorkspaceDatabaseSchema.createV5Tables(db);
+            await WorkspaceDatabaseSchema.seedDefaultWorkspace(db);
+          },
+        ),
+      );
+      addTearDown(raw.close);
+      return DatabaseService.withDatabase(raw);
+    }
+
+    test(
+      'performs non-streaming strict-JSON repair retry on truncated wrongQuizReview response and succeeds',
+      () async {
+        final db = await openMemoryDb();
+        final subj = Subject(
+          id: 'sub-math',
+          semesterId: defaultSetId,
+          name: '高等数学',
+          colorValue: presetColors[0],
+        );
+        await db.upsertSubject(subj);
+        final wrongQ = QuizQuestion(
+          id: 'q-math-1',
+          subjectId: subj.id,
+          chapter: '极限与连续',
+          kind: QuizQuestionKind.single,
+          stem: '当 x -> 0 时，sin(x)/x 的极限是？',
+          options: const {'A': '1', 'B': '0', 'C': '∞', 'D': '不存在'},
+          answer: 'A',
+        );
+        await db.insertQuizQuestions([wrongQ]);
+        await db.recordQuizAttempt(questionId: wrongQ.id, correct: false);
+
+        final gateway = _RecordingRichGateway([
+          // Attempt 1 (Step A): truncated under deepseek-flash (finish_reason = 'length')
+          const AiCompletionResult(
+            content: '{"workflowKind":"wrong_quiz_review","summary":"错题复盘',
+            finishReason: 'length',
+          ),
+          // Attempt 2 (Step A repair): non-streaming strict JSON with quizTopics
+          AiCompletionResult(
+            content: jsonEncode({
+              'workflowKind': 'wrong_quiz_review',
+              'summary': '已生成高数错题复盘计划',
+              'courseNotes': [
+                {
+                  'subjectName': '高等数学',
+                  'title': '极限易错点复盘',
+                  'markdown': '# 重要极限\n记住等价无穷小与洛必达法则适用条件。',
+                },
+              ],
+              'taskEvents': [
+                {
+                  'subjectName': '高等数学',
+                  'kind': 'ddl',
+                  'title': '高数错题复盘练习',
+                  'dueAt': '2026-11-28 20:00',
+                },
+              ],
+              'quizTopics': [
+                {
+                  'subjectName': '高等数学',
+                  'chapter': '极限与连续',
+                  'focus': '重要极限变式',
+                  'count': 2,
+                },
+              ],
+            }),
+            finishReason: 'stop',
+          ),
+          // Attempt 3 (Step B quiz generator): returns generated quiz
+          AiCompletionResult(
+            content: jsonEncode({
+              'questions': [
+                {
+                  'chapter': '极限与连续',
+                  'kind': 'single',
+                  'stem': '当 x -> 0 时，(1 - cos x) / x^2 的极限是？',
+                  'options': {'A': '1/2', 'B': '1', 'C': '0', 'D': '2'},
+                  'answer': 'A',
+                  'explanation': '1 - cos x ~ x^2 / 2。',
+                },
+              ],
+            }),
+            finishReason: 'stop',
+          ),
+        ]);
+
+        final stages = <String>[];
+        final orchestrator = AiOrchestratorService(gateway: gateway, db: db);
+        final plan = await orchestrator.analyzeAndPlan(
+          request: const AiOrchestrationRequest(
+            prompt: '帮我制定错题复盘计划',
+            workflowHint: AiWorkflowKind.wrongQuizReview,
+            generateQuizzes: true,
+            quizCount: 4,
+          ),
+          context: AiContextSnapshot(
+            semesterId: defaultSetId,
+            semesterName: '2026秋',
+            semesterStart: DateTime(2026, 9, 7),
+            timeSlots: defaultTimeSlots,
+            subjects: [subj],
+            courses: const [],
+            pendingTasks: const [],
+            now: DateTime(2026, 11, 20),
+          ),
+          onStageChanged: stages.add,
+          onStreamDelta: (_) {},
+        );
+
+        expect(stages, contains('正在修复并校验 AI 规划结构…'));
+        expect(gateway.calls.length, 3);
+        expect(gateway.calls[0].responseFormat, AiResponseFormat.jsonObject);
+        expect(gateway.calls[0].maxTokens, 8192);
+        expect(gateway.calls[0].hasOnDelta, isTrue);
+        expect(gateway.calls[0].userPrompt, contains('quizTopics'));
+
+        // Repair call must be non-streaming, temperature 0, strict JSON
+        expect(gateway.calls[1].responseFormat, AiResponseFormat.jsonObject);
+        expect(gateway.calls[1].temperature, 0);
+        expect(gateway.calls[1].hasOnDelta, isFalse);
+
+        expect(plan.workflowKind, AiWorkflowKind.wrongQuizReview);
+        expect(plan.courseNotes.length, 1);
+        expect(plan.taskEvents.length, 1);
+        expect(plan.quizQuestions.length, 1);
+      },
+    );
+
+    test(
+      'differentiates length truncation from malformed JSON when strict-JSON recovery also fails',
+      () async {
+        final db = await openMemoryDb();
+        final ctx = AiContextSnapshot(
+          semesterId: defaultSetId,
+          semesterName: '2026秋',
+          semesterStart: DateTime(2026, 9, 7),
+          timeSlots: defaultTimeSlots,
+          subjects: const [],
+          courses: const [],
+          pendingTasks: const [],
+          now: DateTime(2026, 11, 20),
+        );
+
+        final truncatedGateway = _RecordingRichGateway([
+          const AiCompletionResult(content: '{"summary":"cut', finishReason: 'length'),
+          const AiCompletionResult(content: '{"summary":"still cut', finishReason: 'length'),
+        ]);
+        await expectLater(
+          () => AiOrchestratorService(gateway: truncatedGateway, db: db).analyzeAndPlan(
+            request: const AiOrchestrationRequest(
+              prompt: '复盘错题',
+              generateQuizzes: false,
+            ),
+            context: ctx,
+          ),
+          throwsA(
+            isA<AiGatewayException>()
+                .having((e) => e.message, 'message', contains('超出长度上限被截断'))
+                .having((e) => e.technicalDetail, 'technicalDetail', contains('finish_reason=length')),
+          ),
+        );
+
+        final malformedGateway = _RecordingRichGateway([
+          const AiCompletionResult(content: 'not json at all', finishReason: 'stop'),
+          const AiCompletionResult(content: 'still invalid', finishReason: 'stop'),
+        ]);
+        await expectLater(
+          () => AiOrchestratorService(gateway: malformedGateway, db: db).analyzeAndPlan(
+            request: const AiOrchestrationRequest(
+              prompt: '复盘错题',
+              generateQuizzes: false,
+            ),
+            context: ctx,
+          ),
+          throwsA(
+            isA<AiGatewayException>()
+                .having((e) => e.message, 'message', contains('不是有效 JSON'))
+                .having((e) => e.technicalDetail, 'technicalDetail', isNotNull),
+          ),
+        );
+      },
+    );
   });
 
   group('AiQuizGenerator', () {

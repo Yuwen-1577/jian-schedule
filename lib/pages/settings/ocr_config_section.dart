@@ -8,6 +8,7 @@ import '../../providers/settings_provider.dart';
 import '../../providers/workspace_provider.dart';
 import '../../services/ai_gateway_service.dart';
 import '../../services/server_contracts.dart';
+import '../../theme/app_theme.dart';
 import '../../widgets/app_toast.dart';
 import '../../widgets/sync_conflicts_dialog.dart';
 import '../workspace/account_auth_dialog.dart';
@@ -293,34 +294,47 @@ class _OcrConfigSectionState extends State<OcrConfigSection> {
             children: [
               Padding(
                 padding: const EdgeInsets.fromLTRB(16, 12, 16, 8),
-                child: Row(
-                  children: [
-                    const Expanded(
-                      child: Text(
-                        '路由模式',
-                        style: TextStyle(
-                          fontSize: 14,
-                          fontWeight: FontWeight.w600,
-                        ),
+                child: LayoutBuilder(
+                  builder: (context, constraints) {
+                    return SizedBox(
+                      width: constraints.maxWidth,
+                      child: Wrap(
+                        alignment: WrapAlignment.spaceBetween,
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        spacing: 12,
+                        runSpacing: 8,
+                        children: [
+                          Text(
+                            '路由模式',
+                            style: AppTypography.uiStyle(
+                              fontSize: 14,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                          FittedBox(
+                            fit: BoxFit.scaleDown,
+                            alignment: Alignment.centerRight,
+                            child: SegmentedButton<AiRouteMode>(
+                              showSelectedIcon: false,
+                              segments: const [
+                                ButtonSegment(
+                                  value: AiRouteMode.serverManaged,
+                                  label: Text('官方托管'),
+                                ),
+                                ButtonSegment(
+                                  value: AiRouteMode.customApiKey,
+                                  label: Text('自备 Key'),
+                                ),
+                              ],
+                              selected: {settings.aiRouteMode},
+                              onSelectionChanged: (v) =>
+                                  settings.setAiRouteMode(v.first),
+                            ),
+                          ),
+                        ],
                       ),
-                    ),
-                    SegmentedButton<AiRouteMode>(
-                      showSelectedIcon: false,
-                      segments: const [
-                        ButtonSegment(
-                          value: AiRouteMode.serverManaged,
-                          label: Text('官方托管'),
-                        ),
-                        ButtonSegment(
-                          value: AiRouteMode.customApiKey,
-                          label: Text('自备 Key'),
-                        ),
-                      ],
-                      selected: {settings.aiRouteMode},
-                      onSelectionChanged: (v) =>
-                          settings.setAiRouteMode(v.first),
-                    ),
-                  ],
+                    );
+                  },
                 ),
               ),
               const Divider(height: 1),

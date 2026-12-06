@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
 /// 简课表 v3 设计 Token 体系 — Things 3 / Claude / Linear 编辑感极简风
@@ -142,6 +143,95 @@ class WorkspaceColors extends ThemeExtension<WorkspaceColors> {
 /// 等宽数字字体特性（用于课表时间、节次、DDL 倒计时，避免数字跳动）。
 const List<FontFeature> tabularFigureFeatures = [FontFeature.tabularFigures()];
 
+/// 应用字体配置与排版样式辅助（统一 Windows / Apple / Android / Web 中英混排度量）。
+abstract final class AppTypography {
+  static const List<String> fontFamilyFallback = [
+    'Microsoft YaHei UI',
+    'PingFang SC',
+    'Noto Sans SC',
+    'Noto Sans CJK SC',
+    'Segoe UI',
+    'sans-serif',
+  ];
+
+  static const List<String> monoFontFamilyFallback = [
+    'Consolas',
+    'Cascadia Mono',
+    'Microsoft YaHei UI',
+    'PingFang SC',
+    'Noto Sans SC',
+    'monospace',
+  ];
+
+  static String? get fontFamily {
+    if (kIsWeb) return null;
+    return switch (defaultTargetPlatform) {
+      TargetPlatform.windows => 'Microsoft YaHei UI',
+      TargetPlatform.iOS || TargetPlatform.macOS => 'PingFang SC',
+      _ => null,
+    };
+  }
+
+  static String get monoFontFamily {
+    if (!kIsWeb && defaultTargetPlatform == TargetPlatform.windows) {
+      return 'Consolas';
+    }
+    return 'monospace';
+  }
+
+  static TextStyle uiStyle({
+    double? fontSize,
+    FontWeight? fontWeight,
+    FontStyle? fontStyle,
+    Color? color,
+    double? height,
+    double? letterSpacing,
+    TextDecoration? decoration,
+    List<FontFeature>? fontFeatures,
+    TextOverflow? overflow,
+  }) {
+    return TextStyle(
+      fontFamily: fontFamily,
+      fontFamilyFallback: fontFamilyFallback,
+      fontSize: fontSize,
+      fontWeight: fontWeight,
+      fontStyle: fontStyle,
+      color: color,
+      height: height,
+      letterSpacing: letterSpacing,
+      decoration: decoration,
+      fontFeatures: fontFeatures,
+      overflow: overflow,
+    );
+  }
+
+  static TextStyle monoStyle({
+    double? fontSize,
+    FontWeight? fontWeight,
+    FontStyle? fontStyle,
+    Color? color,
+    double? height,
+    double? letterSpacing,
+    TextDecoration? decoration,
+    List<FontFeature>? fontFeatures,
+    TextOverflow? overflow,
+  }) {
+    return TextStyle(
+      fontFamily: monoFontFamily,
+      fontFamilyFallback: monoFontFamilyFallback,
+      fontSize: fontSize,
+      fontWeight: fontWeight,
+      fontStyle: fontStyle,
+      color: color,
+      height: height,
+      letterSpacing: letterSpacing,
+      decoration: decoration,
+      fontFeatures: fontFeatures,
+      overflow: overflow,
+    );
+  }
+}
+
 /// 构建浅色主题（暖纸编辑感）
 ThemeData buildLightTheme(Color seed) {
   final cs = ColorScheme.fromSeed(
@@ -197,23 +287,44 @@ ThemeData buildDarkTheme(Color seed) {
 }
 
 ThemeData _buildTheme(ColorScheme cs, WorkspaceColors ws) {
-  final baseTextTheme = ThemeData(brightness: cs.brightness).textTheme.apply(
-    bodyColor: cs.onSurface,
-    displayColor: cs.onSurface,
-    fontFamilyFallback: const [
-      'Microsoft YaHei UI',
-      'PingFang SC',
-      'Noto Sans CJK SC',
-      'Segoe UI',
-    ],
+  final isDark = cs.brightness == Brightness.dark;
+  final primaryIsDark =
+      ThemeData.estimateBrightnessForColor(cs.primary) == Brightness.dark;
+  final typography = Typography.material2021(
+    platform: defaultTargetPlatform,
+    colorScheme: cs,
+    englishLike: Typography.dense2021,
+    dense: Typography.dense2021,
   );
+  final baseColorTheme = isDark ? typography.white : typography.black;
+  final primaryColorTheme = primaryIsDark ? typography.white : typography.black;
+
+  final textTheme = typography.dense
+      .merge(baseColorTheme)
+      .apply(
+        bodyColor: cs.onSurface,
+        displayColor: cs.onSurface,
+        decorationColor: cs.onSurface,
+        fontFamily: AppTypography.fontFamily,
+        fontFamilyFallback: AppTypography.fontFamilyFallback,
+      );
+  final primaryTextTheme = typography.dense
+      .merge(primaryColorTheme)
+      .apply(
+        fontFamily: AppTypography.fontFamily,
+        fontFamilyFallback: AppTypography.fontFamilyFallback,
+      );
 
   return ThemeData(
     useMaterial3: true,
     colorScheme: cs,
     brightness: cs.brightness,
     visualDensity: VisualDensity.adaptivePlatformDensity,
-    textTheme: baseTextTheme,
+    fontFamily: AppTypography.fontFamily,
+    fontFamilyFallback: AppTypography.fontFamilyFallback,
+    typography: typography,
+    textTheme: textTheme,
+    primaryTextTheme: primaryTextTheme,
     scaffoldBackgroundColor: cs.surface,
     hoverColor: cs.onSurface.withValues(alpha: 0.045),
     splashFactory: InkSparkle.splashFactory,
@@ -228,7 +339,7 @@ ThemeData _buildTheme(ColorScheme cs, WorkspaceColors ws) {
       backgroundColor: cs.surface,
       foregroundColor: cs.onSurface,
       toolbarHeight: 50,
-      titleTextStyle: TextStyle(
+      titleTextStyle: AppTypography.uiStyle(
         fontSize: 16,
         fontWeight: FontWeight.w600,
         color: cs.onSurface,
@@ -248,7 +359,7 @@ ThemeData _buildTheme(ColorScheme cs, WorkspaceColors ws) {
       margin: EdgeInsets.zero,
     ),
 
-    // ── NavigationBar（手机底部极简三栏） ──
+    // ── NavigationBar（手机底部极简导航栏） ──
     navigationBarTheme: NavigationBarThemeData(
       height: 64,
       elevation: 0,
@@ -264,7 +375,7 @@ ThemeData _buildTheme(ColorScheme cs, WorkspaceColors ws) {
       }),
       labelTextStyle: WidgetStateProperty.resolveWith((states) {
         final selected = states.contains(WidgetState.selected);
-        return TextStyle(
+        return AppTypography.uiStyle(
           fontSize: 12,
           fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
           color: selected ? cs.primary : cs.onSurfaceVariant,
@@ -276,6 +387,14 @@ ThemeData _buildTheme(ColorScheme cs, WorkspaceColors ws) {
     inputDecorationTheme: InputDecorationTheme(
       filled: true,
       fillColor: ws.cardBg,
+      hintStyle: AppTypography.uiStyle(color: cs.onSurfaceVariant),
+      labelStyle: AppTypography.uiStyle(color: cs.onSurfaceVariant),
+      floatingLabelStyle: AppTypography.uiStyle(color: cs.primary),
+      helperStyle: AppTypography.uiStyle(
+        fontSize: 12,
+        color: cs.onSurfaceVariant,
+      ),
+      errorStyle: AppTypography.uiStyle(fontSize: 12, color: cs.error),
       border: OutlineInputBorder(
         borderRadius: BorderRadius.circular(AppRadius.sm),
         borderSide: BorderSide(color: ws.subtleBorder),
@@ -334,6 +453,24 @@ ThemeData _buildTheme(ColorScheme cs, WorkspaceColors ws) {
       ),
       side: BorderSide(color: ws.subtleBorder),
       backgroundColor: ws.cardBg,
+      labelStyle: AppTypography.uiStyle(
+        fontSize: 13,
+        fontWeight: FontWeight.w500,
+        color: WidgetStateColor.resolveWith((states) {
+          if (states.contains(WidgetState.disabled)) {
+            return cs.onSurface.withValues(alpha: 0.38);
+          }
+          if (states.contains(WidgetState.selected)) {
+            return cs.onSecondaryContainer;
+          }
+          return cs.onSurfaceVariant;
+        }),
+      ),
+      secondaryLabelStyle: AppTypography.uiStyle(
+        fontSize: 13,
+        fontWeight: FontWeight.w500,
+        color: cs.onSecondaryContainer,
+      ),
     ),
 
     // ── SegmentedButton ──
@@ -345,8 +482,8 @@ ThemeData _buildTheme(ColorScheme cs, WorkspaceColors ws) {
           ),
         ),
         side: WidgetStatePropertyAll(BorderSide(color: ws.subtleBorder)),
-        textStyle: const WidgetStatePropertyAll(
-          TextStyle(fontSize: 13, fontWeight: FontWeight.w500),
+        textStyle: WidgetStatePropertyAll(
+          AppTypography.uiStyle(fontSize: 13, fontWeight: FontWeight.w500),
         ),
       ),
     ),
@@ -357,7 +494,10 @@ ThemeData _buildTheme(ColorScheme cs, WorkspaceColors ws) {
         elevation: 0,
         minimumSize: const Size(0, 34),
         padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
-        textStyle: const TextStyle(fontSize: 13, fontWeight: FontWeight.w500),
+        textStyle: AppTypography.uiStyle(
+          fontSize: 13,
+          fontWeight: FontWeight.w500,
+        ),
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(7)),
       ),
     ),
@@ -368,7 +508,10 @@ ThemeData _buildTheme(ColorScheme cs, WorkspaceColors ws) {
         minimumSize: const Size(0, 34),
         padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
         side: BorderSide(color: ws.subtleBorder, width: 0.75),
-        textStyle: const TextStyle(fontSize: 13, fontWeight: FontWeight.w500),
+        textStyle: AppTypography.uiStyle(
+          fontSize: 13,
+          fontWeight: FontWeight.w500,
+        ),
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(7)),
       ),
     ),
@@ -378,7 +521,10 @@ ThemeData _buildTheme(ColorScheme cs, WorkspaceColors ws) {
       style: TextButton.styleFrom(
         minimumSize: const Size(0, 32),
         padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-        textStyle: const TextStyle(fontSize: 13, fontWeight: FontWeight.w500),
+        textStyle: AppTypography.uiStyle(
+          fontSize: 13,
+          fontWeight: FontWeight.w500,
+        ),
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(7)),
       ),
     ),
@@ -397,7 +543,10 @@ ThemeData _buildTheme(ColorScheme cs, WorkspaceColors ws) {
     snackBarTheme: SnackBarThemeData(
       behavior: SnackBarBehavior.floating,
       backgroundColor: cs.inverseSurface,
-      contentTextStyle: TextStyle(color: cs.onInverseSurface, fontSize: 14),
+      contentTextStyle: AppTypography.uiStyle(
+        color: cs.onInverseSurface,
+        fontSize: 14,
+      ),
       shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(AppRadius.sm),
       ),

@@ -1,0 +1,2598 @@
+import 'dart:async';
+import 'dart:math' as math;
+
+import 'package:file_picker/file_picker.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:provider/provider.dart';
+import 'package:uuid/uuid.dart';
+
+import '../../models/ai/ai_action_plan.dart';
+import '../../models/ai/ai_chat_models.dart';
+import '../../providers/ai_chat_provider.dart';
+import '../../providers/cloud_sync_provider.dart';
+import '../../providers/schedule_provider.dart';
+import '../../providers/settings_provider.dart';
+import '../../providers/workspace_provider.dart';
+import '../../services/ai_commit_coordinator.dart';
+import '../../services/ai_gateway_service.dart';
+import '../../services/ai_orchestrator_service.dart';
+import '../../services/database_service.dart';
+import '../../services/document_extract_service.dart';
+import '../../services/server_contracts.dart';
+import '../../theme/app_theme.dart';
+import '../../theme/responsive.dart';
+import '../../widgets/ai_chat/ai_markdown_body.dart';
+import '../../widgets/ai_chat/ai_plan_preview_card.dart';
+import '../../widgets/ai_consent_dialog.dart';
+import '../../widgets/app_toast.dart';
+import '../../widgets/desktop_window_bar.dart';
+
+/// 简课表 V3 一级 AI 对话主屏幕（DeepSeek 风格极简对话 + 跨模块预览落库）：
+/// - 桌面端 (`>= 840px`)：可折叠 260px 分组历史侧栏 + 居中空态欢迎/多轮对话流 + 底部状态胶囊；
+/// - 移动端 (`< 840px`，兼容至 `380dp`)：Drawer 抽屉历史侧栏 + 紧凑顶栏 + 零溢出响应式输入卡。
+class AiChatPage extends StatefulWidget {
+  const AiChatPage({
+    super.key,
+    this.onOpenAiSettings,
+    this.onOpenSubject,
+    this.gatewayOverride,
+    this.dbOverride,
+    @visibleForTesting this.clipboardImageReader,
+  });
+
+  final VoidCallback? onOpenAiSettings;
+  final ValueChanged<String>? onOpenSubject;
+  final AiGateway? gatewayOverride;
+  final DatabaseService? dbOverride;
+  final Future<ClipboardImagePayload?> Function()? clipboardImageReader;
+
+  @override
+  State<AiChatPage> createState() => _AiChatPageState();
+}
+
+class _AiChatPageState extends State<AiChatPage> {
+  static const _uuid = Uuid();
+
+  static const _scenarios = <({
+    AiWorkflowKind kind,
+    String label,
+    IconData icon,
+    String hintPrompt,
+  })>[
+    (
+      kind: AiWorkflowKind.syllabusInit,
+      label: '大纲初始化 + 出题',
+      icon: Icons.school_outlined,
+      hintPrompt: '提取课程大纲中的考核要求、作业与考试 DDL，生成置顶课程大纲速记，并按核心章节出题',
+    ),
+    (
+      kind: AiWorkflowKind.noticeScheduleDdl,
+      label: '通知调课 / 记 DDL',
+      icon: Icons.event_available_outlined,
+      hintPrompt: '提取通知中的临时调课（周次/节次/教室）、作业截止日期与考试时间',
+    ),
+    (
+      kind: AiWorkflowKind.notesToQuiz,
+      label: '课件转速记 + 刷题',
+      icon: Icons.auto_awesome_outlined,
+      hintPrompt: '将这份课件/笔记提炼为结构化 Markdown 速记，并生成对应章节的练习题',
+    ),
+    (
+      kind: AiWorkflowKind.timetableImport,
+      label: '课表识图 / 建表',
+      icon: Icons.calendar_view_week_outlined,
+      hintPrompt: '识别并导入这张课表中的全部排课，自动关联已有课程或新建课程',
+    ),
+    (
+      kind: AiWorkflowKind.wrongQuizReview,
+      label: '错题复盘计划',
+      icon: Icons.bolt_outlined,
+      hintPrompt: '整理最近错题本中的高频错因生成复习指南速记，出几道针对性变式题，并安排本周复习任务',
+    ),
+  ];
+
+  final GlobalKey<ScaffoldState> _mobileScaffoldKey = GlobalKey<ScaffoldState>();
+  final TextEditingController _promptCtrl = TextEditingController();
+  final TextEditingController _searchCtrl = TextEditingController();
+  final FocusNode _promptFocus = FocusNode();
+  final FocusNode _searchFocus = FocusNode();
+  final ScrollController _threadScrollCtrl = ScrollController();
+
+  bool _sidebarExpanded = true;
+  bool _showSidebarSearch = false;
+  bool _extractingFiles = false;
+  bool _undoingHistory = false;
+  String? _committingMessageId;
+  String? _undoingMessageId;
+  final Set<String> _expandedReasoningIds = {};
+  final Set<String> _expandedErrorDetailIds = {};
+  final Map<String, AiUndoSnapshot> _sessionUndoByMessageId = {};
+
+  int _lastObservedMessageCount = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    final chat = context.read<AiChatProvider>();
+    _promptCtrl.text = chat.draftPrompt;
+    _searchCtrl.text = chat.searchQuery;
+    _lastObservedMessageCount = chat.activeMessages.length;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      final provider = context.read<AiChatProvider>();
+      if (!provider.initialized && !provider.lazyInit) {
+        provider.init();
+      }
+    });
+  }
+
+  @override
+  void dispose() {
+    _promptCtrl.dispose();
+    _searchCtrl.dispose();
+    _promptFocus.dispose();
+    _searchFocus.dispose();
+    _threadScrollCtrl.dispose();
+    super.dispose();
+  }
+
+  CloudSyncProvider? _tryWatchCloud(BuildContext context) {
+    try {
+      return context.watch<CloudSyncProvider>();
+    } on ProviderNotFoundException {
+      return null;
+    }
+  }
+
+  CloudSyncProvider? _tryReadCloud(BuildContext context) {
+    try {
+      return context.read<CloudSyncProvider>();
+    } on ProviderNotFoundException {
+      return null;
+    }
+  }
+
+  void _syncDraftController(AiChatProvider chat) {
+    if (_promptCtrl.text != chat.draftPrompt) {
+      _promptCtrl.value = TextEditingValue(
+        text: chat.draftPrompt,
+        selection: TextSelection.collapsed(offset: chat.draftPrompt.length),
+      );
+    }
+    if (_searchCtrl.text != chat.searchQuery) {
+      _searchCtrl.value = TextEditingValue(
+        text: chat.searchQuery,
+        selection: TextSelection.collapsed(offset: chat.searchQuery.length),
+      );
+    }
+  }
+
+  void _scrollToBottomSoon() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !_threadScrollCtrl.hasClients) return;
+      _threadScrollCtrl.animateTo(
+        _threadScrollCtrl.position.maxScrollExtent,
+        duration: const Duration(milliseconds: 220),
+        curve: Curves.easeOutCubic,
+      );
+    });
+  }
+
+  AiContextSnapshot _buildContextSnapshot(BuildContext context) {
+    final schedule = context.read<ScheduleProvider>();
+    final workspace = context.read<WorkspaceProvider>();
+    return AiContextSnapshot(
+      semesterId: schedule.activeSetId,
+      semesterName: schedule.activeSet?.name ?? '我的课表',
+      semesterStart: schedule.semesterStart,
+      timeSlots: schedule.timeSlots,
+      subjects: workspace.subjects.map((s) => s.subject).toList(),
+      courses: schedule.courses,
+      pendingTasks: workspace.pendingTasks,
+      now: DateTime.now(),
+      subjectSummaries: workspace.subjects,
+    );
+  }
+
+  Future<bool> _ensureConsent(
+    BuildContext context,
+    SettingsProvider settings,
+  ) async {
+    final shareContext = settings.aiShareWorkspaceContext;
+    final scope = shareContext
+        ? '本次输入的对话内容、手动添加的文档正文/图片，以及当前学期课程名、排课槽位、未完成 DDL 与错题本摘要（用于精准消歧与多轮问答）。'
+        : '隐私精简模式：仅包含本次对话输入与手动添加的文档正文/图片，不附带已有课表、DDL 或错题本记录。';
+    return AiConsentDialog.ensureConsented(
+      context,
+      settings: settings,
+      routeMode: settings.aiRouteMode,
+      dataScopeSummary: scope,
+    );
+  }
+
+  AiGateway? _resolveEffectiveGateway(
+    SettingsProvider settings,
+    CloudSyncProvider? cloud,
+  ) {
+    if (widget.gatewayOverride != null) return widget.gatewayOverride;
+    if (settings.aiRouteMode == AiRouteMode.serverManaged) {
+      final token = cloud?.session?.accessToken;
+      if (token != null && token.trim().isNotEmpty) {
+        final cfg = settings.buildAiGatewayConfig(userAccessToken: token);
+        if (cfg.isReady) {
+          return UnifiedAiGateway(config: cfg);
+        }
+      }
+    }
+    return null;
+  }
+
+  Future<void> _send(BuildContext context) async {
+    final chat = context.read<AiChatProvider>();
+    if (chat.isStreaming || _extractingFiles) return;
+
+    final usable = chat.draftAttachments.where((a) => a.hasUsableContent).toList();
+    final prompt = _promptCtrl.text.trim();
+    if (prompt.isEmpty && usable.isEmpty) {
+      AppToast.show(context, '请先输入你的问题或指令，或添加文档/图片');
+      return;
+    }
+
+    final settings = context.read<SettingsProvider>();
+    final snapshot = _buildContextSnapshot(context);
+    final cloud = _tryReadCloud(context);
+    final consented = await _ensureConsent(context, settings);
+    if (!consented || !mounted) return;
+
+    chat.setDraftPrompt(prompt);
+    final effectiveGateway = _resolveEffectiveGateway(settings, cloud);
+
+    await chat.sendMessage(
+      gateway: effectiveGateway,
+      settings: settings,
+      contextSnapshot: snapshot,
+      consentGranted: true,
+    );
+    if (mounted) _scrollToBottomSoon();
+  }
+
+  Future<void> _retryMessage(
+    BuildContext context,
+    String messageId, {
+    bool forceChatMode = false,
+    bool retryTextOnly = false,
+  }) async {
+    final chat = context.read<AiChatProvider>();
+    if (chat.isStreaming) return;
+
+    final settings = context.read<SettingsProvider>();
+    final snapshot = _buildContextSnapshot(context);
+    final cloud = _tryReadCloud(context);
+    final consented = await _ensureConsent(context, settings);
+    if (!consented || !mounted) return;
+
+    final effectiveGateway = _resolveEffectiveGateway(settings, cloud);
+    await chat.retryMessage(
+      messageId,
+      forceChatMode: forceChatMode,
+      retryTextOnly: retryTextOnly,
+      gateway: effectiveGateway,
+      settings: settings,
+      contextSnapshot: snapshot,
+      consentGranted: true,
+    );
+    if (mounted) _scrollToBottomSoon();
+  }
+
+  Future<void> _pickFiles({required bool imagesOnly}) async {
+    final chat = context.read<AiChatProvider>();
+    final settings = context.read<SettingsProvider>();
+    setState(() => _extractingFiles = true);
+    try {
+      final result = await FilePicker.platform.pickFiles(
+        type: imagesOnly ? FileType.image : FileType.any,
+        allowMultiple: true,
+      );
+      if (result == null || !mounted) return;
+      final paths = result.paths
+          .whereType<String>()
+          .where((p) => p.trim().isNotEmpty)
+          .toList();
+      if (paths.isEmpty) return;
+
+      final extracted = <AiAttachment>[];
+      final existingPaths = chat.draftAttachments
+          .map((a) => a.path)
+          .whereType<String>()
+          .toSet();
+      for (final path in paths) {
+        if (existingPaths.contains(path)) continue;
+        extracted.add(
+          await DocumentExtractService.extractFromFile(
+            path,
+            routeMode: settings.aiRouteMode,
+          ),
+        );
+      }
+      if (!mounted) return;
+      if (extracted.isNotEmpty) {
+        chat.addDraftAttachments(extracted);
+        if (!chat.planMode) {
+          chat.setPlanMode(true);
+        }
+      }
+    } catch (e) {
+      if (mounted) {
+        AppToast.show(context, '添加附件失败：$e', isError: true);
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _extractingFiles = false);
+      }
+    }
+  }
+
+  Future<ClipboardImagePayload?> _readClipboardImage() {
+    final reader =
+        widget.clipboardImageReader ??
+        DesktopWindowService.instance.readClipboardImage;
+    return reader();
+  }
+
+  Future<void> _pasteClipboardImageOnCtrlV() async {
+    if (_extractingFiles || !mounted) return;
+    final chat = context.read<AiChatProvider>();
+    if (chat.isStreaming) return;
+    final settings = context.read<SettingsProvider>();
+    final imgPayload = await _readClipboardImage();
+    if (!mounted || imgPayload == null) return;
+
+    setState(() => _extractingFiles = true);
+    try {
+      if (imgPayload.hasFilePath) {
+        final att = await DocumentExtractService.extractFromFile(
+          imgPayload.filePath!,
+          routeMode: settings.aiRouteMode,
+        );
+        if (!mounted) return;
+        chat.addDraftAttachments([att]);
+        if (!chat.planMode) chat.setPlanMode(true);
+      } else if (imgPayload.hasBytes) {
+        final att = await DocumentExtractService.extractFromBytes(
+          bytes: imgPayload.bytes!,
+          fileName: imgPayload.name ?? 'clipboard.bmp',
+          mimeTypeOverride: imgPayload.mimeType ?? 'image/bmp',
+          routeMode: settings.aiRouteMode,
+        );
+        if (!mounted) return;
+        chat.addDraftAttachments([att]);
+        if (!chat.planMode) chat.setPlanMode(true);
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _extractingFiles = false);
+      }
+    }
+  }
+
+  Future<void> _pasteFromClipboard() async {
+    final chat = context.read<AiChatProvider>();
+    final settings = context.read<SettingsProvider>();
+    final imgPayload = await _readClipboardImage();
+    if (!mounted) return;
+
+    if (imgPayload != null) {
+      if (imgPayload.hasFilePath) {
+        final att = await DocumentExtractService.extractFromFile(
+          imgPayload.filePath!,
+          routeMode: settings.aiRouteMode,
+        );
+        if (!mounted) return;
+        chat.addDraftAttachments([att]);
+        if (!chat.planMode) chat.setPlanMode(true);
+        return;
+      }
+      if (imgPayload.hasBytes) {
+        final att = await DocumentExtractService.extractFromBytes(
+          bytes: imgPayload.bytes!,
+          fileName: imgPayload.name ?? 'clipboard.bmp',
+          mimeTypeOverride: imgPayload.mimeType ?? 'image/bmp',
+          routeMode: settings.aiRouteMode,
+        );
+        if (!mounted) return;
+        chat.addDraftAttachments([att]);
+        if (!chat.planMode) chat.setPlanMode(true);
+        return;
+      }
+    }
+
+    final clipText = await Clipboard.getData(Clipboard.kTextPlain);
+    final text = clipText?.text?.trim() ?? '';
+    if (!mounted) return;
+    if (text.isEmpty) {
+      AppToast.show(context, '剪贴板中暂无可用的截图或文字内容');
+      return;
+    }
+    if (text.length > 400) {
+      final budgeted = DocumentExtractService.budgetDocumentText(text);
+      chat.addDraftAttachments([
+        AiAttachment(
+          id: _uuid.v4(),
+          name: '剪贴板文本 (${text.length}字).txt',
+          kind: AiAttachmentKind.text,
+          mimeType: 'text/plain',
+          sizeBytes: text.length,
+          extractedText: budgeted.text,
+          wasTruncated: budgeted.wasTruncated,
+          truncationNote: budgeted.truncationNote,
+        ),
+      ]);
+      if (!chat.planMode) chat.setPlanMode(true);
+    } else {
+      final current = _promptCtrl.text.trim();
+      final next = current.isEmpty ? text : '$current\n$text';
+      chat.setDraftPrompt(next);
+    }
+  }
+
+  Future<void> _commitPlan(AiChatMessage message, AiActionPlan plan) async {
+    if (_committingMessageId != null) return;
+    if (plan.hasUnresolvedAmbiguity || plan.selectedCount == 0) return;
+
+    setState(() => _committingMessageId = message.id);
+    try {
+      final chat = context.read<AiChatProvider>();
+      final result = await AiCommitCoordinator.commit(
+        context: context,
+        plan: plan,
+        db: widget.dbOverride,
+      );
+      if (!mounted) return;
+      _sessionUndoByMessageId[message.id] = result.undoSnapshot;
+      await chat.markPlanCommitted(message.id, updatedPlan: plan);
+      if (!mounted) return;
+      AppToast.show(context, result.buildSummaryMessage());
+    } catch (e) {
+      if (mounted) {
+        AppToast.show(context, '写入本地数据库失败：$e', isError: true);
+      }
+    } finally {
+      if (mounted) setState(() => _committingMessageId = null);
+    }
+  }
+
+  Future<void> _undoMessageCommit(
+    AiChatMessage message,
+    AiUndoSnapshot snapshot,
+  ) async {
+    if (_undoingMessageId != null) return;
+    setState(() => _undoingMessageId = message.id);
+    try {
+      final chat = context.read<AiChatProvider>();
+      final undoResult = await AiCommitCoordinator.undo(
+        context: context,
+        snapshot: snapshot,
+        db: widget.dbOverride,
+      );
+      if (!mounted) return;
+      _sessionUndoByMessageId.remove(message.id);
+      await chat.markPlanUndone(message.id);
+      if (!mounted) return;
+      AppToast.show(context, undoResult.buildSummaryMessage());
+    } catch (e) {
+      if (mounted) {
+        AppToast.show(context, '撤销失败：$e', isError: true);
+      }
+    } finally {
+      if (mounted) setState(() => _undoingMessageId = null);
+    }
+  }
+
+  Future<void> _undoGlobalHistory(AiUndoSnapshot snapshot) async {
+    if (_undoingHistory) return;
+    setState(() => _undoingHistory = true);
+    try {
+      final chat = context.read<AiChatProvider>();
+      final undoResult = await AiCommitCoordinator.undo(
+        context: context,
+        snapshot: snapshot,
+        db: widget.dbOverride,
+      );
+      if (!mounted) return;
+      final matchedMsgId = _sessionUndoByMessageId.entries
+          .where((e) => _snapshotsMatch(e.value, snapshot))
+          .map((e) => e.key)
+          .firstOrNull;
+      if (matchedMsgId != null) {
+        _sessionUndoByMessageId.remove(matchedMsgId);
+        await chat.markPlanUndone(matchedMsgId);
+      }
+      if (mounted) {
+        AppToast.show(context, undoResult.buildSummaryMessage());
+      }
+    } catch (e) {
+      if (mounted) {
+        AppToast.show(context, '撤销失败：$e', isError: true);
+      }
+    } finally {
+      if (mounted) setState(() => _undoingHistory = false);
+    }
+  }
+
+  bool _snapshotsMatch(AiUndoSnapshot? a, AiUndoSnapshot? b) {
+    if (a == null || b == null) return false;
+    return identical(a, b) ||
+        (a.committedAtIso.isNotEmpty &&
+            a.committedAtIso == b.committedAtIso &&
+            a.summaryLabel == b.summaryLabel);
+  }
+
+  Future<void> _renameConversationDialog(AiChatConversation conv) async {
+    final ctrl = TextEditingController(text: conv.title);
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('重命名对话'),
+        content: TextField(
+          controller: ctrl,
+          autofocus: true,
+          decoration: const InputDecoration(labelText: '对话标题'),
+          onSubmitted: (_) => Navigator.of(ctx).pop(true),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: const Text('保存'),
+          ),
+        ],
+      ),
+    );
+    final nextTitle = ctrl.text.trim();
+    ctrl.dispose();
+    if (confirmed == true && nextTitle.isNotEmpty && mounted) {
+      await context.read<AiChatProvider>().renameConversation(
+        conv.id,
+        nextTitle,
+      );
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final chat = context.watch<AiChatProvider>();
+    final settings = context.watch<SettingsProvider>();
+    final cloud = _tryWatchCloud(context);
+
+    _syncDraftController(chat);
+    if (chat.activeMessages.length != _lastObservedMessageCount) {
+      _lastObservedMessageCount = chat.activeMessages.length;
+      if (chat.activeMessages.isNotEmpty) {
+        _scrollToBottomSoon();
+      }
+    }
+
+    return Focus(
+      onKeyEvent: (node, event) {
+        if (event is KeyDownEvent &&
+            event.logicalKey == LogicalKeyboardKey.keyV &&
+            HardwareKeyboard.instance.isControlPressed &&
+            !HardwareKeyboard.instance.isAltPressed &&
+            !HardwareKeyboard.instance.isMetaPressed &&
+            !HardwareKeyboard.instance.isShiftPressed) {
+          unawaited(_pasteClipboardImageOnCtrlV());
+        }
+        // 始终返回 ignored，避免拦截 TextField 正常的 Ctrl+V 文本粘贴
+        return KeyEventResult.ignored;
+      },
+      child: LayoutBuilder(
+      builder: (context, constraints) {
+        final wide = isDesktopLayout(constraints.maxWidth);
+        if (wide) {
+          return CallbackShortcuts(
+            bindings: {
+              const SingleActivator(
+                LogicalKeyboardKey.keyO,
+                control: true,
+                shift: true,
+              ): () => context.read<AiChatProvider>().startNewConversation(),
+            },
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                if (_sidebarExpanded) ...[
+                  SizedBox(
+                    width: 260,
+                    child: _buildHistorySidebar(
+                      context,
+                      chat: chat,
+                      settings: settings,
+                      cloud: cloud,
+                      inDrawer: false,
+                    ),
+                  ),
+                  VerticalDivider(
+                    width: 1,
+                    color: WorkspaceColors.of(context).subtleBorder,
+                  ),
+                ],
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      _buildDesktopHeader(context, chat, settings, cloud),
+                      Expanded(
+                        child: _buildMainCanvas(
+                          context,
+                          chat: chat,
+                          settings: settings,
+                          wide: true,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          );
+        }
+
+        // 窄屏（< 840px，支持 380dp）：nested Scaffold + Drawer 历史侧栏
+        final drawerWidth = math.min(304.0, constraints.maxWidth * 0.82);
+        return Scaffold(
+          key: _mobileScaffoldKey,
+          drawer: Drawer(
+            width: drawerWidth,
+            child: SafeArea(
+              child: _buildHistorySidebar(
+                context,
+                chat: chat,
+                settings: settings,
+                cloud: cloud,
+                inDrawer: true,
+              ),
+            ),
+          ),
+          appBar: _buildMobileAppBar(context, chat, settings, cloud),
+            body: _buildMainCanvas(
+            context,
+            chat: chat,
+            settings: settings,
+            wide: false,
+          ),
+        );
+      },
+    ),
+    );
+  }
+
+  PreferredSizeWidget _buildMobileAppBar(
+    BuildContext context,
+    AiChatProvider chat,
+    SettingsProvider settings,
+    CloudSyncProvider? cloud,
+  ) {
+    final cs = Theme.of(context).colorScheme;
+    final activeTitle = chat.activeConversation?.title ?? 'AI 学习助手';
+    return AppBar(
+      toolbarHeight: 48,
+      leadingWidth: 44,
+      leading: IconButton(
+        tooltip: '历史对话',
+        icon: const Icon(Icons.menu),
+        onPressed: () => _mobileScaffoldKey.currentState?.openDrawer(),
+      ),
+      titleSpacing: 4,
+      title: Text(
+        activeTitle,
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+        style: AppTypography.uiStyle(
+          fontSize: 15.5,
+          fontWeight: FontWeight.w600,
+          color: cs.onSurface,
+        ),
+      ),
+      actions: [
+        IconButton(
+          tooltip: '开启新对话',
+          visualDensity: VisualDensity.compact,
+          icon: const Icon(Icons.add_comment_outlined, size: 20),
+          onPressed: () => chat.startNewConversation(),
+        ),
+        Padding(
+          padding: const EdgeInsets.only(right: 8),
+          child: Center(
+            child: _ModelStatusPill(
+              settings: settings,
+              cloud: cloud,
+              maxWidth: 92,
+              onTap: widget.onOpenAiSettings,
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildDesktopHeader(
+    BuildContext context,
+    AiChatProvider chat,
+    SettingsProvider settings,
+    CloudSyncProvider? cloud,
+  ) {
+    final cs = Theme.of(context).colorScheme;
+    final wsColors = WorkspaceColors.of(context);
+    final activeTitle = chat.activeConversation?.title;
+
+    return DesktopHeaderBar(
+      showBottomBorder: chat.activeMessages.isNotEmpty || chat.isStreaming,
+      leading: [
+        if (!_sidebarExpanded) ...[
+          Container(
+            key: const Key('ai_collapsed_pill'),
+            height: 30,
+            padding: const EdgeInsets.symmetric(horizontal: 4),
+            decoration: BoxDecoration(
+              color: wsColors.cardBg,
+              borderRadius: BorderRadius.circular(999),
+              border: Border.all(color: wsColors.subtleBorder, width: 0.75),
+            ),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                IconButton(
+                  tooltip: '展开历史侧栏',
+                  visualDensity: VisualDensity.compact,
+                  padding: EdgeInsets.zero,
+                  constraints: const BoxConstraints(
+                    minWidth: 28,
+                    minHeight: 28,
+                  ),
+                  iconSize: 16,
+                  icon: const Icon(Icons.view_sidebar_outlined),
+                  onPressed: () => setState(() => _sidebarExpanded = true),
+                ),
+                IconButton(
+                  tooltip: '搜索历史对话',
+                  visualDensity: VisualDensity.compact,
+                  padding: EdgeInsets.zero,
+                  constraints: const BoxConstraints(
+                    minWidth: 28,
+                    minHeight: 28,
+                  ),
+                  iconSize: 16,
+                  icon: const Icon(Icons.search),
+                  onPressed: () {
+                    setState(() {
+                      _sidebarExpanded = true;
+                      _showSidebarSearch = true;
+                    });
+                    WidgetsBinding.instance.addPostFrameCallback((_) {
+                      if (mounted) _searchFocus.requestFocus();
+                    });
+                  },
+                ),
+                IconButton(
+                  tooltip: '开启新对话',
+                  visualDensity: VisualDensity.compact,
+                  padding: EdgeInsets.zero,
+                  constraints: const BoxConstraints(
+                    minWidth: 28,
+                    minHeight: 28,
+                  ),
+                  iconSize: 16,
+                  icon: const Icon(Icons.add_circle_outline),
+                  onPressed: () => chat.startNewConversation(),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(width: 10),
+        ],
+        ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 320),
+          child: Text(
+            activeTitle ?? '新对话',
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: AppTypography.uiStyle(
+              fontSize: 14,
+              fontWeight: FontWeight.w600,
+              color: activeTitle != null ? cs.onSurface : cs.onSurfaceVariant,
+            ),
+          ),
+        ),
+      ],
+      trailing: [
+        _ModelStatusPill(
+          settings: settings,
+          cloud: cloud,
+          maxWidth: 200,
+          onTap: widget.onOpenAiSettings,
+        ),
+        if (widget.onOpenAiSettings != null) ...[
+          const SizedBox(width: 4),
+          IconButton(
+            tooltip: 'AI 与云同步设置',
+            visualDensity: VisualDensity.compact,
+            iconSize: 17,
+            icon: const Icon(Icons.tune_outlined),
+            onPressed: widget.onOpenAiSettings,
+          ),
+        ],
+      ],
+    );
+  }
+
+  Widget _buildHistorySidebar(
+    BuildContext context, {
+    required AiChatProvider chat,
+    required SettingsProvider settings,
+    required CloudSyncProvider? cloud,
+    required bool inDrawer,
+  }) {
+    final cs = Theme.of(context).colorScheme;
+    final wsColors = WorkspaceColors.of(context);
+    final grouped = chat.groupedConversations;
+
+    return Container(
+      key: const Key('ai_chat_sidebar'),
+      color: wsColors.sidebarBg,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          // 顶部栏：标题 + 搜索 + 折叠
+          Container(
+            height: ScheduleDim.desktopToolbarHeight,
+            padding: const EdgeInsets.fromLTRB(14, 0, 6, 0),
+            child: Row(
+              children: [
+                Icon(Icons.auto_awesome, size: 17, color: cs.primary),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    'AI 学习助手',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: AppTypography.uiStyle(
+                      fontSize: 14,
+                      fontWeight: FontWeight.w700,
+                      color: cs.onSurface,
+                    ),
+                  ),
+                ),
+                IconButton(
+                  tooltip: _showSidebarSearch ? '收起搜索' : '搜索历史对话',
+                  visualDensity: VisualDensity.compact,
+                  iconSize: 17,
+                  icon: Icon(_showSidebarSearch ? Icons.close : Icons.search),
+                  onPressed: () {
+                    setState(() {
+                      _showSidebarSearch = !_showSidebarSearch;
+                    });
+                    if (_showSidebarSearch) {
+                      WidgetsBinding.instance.addPostFrameCallback((_) {
+                        if (mounted) _searchFocus.requestFocus();
+                      });
+                    } else if (chat.searchQuery.isNotEmpty) {
+                      chat.setSearchQuery('');
+                    }
+                  },
+                ),
+                IconButton(
+                  tooltip: inDrawer ? '关闭侧栏' : '收起历史侧栏',
+                  visualDensity: VisualDensity.compact,
+                  iconSize: 17,
+                  icon: Icon(
+                    inDrawer ? Icons.close : Icons.view_sidebar_outlined,
+                  ),
+                  onPressed: () {
+                    if (inDrawer) {
+                      Navigator.of(context).pop();
+                    } else {
+                      setState(() => _sidebarExpanded = false);
+                    }
+                  },
+                ),
+              ],
+            ),
+          ),
+
+          if (_showSidebarSearch)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(10, 2, 10, 8),
+              child: SizedBox(
+                height: 34,
+                child: TextField(
+                  controller: _searchCtrl,
+                  focusNode: _searchFocus,
+                  onChanged: (v) => chat.setSearchQuery(v),
+                  style: AppTypography.uiStyle(fontSize: 12.5),
+                  decoration: InputDecoration(
+                    isDense: true,
+                    hintText: '搜索历史对话…',
+                    hintStyle: AppTypography.uiStyle(
+                      fontSize: 12,
+                      color: cs.onSurfaceVariant,
+                    ),
+                    prefixIcon: const Icon(Icons.search, size: 15),
+                    prefixIconConstraints: const BoxConstraints(
+                      minWidth: 30,
+                      maxHeight: 32,
+                    ),
+                    contentPadding: const EdgeInsets.symmetric(horizontal: 8),
+                    suffixIcon: _searchCtrl.text.isNotEmpty
+                        ? IconButton(
+                            padding: EdgeInsets.zero,
+                            icon: const Icon(Icons.clear, size: 14),
+                            onPressed: () => chat.setSearchQuery(''),
+                          )
+                        : null,
+                  ),
+                ),
+              ),
+            ),
+
+          // 开启新对话 Pill CTA
+          Padding(
+            padding: const EdgeInsets.fromLTRB(10, 4, 10, 10),
+            child: OutlinedButton.icon(
+              key: const Key('ai_chat_new_btn'),
+              onPressed: () async {
+                await chat.startNewConversation();
+                if (inDrawer && context.mounted) {
+                  Navigator.of(context).pop();
+                }
+              },
+              style: OutlinedButton.styleFrom(
+                backgroundColor: wsColors.cardBg,
+                minimumSize: const Size(double.infinity, 36),
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(999),
+                ),
+                side: BorderSide(color: wsColors.subtleBorder, width: 0.75),
+              ),
+              icon: Icon(
+                Icons.add_comment_outlined,
+                size: 16,
+                color: cs.primary,
+              ),
+              label: Text(
+                '开启新对话',
+                style: AppTypography.uiStyle(
+                  fontSize: 13,
+                  fontWeight: FontWeight.w600,
+                  color: cs.onSurface,
+                ),
+              ),
+            ),
+          ),
+
+          // 按时间分组的历史列表
+          Expanded(
+            child: chat.loadingConversations && chat.conversations.isEmpty
+                ? const Center(child: CircularProgressIndicator(strokeWidth: 2))
+                : grouped.isEmpty
+                ? Center(
+                    child: Padding(
+                      padding: const EdgeInsets.all(20),
+                      child: Text(
+                        chat.searchQuery.trim().isNotEmpty
+                            ? '没有找到匹配的历史对话'
+                            : '暂无历史对话\n发送一条消息即可自动保存',
+                        textAlign: TextAlign.center,
+                        style: AppTypography.uiStyle(
+                          fontSize: 12,
+                          color: cs.onSurfaceVariant,
+                          height: 1.5,
+                        ),
+                      ),
+                    ),
+                  )
+                : ListView(
+                    padding: const EdgeInsets.symmetric(horizontal: 8),
+                    children: [
+                      for (final entry in grouped.entries) ...[
+                        Padding(
+                          padding: const EdgeInsets.fromLTRB(10, 10, 10, 4),
+                          child: Text(
+                            entry.key.label,
+                            style: AppTypography.uiStyle(
+                              fontSize: 11.5,
+                              fontWeight: FontWeight.w600,
+                              color: cs.onSurfaceVariant,
+                            ),
+                          ),
+                        ),
+                        for (final conv in entry.value)
+                          _ConversationHistoryTile(
+                            conversation: conv,
+                            selected: conv.id == chat.activeConversationId,
+                            onTap: () async {
+                              await chat.selectConversation(conv.id);
+                              if (inDrawer && context.mounted) {
+                                Navigator.of(context).pop();
+                              }
+                            },
+                            onAction: (action) async {
+                              switch (action) {
+                                case 'pin':
+                                  await chat.togglePinConversation(conv.id);
+                                case 'rename':
+                                  await _renameConversationDialog(conv);
+                                case 'delete':
+                                  await chat.deleteConversation(conv.id);
+                              }
+                            },
+                          ),
+                      ],
+                    ],
+                  ),
+          ),
+
+          // 底部账号与 AI 引擎状态胶囊（对标图 4）
+          Divider(color: wsColors.subtleBorder),
+          Padding(
+            padding: const EdgeInsets.all(8),
+            child: _SidebarAccountEngineCapsule(
+              settings: settings,
+              cloud: cloud,
+              onTap: () {
+                if (inDrawer) Navigator.of(context).pop();
+                widget.onOpenAiSettings?.call();
+              },
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildMainCanvas(
+    BuildContext context, {
+    required AiChatProvider chat,
+    required SettingsProvider settings,
+    required bool wide,
+  }) {
+    final showThread = chat.activeMessages.isNotEmpty || chat.isStreaming;
+    if (!showThread) {
+      return _buildEmptyCanvas(
+        context,
+        chat: chat,
+        settings: settings,
+        wide: wide,
+      );
+    }
+    return _buildThreadCanvas(
+      context,
+      chat: chat,
+      settings: settings,
+      wide: wide,
+    );
+  }
+
+  Widget _buildEmptyCanvas(
+    BuildContext context, {
+    required AiChatProvider chat,
+    required SettingsProvider settings,
+    required bool wide,
+  }) {
+    final cs = Theme.of(context).colorScheme;
+    final horizontalPad = wide ? 28.0 : 12.0;
+
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        return SingleChildScrollView(
+          padding: EdgeInsets.symmetric(
+            horizontal: horizontalPad,
+            vertical: wide ? 24 : 14,
+          ),
+          child: ConstrainedBox(
+            constraints: BoxConstraints(
+              minHeight: math.max(0.0, constraints.maxHeight - (wide ? 48 : 28)),
+            ),
+            child: Center(
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 740),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    // 居中欢迎头
+                    Column(
+                      children: [
+                        Row(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Container(
+                              width: 34,
+                              height: 34,
+                              decoration: BoxDecoration(
+                                color: cs.primary.withValues(alpha: 0.12),
+                                borderRadius: BorderRadius.circular(10),
+                              ),
+                              child: Icon(
+                                Icons.auto_awesome,
+                                size: 20,
+                                color: cs.primary,
+                              ),
+                            ),
+                            const SizedBox(width: 10),
+                            Flexible(
+                              child: Text(
+                                '你好，有什么我能帮你的吗？',
+                                style: AppTypography.uiStyle(
+                                  fontSize: wide ? 22 : 18,
+                                  fontWeight: FontWeight.w700,
+                                  color: cs.onSurface,
+                                  letterSpacing: -0.3,
+                                ),
+                                textAlign: TextAlign.center,
+                              ),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 8),
+                        Text(
+                          '支持课程问答、大纲梳理、调课/DDL 提取、笔记出题与错题复盘',
+                          style: AppTypography.uiStyle(
+                            fontSize: 13,
+                            color: cs.onSurfaceVariant,
+                          ),
+                          textAlign: TextAlign.center,
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 22),
+
+                    if (chat.errorMessage != null) ...[
+                      _buildProviderErrorBanner(context, chat),
+                      const SizedBox(height: 12),
+                    ],
+
+                    _buildComposerCard(
+                      context,
+                      chat: chat,
+                      settings: settings,
+                      wide: wide,
+                    ),
+                    const SizedBox(height: 14),
+
+                    // 快捷场景 Chips
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 8,
+                      alignment: WrapAlignment.center,
+                      children: [
+                        for (final tpl in _scenarios)
+                          ChoiceChip(
+                            avatar: Icon(tpl.icon, size: 14),
+                            label: Text(
+                              tpl.label,
+                              style: AppTypography.uiStyle(fontSize: 12),
+                            ),
+                            visualDensity: VisualDensity.compact,
+                            selected:
+                                chat.planMode &&
+                                chat.selectedWorkflow == tpl.kind,
+                            onSelected: (sel) {
+                              if (sel) {
+                                chat.setPlanMode(true);
+                                chat.setSelectedWorkflow(tpl.kind);
+                                if (_promptCtrl.text.trim().isEmpty) {
+                                  chat.setDraftPrompt(tpl.hintPrompt);
+                                }
+                                _promptFocus.requestFocus();
+                              } else {
+                                chat.setSelectedWorkflow(null);
+                              }
+                            },
+                          ),
+                      ],
+                    ),
+                    const SizedBox(height: 12),
+
+                    if (wide)
+                      Text(
+                        '提示：可直接将课程大纲 (PDF/DOCX)、课件 (PPTX)、表格或课表截图拖入窗口，或 Ctrl+V 粘贴截图',
+                        style: AppTypography.uiStyle(
+                          fontSize: 11.5,
+                          color: cs.onSurfaceVariant,
+                        ),
+                        textAlign: TextAlign.center,
+                      ),
+
+                    // 持久会话级撤销横幅
+                    ValueListenableBuilder<AiUndoSnapshot?>(
+                      valueListenable: AiUndoHistory.instance.lastSnapshot,
+                      builder: (context, lastUndo, _) {
+                        if (lastUndo == null || lastUndo.isEmpty) {
+                          return const SizedBox.shrink();
+                        }
+                        return Padding(
+                          padding: const EdgeInsets.only(top: 14),
+                          child: _GlobalUndoBanner(
+                            snapshot: lastUndo,
+                            undoing: _undoingHistory,
+                            onUndo: () => _undoGlobalHistory(lastUndo),
+                          ),
+                        );
+                      },
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  Widget _buildThreadCanvas(
+    BuildContext context, {
+    required AiChatProvider chat,
+    required SettingsProvider settings,
+    required bool wide,
+  }) {
+    final horizontalPad = wide ? 24.0 : 12.0;
+    final messages = chat.activeMessages;
+
+    return Column(
+      children: [
+        Expanded(
+          child: Align(
+            alignment: Alignment.topCenter,
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 780),
+              child: ListView.builder(
+                controller: _threadScrollCtrl,
+                padding: EdgeInsets.fromLTRB(
+                  horizontalPad,
+                  16,
+                  horizontalPad,
+                  16,
+                ),
+                itemCount: messages.length + (chat.isStreaming ? 1 : 0),
+                itemBuilder: (context, index) {
+                  if (index < messages.length) {
+                    final msg = messages[index];
+                    if (msg.isUser) {
+                      return _buildUserBubble(context, msg);
+                    }
+                    AiChatMessage? precedingUser;
+                    for (var i = index - 1; i >= 0; i--) {
+                      if (messages[i].isUser) {
+                        precedingUser = messages[i];
+                        break;
+                      }
+                    }
+                    return _buildAssistantTurn(
+                      context,
+                      chat: chat,
+                      message: msg,
+                      precedingUser: precedingUser,
+                    );
+                  }
+                  return _buildStreamingAssistantTurn(context, chat);
+                },
+              ),
+            ),
+          ),
+        ),
+        Align(
+          alignment: Alignment.bottomCenter,
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 780),
+            child: Padding(
+              padding: EdgeInsets.fromLTRB(
+                horizontalPad,
+                4,
+                horizontalPad,
+                wide ? 16 : 10,
+              ),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  if (chat.errorMessage != null &&
+                      !(chat.activeMessages.isNotEmpty &&
+                          chat.activeMessages.last.hasError &&
+                          chat.activeMessages.last.errorMessage ==
+                              chat.errorMessage)) ...[
+                    _buildProviderErrorBanner(context, chat),
+                    const SizedBox(height: 8),
+                  ],
+                  _buildComposerCard(
+                    context,
+                    chat: chat,
+                    settings: settings,
+                    wide: wide,
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildUserBubble(BuildContext context, AiChatMessage msg) {
+    final cs = Theme.of(context).colorScheme;
+    final wsColors = WorkspaceColors.of(context);
+    return Align(
+      alignment: Alignment.centerRight,
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 620),
+        child: Container(
+          margin: const EdgeInsets.only(bottom: 16),
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+          decoration: BoxDecoration(
+            color: cs.primary.withValues(alpha: 0.09),
+            borderRadius: BorderRadius.circular(14),
+            border: Border.all(
+              color: cs.primary.withValues(alpha: 0.16),
+              width: 0.75,
+            ),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              if (msg.attachments.isNotEmpty) ...[
+                Wrap(
+                  spacing: 6,
+                  runSpacing: 6,
+                  children: [
+                    for (final att in msg.attachments)
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 8,
+                          vertical: 4,
+                        ),
+                        decoration: BoxDecoration(
+                          color: wsColors.cardBg,
+                          borderRadius: BorderRadius.circular(6),
+                          border: Border.all(
+                            color: wsColors.subtleBorder,
+                            width: 0.75,
+                          ),
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(
+                              att.kind == AiAttachmentKind.image
+                                  ? Icons.image_outlined
+                                  : Icons.description_outlined,
+                              size: 13.5,
+                              color: cs.primary,
+                            ),
+                            const SizedBox(width: 5),
+                            Flexible(
+                              child: Text(
+                                att.name,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: AppTypography.uiStyle(
+                                  fontSize: 11.5,
+                                  fontWeight: FontWeight.w500,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                  ],
+                ),
+                if (msg.content.trim().isNotEmpty) const SizedBox(height: 8),
+              ],
+              if (msg.content.trim().isNotEmpty)
+                SelectableText(
+                  msg.content,
+                  style: AppTypography.uiStyle(
+                    fontSize: 14,
+                    height: 1.55,
+                    color: cs.onSurface,
+                  ),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildAssistantTurn(
+    BuildContext context, {
+    required AiChatProvider chat,
+    required AiChatMessage message,
+    required AiChatMessage? precedingUser,
+  }) {
+    final cs = Theme.of(context).colorScheme;
+    final wsColors = WorkspaceColors.of(context);
+    final hasReasoning = message.reasoningContent.trim().isNotEmpty;
+    final reasoningExpanded = _expandedReasoningIds.contains(message.id);
+
+    final isJsonError =
+        message.hasError &&
+        (message.errorMessage!.contains('JSON') ||
+            message.mode == AiChatMessageMode.plan);
+    final isAuthOrQuotaError =
+        message.hasError &&
+        (message.errorMessage!.contains('设置') ||
+            message.errorMessage!.contains('API') ||
+            message.errorMessage!.contains('配额') ||
+            message.errorMessage!.contains('401') ||
+            message.errorMessage!.contains('429'));
+    final needsTextOnlyRetry =
+        precedingUser != null &&
+        precedingUser.hasAttachments &&
+        !chat.hasCachedAttachments(precedingUser.id);
+    final showDetail = _expandedErrorDetailIds.contains(message.id);
+
+    return Container(
+      margin: const EdgeInsets.only(bottom: 18),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Container(
+            width: 28,
+            height: 28,
+            margin: const EdgeInsets.only(top: 2),
+            decoration: BoxDecoration(
+              color: cs.primary.withValues(alpha: 0.12),
+              borderRadius: BorderRadius.circular(8),
+            ),
+            child: Icon(Icons.auto_awesome, size: 15, color: cs.primary),
+          ),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                if (hasReasoning) ...[
+                  InkWell(
+                    borderRadius: BorderRadius.circular(6),
+                    onTap: () => setState(() {
+                      if (reasoningExpanded) {
+                        _expandedReasoningIds.remove(message.id);
+                      } else {
+                        _expandedReasoningIds.add(message.id);
+                      }
+                    }),
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(vertical: 4),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(
+                            Icons.psychology_outlined,
+                            size: 15,
+                            color: cs.onSurfaceVariant,
+                          ),
+                          const SizedBox(width: 5),
+                          Text(
+                            '思考过程',
+                            style: AppTypography.uiStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w600,
+                              color: cs.onSurfaceVariant,
+                            ),
+                          ),
+                          Icon(
+                            reasoningExpanded
+                                ? Icons.expand_less
+                                : Icons.expand_more,
+                            size: 16,
+                            color: cs.onSurfaceVariant,
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                  if (reasoningExpanded)
+                    Container(
+                      margin: const EdgeInsets.only(bottom: 8),
+                      padding: const EdgeInsets.all(10),
+                      decoration: BoxDecoration(
+                        color: cs.surfaceContainerLow,
+                        borderRadius: BorderRadius.circular(8),
+                        border: Border.all(
+                          color: wsColors.subtleBorder,
+                          width: 0.75,
+                        ),
+                      ),
+                      child: Text(
+                        message.reasoningContent,
+                        style: AppTypography.uiStyle(
+                          fontSize: 12.5,
+                          height: 1.5,
+                          color: cs.onSurfaceVariant,
+                        ),
+                      ),
+                    ),
+                ],
+
+                if (message.content.trim().isNotEmpty ||
+                    (message.plan != null &&
+                        (message.plan!.reply.trim().isNotEmpty ||
+                            message.plan!.summary.trim().isNotEmpty)))
+                  AiMarkdownBody(
+                    markdown: message.content.trim().isNotEmpty
+                        ? message.content.trim()
+                        : (message.plan!.reply.trim().isNotEmpty
+                            ? message.plan!.reply.trim()
+                            : message.plan!.summary.trim()),
+                    onOpenSubject: widget.onOpenSubject,
+                  ),
+
+                if (message.plan != null && !message.plan!.isEmpty)
+                  ValueListenableBuilder<AiUndoSnapshot?>(
+                    valueListenable: AiUndoHistory.instance.lastSnapshot,
+                    builder: (context, lastUndo, _) {
+                      final sessionSnap = _sessionUndoByMessageId[message.id];
+                      final matching = _snapshotsMatch(sessionSnap, lastUndo)
+                          ? lastUndo
+                          : null;
+                      return AiPlanPreviewCard(
+                        plan: message.plan!,
+                        commitStatus: message.commitStatus,
+                        isCommitting: _committingMessageId == message.id,
+                        isUndoing: _undoingMessageId == message.id,
+                        matchingUndoSnapshot: matching,
+                        onPlanChanged: (updated) {
+                          chat.updateActiveMessagePlan(message.id, updated);
+                        },
+                        onCommit: () => _commitPlan(message, message.plan!),
+                        onUndo: matching != null
+                            ? () => _undoMessageCommit(message, matching)
+                            : null,
+                        onOpenSubject: widget.onOpenSubject,
+                      );
+                    },
+                  ),
+
+                if (message.hasError) ...[
+                  Container(
+                    margin: const EdgeInsets.only(top: 6),
+                    padding: const EdgeInsets.all(12),
+                    decoration: BoxDecoration(
+                      color: cs.error.withValues(alpha: 0.08),
+                      borderRadius: BorderRadius.circular(10),
+                      border: Border.all(
+                        color: cs.error.withValues(alpha: 0.35),
+                        width: 0.75,
+                      ),
+                    ),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Row(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Icon(
+                              Icons.error_outline,
+                              size: 16,
+                              color: cs.error,
+                            ),
+                            const SizedBox(width: 8),
+                            Expanded(
+                              child: Text(
+                                message.errorMessage!,
+                                style: AppTypography.uiStyle(
+                                  fontSize: 13,
+                                  color: cs.error,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                        if (needsTextOnlyRetry) ...[
+                          const SizedBox(height: 6),
+                          Text(
+                            '提示：原附件仅在生成时的会话内存中缓存，应用重启后如需重新解析文件请先添加附件，也可尝试纯文字重试。',
+                            style: AppTypography.uiStyle(
+                              fontSize: 11.5,
+                              color: cs.onSurfaceVariant,
+                            ),
+                          ),
+                        ],
+                        const SizedBox(height: 8),
+                        Wrap(
+                          spacing: 8,
+                          runSpacing: 6,
+                          children: [
+                            if (!needsTextOnlyRetry)
+                              OutlinedButton.icon(
+                                onPressed: () =>
+                                    _retryMessage(context, message.id),
+                                icon: const Icon(Icons.refresh, size: 14),
+                                label: const Text('重试'),
+                              )
+                            else
+                              OutlinedButton.icon(
+                                onPressed: () => _retryMessage(
+                                  context,
+                                  message.id,
+                                  retryTextOnly: true,
+                                ),
+                                icon: const Icon(Icons.refresh, size: 14),
+                                label: const Text('纯文本重试'),
+                              ),
+                            if (isJsonError)
+                              TextButton(
+                                onPressed: () => _retryMessage(
+                                  context,
+                                  message.id,
+                                  forceChatMode: true,
+                                  retryTextOnly: needsTextOnlyRetry,
+                                ),
+                                child: const Text('改为普通对话重试'),
+                              ),
+                            if (isAuthOrQuotaError &&
+                                widget.onOpenAiSettings != null)
+                              TextButton(
+                                onPressed: widget.onOpenAiSettings,
+                                child: const Text('AI 设置'),
+                              ),
+                            if (message.errorDetail != null &&
+                                message.errorDetail!.trim().isNotEmpty)
+                              TextButton(
+                                onPressed: () => setState(() {
+                                  if (showDetail) {
+                                    _expandedErrorDetailIds.remove(message.id);
+                                  } else {
+                                    _expandedErrorDetailIds.add(message.id);
+                                  }
+                                }),
+                                child: Text(showDetail ? '收起详情' : '查看诊断详情'),
+                              ),
+                          ],
+                        ),
+                        if (showDetail && message.errorDetail != null) ...[
+                          const SizedBox(height: 6),
+                          Container(
+                            width: double.infinity,
+                            padding: const EdgeInsets.all(8),
+                            decoration: BoxDecoration(
+                              color: cs.surfaceContainerLow,
+                              borderRadius: BorderRadius.circular(6),
+                            ),
+                            child: SelectableText(
+                              message.errorDetail!,
+                              style: AppTypography.monoStyle(
+                                fontSize: 11.5,
+                                color: cs.onSurfaceVariant,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ],
+                    ),
+                  ),
+                ],
+
+                // 助手消息底部轻量动作条
+                const SizedBox(height: 6),
+                Wrap(
+                  spacing: 4,
+                  runSpacing: 4,
+                  children: [
+                    TextButton.icon(
+                      onPressed: () {
+                        final copyText = message.content.trim().isNotEmpty
+                            ? message.content
+                            : (message.plan?.summary ?? '');
+                        if (copyText.isEmpty) return;
+                        Clipboard.setData(ClipboardData(text: copyText));
+                        AppToast.show(context, '已复制回复内容');
+                      },
+                      style: TextButton.styleFrom(
+                        minimumSize: const Size(0, 28),
+                        padding: const EdgeInsets.symmetric(horizontal: 8),
+                      ),
+                      icon: Icon(
+                        Icons.copy_rounded,
+                        size: 13.5,
+                        color: cs.onSurfaceVariant,
+                      ),
+                      label: Text(
+                        '复制',
+                        style: AppTypography.uiStyle(
+                          fontSize: 11.5,
+                          color: cs.onSurfaceVariant,
+                        ),
+                      ),
+                    ),
+                    TextButton.icon(
+                      onPressed: chat.isStreaming
+                          ? null
+                          : () => _retryMessage(context, message.id),
+                      style: TextButton.styleFrom(
+                        minimumSize: const Size(0, 28),
+                        padding: const EdgeInsets.symmetric(horizontal: 8),
+                      ),
+                      icon: Icon(
+                        Icons.refresh_rounded,
+                        size: 14,
+                        color: cs.onSurfaceVariant,
+                      ),
+                      label: Text(
+                        '重新生成',
+                        style: AppTypography.uiStyle(
+                          fontSize: 11.5,
+                          color: cs.onSurfaceVariant,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildStreamingAssistantTurn(
+    BuildContext context,
+    AiChatProvider chat,
+  ) {
+    final cs = Theme.of(context).colorScheme;
+    final wsColors = WorkspaceColors.of(context);
+    return Container(
+      margin: const EdgeInsets.only(bottom: 18),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Container(
+            width: 28,
+            height: 28,
+            margin: const EdgeInsets.only(top: 2),
+            decoration: BoxDecoration(
+              color: cs.primary.withValues(alpha: 0.12),
+              borderRadius: BorderRadius.circular(8),
+            ),
+            child: Icon(Icons.auto_awesome, size: 15, color: cs.primary),
+          ),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Row(
+                  children: [
+                    const SizedBox(
+                      width: 13,
+                      height: 13,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        chat.stageStatus.isNotEmpty
+                            ? chat.stageStatus
+                            : '正在思考…',
+                        style: AppTypography.uiStyle(
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w600,
+                          color: cs.primary,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                if (chat.streamingReasoning.trim().isNotEmpty) ...[
+                  const SizedBox(height: 8),
+                  Container(
+                    padding: const EdgeInsets.all(10),
+                    decoration: BoxDecoration(
+                      color: cs.surfaceContainerLow,
+                      borderRadius: BorderRadius.circular(8),
+                      border: Border.all(
+                        color: wsColors.subtleBorder,
+                        width: 0.75,
+                      ),
+                    ),
+                    child: Text(
+                      chat.streamingReasoning,
+                      style: AppTypography.uiStyle(
+                        fontSize: 12,
+                        color: cs.onSurfaceVariant,
+                        height: 1.45,
+                      ),
+                    ),
+                  ),
+                ],
+                if (chat.streamingText.isNotEmpty && !chat.planMode) ...[
+                  const SizedBox(height: 8),
+                  AiMarkdownBody(
+                    markdown: chat.streamingText,
+                    selectable: false,
+                    isStreaming: true,
+                    onOpenSubject: widget.onOpenSubject,
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildProviderErrorBanner(
+    BuildContext context,
+    AiChatProvider chat,
+  ) {
+    final cs = Theme.of(context).colorScheme;
+    final msg = chat.errorMessage ?? '';
+    final isAuth =
+        chat.errorStatusCode == 401 ||
+        chat.errorStatusCode == 429 ||
+        msg.contains('设置') ||
+        msg.contains('API');
+    final isExpiredAttachment = msg.contains('重启后已失效') || msg.contains('仅基于文字重试');
+
+    // 找到最近一条带附件的用户消息用于「仅基于文字重试」
+    AiChatMessage? lastUserWithContent;
+    if (isExpiredAttachment) {
+      for (final m in chat.activeMessages.reversed) {
+        if (m.isUser && m.content.trim().isNotEmpty) {
+          lastUserWithContent = m;
+          break;
+        }
+      }
+    }
+
+    return Container(
+      padding: const EdgeInsets.all(11),
+      decoration: BoxDecoration(
+        color: cs.error.withValues(alpha: 0.08),
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: cs.error.withValues(alpha: 0.35), width: 0.75),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Icon(Icons.error_outline, size: 16, color: cs.error),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  msg,
+                  style: AppTypography.uiStyle(fontSize: 12.5, color: cs.error),
+                ),
+              ),
+              IconButton(
+                visualDensity: VisualDensity.compact,
+                iconSize: 16,
+                padding: EdgeInsets.zero,
+                constraints: const BoxConstraints(minWidth: 24, minHeight: 24),
+                icon: const Icon(Icons.close),
+                onPressed: chat.clearError,
+              ),
+            ],
+          ),
+          if (isAuth && widget.onOpenAiSettings != null ||
+              (isExpiredAttachment && lastUserWithContent != null)) ...[
+            const SizedBox(height: 6),
+            Wrap(
+              spacing: 8,
+              runSpacing: 6,
+              children: [
+                if (isAuth && widget.onOpenAiSettings != null)
+                  OutlinedButton(
+                    onPressed: widget.onOpenAiSettings,
+                    child: const Text('AI 设置'),
+                  ),
+                if (isExpiredAttachment && lastUserWithContent != null)
+                  OutlinedButton(
+                    onPressed: () => _retryMessage(
+                      context,
+                      lastUserWithContent!.id,
+                      retryTextOnly: true,
+                    ),
+                    child: const Text('仅基于文字重试'),
+                  ),
+              ],
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _buildComposerCard(
+    BuildContext context, {
+    required AiChatProvider chat,
+    required SettingsProvider settings,
+    required bool wide,
+  }) {
+    final cs = Theme.of(context).colorScheme;
+    final wsColors = WorkspaceColors.of(context);
+
+    return CallbackShortcuts(
+      bindings: {
+        const SingleActivator(LogicalKeyboardKey.enter, control: true): () =>
+            _send(context),
+      },
+      child: Container(
+        padding: const EdgeInsets.fromLTRB(14, 10, 12, 10),
+        decoration: BoxDecoration(
+          color: wsColors.cardBg,
+          borderRadius: BorderRadius.circular(16),
+          border: Border.all(color: wsColors.subtleBorder, width: 1),
+          boxShadow: [
+            BoxShadow(
+              color: Colors.black.withValues(alpha: 0.04),
+              blurRadius: 14,
+              offset: const Offset(0, 4),
+            ),
+          ],
+        ),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            // 附件列表条
+            if (chat.draftAttachments.isNotEmpty || _extractingFiles) ...[
+              Wrap(
+                spacing: 6,
+                runSpacing: 6,
+                children: [
+                  for (final att in chat.draftAttachments)
+                    _DraftAttachmentChip(
+                      attachment: att,
+                      onRemove: () => chat.removeDraftAttachment(att.id),
+                    ),
+                  if (_extractingFiles)
+                    const Padding(
+                      padding: EdgeInsets.all(6),
+                      child: SizedBox(
+                        width: 16,
+                        height: 16,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      ),
+                    ),
+                ],
+              ),
+              const SizedBox(height: 8),
+            ],
+
+            // 多行输入框
+            TextField(
+              key: const Key('ai_chat_input'),
+              controller: _promptCtrl,
+              focusNode: _promptFocus,
+              minLines: wide ? 2 : 1,
+              maxLines: 6,
+              onChanged: chat.setDraftPrompt,
+              style: AppTypography.uiStyle(fontSize: 14, height: 1.5),
+              decoration: InputDecoration(
+                hintText: '给简课表 AI 发送消息，或拖入大纲/课件/课表截图…',
+                hintStyle: AppTypography.uiStyle(
+                  fontSize: 13.5,
+                  color: cs.onSurfaceVariant.withValues(alpha: 0.78),
+                ),
+                border: InputBorder.none,
+                enabledBorder: InputBorder.none,
+                focusedBorder: InputBorder.none,
+                filled: false,
+                isDense: true,
+                contentPadding: const EdgeInsets.symmetric(vertical: 4),
+              ),
+            ),
+            const SizedBox(height: 8),
+
+            // 底部能力胶囊 + 附件 & 发送/停止按钮（Wrap 自适应 380dp）
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.end,
+              children: [
+                Expanded(
+                  child: Wrap(
+                    spacing: 6,
+                    runSpacing: 6,
+                    crossAxisAlignment: WrapCrossAlignment.center,
+                    children: [
+                      _CapabilityTogglePill(
+                        icon: Icons.auto_fix_high_outlined,
+                        label: '规划落库',
+                        selected: chat.planMode,
+                        onTap: () => chat.setPlanMode(!chat.planMode),
+                      ),
+                      _CapabilityTogglePill(
+                        icon: Icons.calendar_today_outlined,
+                        label: '携带课表',
+                        selected: settings.aiShareWorkspaceContext,
+                        onTap: () => settings.setAiShareWorkspaceContext(
+                          !settings.aiShareWorkspaceContext,
+                        ),
+                      ),
+                      if (chat.planMode)
+                        _CapabilityTogglePill(
+                          icon: Icons.quiz_outlined,
+                          label: chat.generateQuizzes
+                              ? '出题 · ${chat.quizCount}题'
+                              : '不出题',
+                          selected: chat.generateQuizzes,
+                          onTap: () {
+                            if (!chat.generateQuizzes) {
+                              chat.setGenerateQuizzes(true);
+                              chat.setQuizCount(4);
+                            } else if (chat.quizCount == 4) {
+                              chat.setQuizCount(6);
+                            } else if (chat.quizCount == 6) {
+                              chat.setQuizCount(10);
+                            } else {
+                              chat.setGenerateQuizzes(false);
+                            }
+                          },
+                        ),
+                    ],
+                  ),
+                ),
+                const SizedBox(width: 8),
+                PopupMenuButton<String>(
+                  tooltip: '添加文档或图片',
+                  enabled: !_extractingFiles && !chat.isStreaming,
+                  onSelected: (value) {
+                    switch (value) {
+                      case 'doc':
+                        _pickFiles(imagesOnly: false);
+                      case 'image':
+                        _pickFiles(imagesOnly: true);
+                      case 'paste':
+                        _pasteFromClipboard();
+                    }
+                  },
+                  itemBuilder: (_) => [
+                    PopupMenuItem(
+                      value: 'doc',
+                      child: Row(
+                        children: [
+                          const Icon(Icons.upload_file_outlined, size: 17),
+                          const SizedBox(width: 8),
+                          Text('选文档', style: AppTypography.uiStyle(fontSize: 13)),
+                        ],
+                      ),
+                    ),
+                    PopupMenuItem(
+                      value: 'image',
+                      child: Row(
+                        children: [
+                          const Icon(Icons.image_outlined, size: 17),
+                          const SizedBox(width: 8),
+                          Text('选图片', style: AppTypography.uiStyle(fontSize: 13)),
+                        ],
+                      ),
+                    ),
+                    PopupMenuItem(
+                      value: 'paste',
+                      child: Row(
+                        children: [
+                          const Icon(Icons.content_paste_outlined, size: 17),
+                          const SizedBox(width: 8),
+                          Text(
+                            '贴剪贴板 Ctrl+V',
+                            style: AppTypography.uiStyle(fontSize: 13),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                  child: Container(
+                    width: 34,
+                    height: 34,
+                    decoration: BoxDecoration(
+                      color: cs.onSurface.withValues(alpha: 0.04),
+                      shape: BoxShape.circle,
+                    ),
+                    child: Icon(
+                      Icons.attach_file,
+                      size: 18,
+                      color: cs.onSurfaceVariant,
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 6),
+                Material(
+                  color: chat.isStreaming ? cs.error : cs.primary,
+                  shape: const CircleBorder(),
+                  child: InkWell(
+                    key: const Key('ai_chat_send_btn'),
+                    customBorder: const CircleBorder(),
+                    onTap: chat.isStreaming
+                        ? () => chat.cancelActive()
+                        : (_extractingFiles ? null : () => _send(context)),
+                    child: SizedBox(
+                      width: 34,
+                      height: 34,
+                      child: Icon(
+                        chat.isStreaming
+                            ? Icons.stop_rounded
+                            : Icons.arrow_upward_rounded,
+                        size: 18,
+                        color: cs.onPrimary,
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _ConversationHistoryTile extends StatelessWidget {
+  const _ConversationHistoryTile({
+    required this.conversation,
+    required this.selected,
+    required this.onTap,
+    required this.onAction,
+  });
+
+  final AiChatConversation conversation;
+  final bool selected;
+  final VoidCallback onTap;
+  final ValueChanged<String> onAction;
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 2),
+      child: Material(
+        color: selected
+            ? cs.onSurface.withValues(alpha: 0.08)
+            : Colors.transparent,
+        borderRadius: BorderRadius.circular(8),
+        child: InkWell(
+          borderRadius: BorderRadius.circular(8),
+          onTap: onTap,
+          child: SizedBox(
+            height: 36,
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(10, 0, 2, 0),
+              child: Row(
+                children: [
+                  if (conversation.isPinned) ...[
+                    Icon(
+                      Icons.push_pin_rounded,
+                      size: 13,
+                      color: cs.primary,
+                    ),
+                    const SizedBox(width: 6),
+                  ],
+                  Expanded(
+                    child: Text(
+                      conversation.title,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: AppTypography.uiStyle(
+                        fontSize: 13,
+                        fontWeight:
+                            selected ? FontWeight.w600 : FontWeight.w400,
+                        color: selected
+                            ? cs.onSurface
+                            : cs.onSurface.withValues(alpha: 0.88),
+                      ),
+                    ),
+                  ),
+                  PopupMenuButton<String>(
+                    tooltip: '对话操作',
+                    padding: EdgeInsets.zero,
+                    iconSize: 16,
+                    icon: Icon(
+                      Icons.more_horiz,
+                      size: 16,
+                      color: cs.onSurfaceVariant,
+                    ),
+                    onSelected: onAction,
+                    itemBuilder: (ctx) => [
+                      PopupMenuItem(
+                        value: 'pin',
+                        height: 34,
+                        child: Text(
+                          conversation.isPinned ? '取消置顶' : '置顶',
+                          style: AppTypography.uiStyle(fontSize: 13),
+                        ),
+                      ),
+                      PopupMenuItem(
+                        value: 'rename',
+                        height: 34,
+                        child: Text(
+                          '重命名',
+                          style: AppTypography.uiStyle(fontSize: 13),
+                        ),
+                      ),
+                      PopupMenuItem(
+                        value: 'delete',
+                        height: 34,
+                        child: Text(
+                          '删除',
+                          style: AppTypography.uiStyle(
+                            fontSize: 13,
+                            color: Theme.of(ctx).colorScheme.error,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _SidebarAccountEngineCapsule extends StatelessWidget {
+  const _SidebarAccountEngineCapsule({
+    required this.settings,
+    required this.cloud,
+    required this.onTap,
+  });
+
+  final SettingsProvider settings;
+  final CloudSyncProvider? cloud;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    final wsColors = WorkspaceColors.of(context);
+    final cfg = settings.buildAiGatewayConfig(
+      userAccessToken: cloud?.session?.accessToken,
+    );
+    final accountLabel = cloud?.session?.email ?? '本地模式';
+
+    return Material(
+      color: cs.onSurface.withValues(alpha: 0.04),
+      borderRadius: BorderRadius.circular(10),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(10),
+        onTap: onTap,
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(10),
+            border: Border.all(color: wsColors.subtleBorder, width: 0.75),
+          ),
+          child: Row(
+            children: [
+              CircleAvatar(
+                radius: 13,
+                backgroundColor: cs.primary.withValues(alpha: 0.14),
+                child: Icon(
+                  cloud?.isLoggedIn == true
+                      ? Icons.person_outline
+                      : Icons.computer_outlined,
+                  size: 15,
+                  color: cs.primary,
+                ),
+              ),
+              const SizedBox(width: 9),
+              Expanded(
+                child: ValueListenableBuilder<AiQuotaInfo?>(
+                  valueListenable: AiQuotaStore.instance.quota,
+                  builder: (context, quota, _) {
+                    final String engineLabel;
+                    if (!cfg.isReady) {
+                      engineLabel = '待配置 AI';
+                    } else if (cfg.routeMode == AiRouteMode.serverManaged) {
+                      engineLabel = quota != null
+                          ? '官方托管 · 剩余 ${quota.remainingQuota}/${quota.dailyQuota}'
+                          : '官方托管配额';
+                    } else {
+                      engineLabel = 'BYOK · ${cfg.modelName}';
+                    }
+                    return Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text(
+                          accountLabel,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: AppTypography.uiStyle(
+                            fontSize: 12,
+                            fontWeight: FontWeight.w600,
+                            color: cs.onSurface,
+                          ),
+                        ),
+                        Text(
+                          engineLabel,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: AppTypography.uiStyle(
+                            fontSize: 10.5,
+                            color: cs.onSurfaceVariant,
+                            fontFeatures: tabularFigureFeatures,
+                          ),
+                        ),
+                      ],
+                    );
+                  },
+                ),
+              ),
+              Icon(
+                Icons.chevron_right_rounded,
+                size: 16,
+                color: cs.onSurfaceVariant,
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _ModelStatusPill extends StatelessWidget {
+  const _ModelStatusPill({
+    required this.settings,
+    required this.cloud,
+    required this.maxWidth,
+    this.onTap,
+  });
+
+  final SettingsProvider settings;
+  final CloudSyncProvider? cloud;
+  final double maxWidth;
+  final VoidCallback? onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    final wsColors = WorkspaceColors.of(context);
+    final cfg = settings.buildAiGatewayConfig(
+      userAccessToken: cloud?.session?.accessToken,
+    );
+
+    return ValueListenableBuilder<AiQuotaInfo?>(
+      valueListenable: AiQuotaStore.instance.quota,
+      builder: (context, quotaInfo, _) {
+        final String label;
+        final Color badgeColor;
+        if (!cfg.isReady) {
+          label = '待配置 AI';
+          badgeColor = wsColors.exam;
+        } else if (cfg.routeMode == AiRouteMode.serverManaged) {
+          label = quotaInfo != null
+              ? '官方托管 · 剩余 ${quotaInfo.remainingQuota}/${quotaInfo.dailyQuota}'
+              : '官方托管';
+          badgeColor = (quotaInfo != null && quotaInfo.remainingQuota == 0)
+              ? cs.error
+              : cs.primary;
+        } else {
+          label = 'BYOK · ${cfg.modelName}';
+          badgeColor = cs.onSurfaceVariant;
+        }
+
+        return ConstrainedBox(
+          constraints: BoxConstraints(maxWidth: maxWidth),
+          child: InkWell(
+            borderRadius: BorderRadius.circular(8),
+            onTap: onTap,
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+              decoration: BoxDecoration(
+                color: badgeColor.withValues(alpha: 0.10),
+                borderRadius: BorderRadius.circular(8),
+                border: Border.all(
+                  color: badgeColor.withValues(alpha: 0.25),
+                  width: 0.75,
+                ),
+              ),
+              child: Text(
+                label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: AppTypography.uiStyle(
+                  fontSize: 11,
+                  fontWeight: FontWeight.w600,
+                  color: badgeColor,
+                  fontFeatures: tabularFigureFeatures,
+                ),
+              ),
+            ),
+          ),
+        );
+      },
+    );
+  }
+}
+
+class _CapabilityTogglePill extends StatelessWidget {
+  const _CapabilityTogglePill({
+    required this.icon,
+    required this.label,
+    required this.selected,
+    required this.onTap,
+  });
+
+  final IconData icon;
+  final String label;
+  final bool selected;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    final wsColors = WorkspaceColors.of(context);
+    return Material(
+      color: selected
+          ? cs.primary.withValues(alpha: 0.12)
+          : cs.onSurface.withValues(alpha: 0.04),
+      borderRadius: BorderRadius.circular(999),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(999),
+        onTap: onTap,
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(999),
+            border: Border.all(
+              color: selected
+                  ? cs.primary.withValues(alpha: 0.35)
+                  : wsColors.subtleBorder,
+              width: 0.75,
+            ),
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(
+                icon,
+                size: 13.5,
+                color: selected ? cs.primary : cs.onSurfaceVariant,
+              ),
+              const SizedBox(width: 5),
+              Text(
+                label,
+                style: AppTypography.uiStyle(
+                  fontSize: 12,
+                  fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
+                  color: selected ? cs.primary : cs.onSurfaceVariant,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _DraftAttachmentChip extends StatelessWidget {
+  const _DraftAttachmentChip({
+    required this.attachment,
+    required this.onRemove,
+  });
+
+  final AiAttachment attachment;
+  final VoidCallback onRemove;
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    final wsColors = WorkspaceColors.of(context);
+    final isErr = attachment.hasError;
+
+    return Container(
+      constraints: const BoxConstraints(maxWidth: 260),
+      padding: const EdgeInsets.fromLTRB(8, 4, 2, 4),
+      decoration: BoxDecoration(
+        color: isErr ? cs.error.withValues(alpha: 0.08) : wsColors.sidebarBg,
+        borderRadius: BorderRadius.circular(8),
+        border: Border.all(
+          color: isErr ? cs.error.withValues(alpha: 0.4) : wsColors.subtleBorder,
+          width: 0.75,
+        ),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(
+            isErr
+                ? Icons.error_outline
+                : (attachment.kind == AiAttachmentKind.image
+                      ? Icons.image_outlined
+                      : Icons.description_outlined),
+            size: 14,
+            color: isErr ? cs.error : cs.primary,
+          ),
+          const SizedBox(width: 6),
+          Flexible(
+            child: Text(
+              attachment.name,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: AppTypography.uiStyle(
+                fontSize: 11.5,
+                fontWeight: FontWeight.w500,
+                color: isErr ? cs.error : cs.onSurface,
+              ),
+            ),
+          ),
+          IconButton(
+            tooltip: '移除',
+            visualDensity: VisualDensity.compact,
+            padding: EdgeInsets.zero,
+            constraints: const BoxConstraints(minWidth: 24, minHeight: 24),
+            iconSize: 14,
+            icon: const Icon(Icons.close),
+            onPressed: onRemove,
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _GlobalUndoBanner extends StatelessWidget {
+  const _GlobalUndoBanner({
+    required this.snapshot,
+    required this.undoing,
+    required this.onUndo,
+  });
+
+  final AiUndoSnapshot snapshot;
+  final bool undoing;
+  final VoidCallback onUndo;
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+      decoration: BoxDecoration(
+        color: cs.primary.withValues(alpha: 0.06),
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: cs.primary.withValues(alpha: 0.2), width: 0.75),
+      ),
+      child: Row(
+        children: [
+          Icon(Icons.history_rounded, size: 16, color: cs.primary),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              '上次 AI 写入：${snapshot.summaryLabel}',
+              style: AppTypography.uiStyle(
+                fontSize: 12,
+                fontWeight: FontWeight.w500,
+                color: cs.onSurface,
+              ),
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+            ),
+          ),
+          const SizedBox(width: 8),
+          TextButton(
+            onPressed: undoing ? null : onUndo,
+            child: Text(
+              undoing ? '撤销中…' : '一键撤销',
+              style: AppTypography.uiStyle(fontSize: 12),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}

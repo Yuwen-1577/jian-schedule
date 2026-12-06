@@ -8,12 +8,13 @@ import '../models/time_slot.dart';
 import '../models/workspace/workspace_models.dart';
 import '../utils/constants.dart';
 
-/// SQLite Schema v5 — 面向「以课程为中心 + 云端账号双向同步」的个人学习工作台。
+/// SQLite Schema v6 — 面向「以课程为中心 + 云端账号双向同步 + 本地 AI 对话持久化」的个人学习工作台。
 ///
-/// 所有业务表均包含统一的同步元字段：
+/// 所有同步业务表均包含统一的同步元字段：
 /// `owner_id`, `created_at`, `updated_at`, `deleted_at`, `sync_status`
+/// AI 对话表（`ai_chat_conversations` / `ai_chat_messages`）仅保存在本机，不参与云同步。
 class WorkspaceDatabaseSchema {
-  static const int version = 5;
+  static const int version = 6;
 
   /// 按外键依赖从父表到子表的拓扑序排列；云同步 push/pull 严格遵守此顺序。
   static const List<String> syncableTables = [
@@ -138,6 +139,32 @@ class WorkspaceDatabaseSchema {
       'updated_at',
       'deleted_at',
       'sync_status',
+    },
+    'ai_chat_conversations': {
+      'id',
+      'title',
+      'semester_id',
+      'is_pinned',
+      'last_message_preview',
+      'message_count',
+      'created_at',
+      'updated_at',
+    },
+    'ai_chat_messages': {
+      'id',
+      'conversation_id',
+      'role',
+      'mode',
+      'content',
+      'reasoning_content',
+      'attachments_json',
+      'plan_json',
+      'commit_status',
+      'workflow_kind',
+      'error_message',
+      'error_detail',
+      'created_at',
+      'updated_at',
     },
   };
 
@@ -362,6 +389,66 @@ class WorkspaceDatabaseSchema {
     );
 
     await ensureUniqueConstraints(db);
+  }
+
+  static final Expando<bool> _aiChatTablesEnsured = Expando<bool>(
+    'ai_chat_tables_ensured',
+  );
+
+  /// 创建 SQLite v6 本地 AI 对话与结构化规划持久化表（仅存本机，不进 `syncableTables`）。
+  static Future<void> createAiChatTablesV6(DatabaseExecutor db) async {
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS ai_chat_conversations (
+        id TEXT PRIMARY KEY,
+        title TEXT NOT NULL,
+        semester_id TEXT,
+        is_pinned INTEGER NOT NULL DEFAULT 0,
+        last_message_preview TEXT NOT NULL DEFAULT '',
+        message_count INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      )
+    ''');
+
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS ai_chat_messages (
+        id TEXT PRIMARY KEY,
+        conversation_id TEXT NOT NULL,
+        role TEXT NOT NULL,
+        mode TEXT NOT NULL DEFAULT 'chat',
+        content TEXT NOT NULL DEFAULT '',
+        reasoning_content TEXT NOT NULL DEFAULT '',
+        attachments_json TEXT NOT NULL DEFAULT '[]',
+        plan_json TEXT,
+        commit_status TEXT NOT NULL DEFAULT 'none',
+        workflow_kind TEXT,
+        error_message TEXT,
+        error_detail TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        FOREIGN KEY (conversation_id) REFERENCES ai_chat_conversations(id) ON DELETE CASCADE
+      )
+    ''');
+
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_ai_conv_pinned_updated '
+      'ON ai_chat_conversations (is_pinned DESC, updated_at DESC)',
+    );
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_ai_msg_conv_created '
+      'ON ai_chat_messages (conversation_id, created_at ASC)',
+    );
+  }
+
+  /// 幂等补齐 AI 对话表（按 `Database` 实例 `Expando<bool>` 缓存，兼容注入的 v5 内存测试库）。
+  static Future<void> ensureAiChatTables(DatabaseExecutor db) async {
+    if (db is Database) {
+      if (_aiChatTablesEnsured[db] == true) return;
+      await createAiChatTablesV6(db);
+      _aiChatTablesEnsured[db] = true;
+      return;
+    }
+    await createAiChatTablesV6(db);
   }
 
   /// 幂等补齐本地部分唯一索引（兼容既有 v5 老库：先将重复活动行转软删除墓碑再建唯一索引，P2-4.4）。

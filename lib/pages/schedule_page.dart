@@ -527,7 +527,7 @@ class _SchedulePageState extends State<SchedulePage> {
                     onPressed: () => CourseEditBottomSheet.show(context),
                     style: FilledButton.styleFrom(
                       padding: const EdgeInsets.symmetric(horizontal: 10),
-                      textStyle: const TextStyle(
+                      textStyle: AppTypography.uiStyle(
                         fontSize: 12,
                         fontWeight: FontWeight.w500,
                       ),
@@ -628,7 +628,7 @@ class _SchedulePageState extends State<SchedulePage> {
               Icons.auto_awesome_outlined,
               color: Theme.of(context).colorScheme.primary,
             ),
-            tooltip: '全局 AI 助手',
+            tooltip: 'AI 助手',
             onPressed: widget.onOpenAiAssistant ??
                 () => AiAssistantSheet.show(
                   context,

@@ -5,19 +5,25 @@ import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 
 import '../models/ai/ai_action_plan.dart';
+import '../providers/ai_chat_provider.dart';
 import '../providers/cloud_sync_provider.dart';
 import '../providers/schedule_provider.dart';
+import '../providers/settings_provider.dart';
 import '../providers/workspace_provider.dart';
+import '../services/database_service.dart';
+import '../services/document_extract_service.dart';
 import '../services/platform_share_service.dart';
+import '../services/server_contracts.dart';
 import '../services/wakeup_bin_import_helper.dart';
 import '../theme/app_theme.dart';
 import '../theme/responsive.dart';
 import '../utils/constants.dart';
-import '../widgets/ai_assistant_sheet.dart';
 import '../widgets/app_toast.dart';
 import '../widgets/desktop_command_palette.dart';
 import '../widgets/desktop_window_bar.dart';
+import '../widgets/quick_ai_overlay.dart';
 import '../widgets/sync_conflicts_dialog.dart';
+import 'ai/ai_chat_page.dart';
 import 'course_edit_page.dart';
 import 'desktop/desktop_settings_view.dart';
 import 'schedule_page.dart';
@@ -28,30 +34,47 @@ import 'workspace/subjects_hub_page.dart';
 import 'workspace/today_workspace_page.dart';
 
 /// 双端架构总入口：
-/// - Android 手机 (`< 840px`)：三栏底部导航 + 堆叠路由，遵循移动端单手操作习惯；
+/// - Android 手机 (`< 840px`)：四栏底部导航（今日 / 课表 / 课程 / AI）+ 页面内快捷 AI 悬浮指令；
 /// - Windows 横屏 (`>= 840px`)：Claude Desktop / Linear 风格常驻 220px 侧栏 + 右侧全功能工作区
-///   （今日 / 周课表 / 课程空间 / 设置均在壳内无闪烁切换，支持 Ctrl+1/2/3 与 Ctrl+, 快捷键）。
+///   （今日 / 周课表 / 课程空间 / AI 助手 / 设置均在壳内无闪烁切换，支持 Ctrl+1/2/3/4、Ctrl+J 与 Ctrl+, 快捷键）。
 class HomePage extends StatefulWidget {
-  const HomePage({super.key});
+  const HomePage({super.key, this.gatewayOverride, this.dbOverride});
+
+  final AiGateway? gatewayOverride;
+  final DatabaseService? dbOverride;
 
   @override
   State<HomePage> createState() => _HomePageState();
 }
 
 class _HomePageState extends State<HomePage> {
-  // 0: 今日总览, 1: 周课表, 2: 课程空间, 3: 桌面壳内设置（仅宽屏使用）
+  // 0: 今日总览, 1: 周课表, 2: 课程空间, 3: AI 助手, 4: 桌面壳内设置（仅宽屏使用）
   int _currentIndex = 1;
   int _lastWorkspaceIndex = 1;
   DesktopSettingsTab _settingsTab = DesktopSettingsTab.general;
+  bool _showQuickAiOverlay = false;
 
+  AiChatProvider? _ownedFallbackAiChat;
   StreamSubscription<List<String>>? _dropFilesSub;
   StreamSubscription<IncomingSharePayload>? _shareSub;
+
+  AiChatProvider _resolveAiChatProvider(BuildContext context) {
+    try {
+      return Provider.of<AiChatProvider>(context, listen: false);
+    } on ProviderNotFoundException {
+      return _ownedFallbackAiChat ??= AiChatProvider(
+        db: widget.dbOverride,
+        gatewayOverride: widget.gatewayOverride,
+        lazyInit: true,
+      );
+    }
+  }
 
   @override
   void initState() {
     super.initState();
     _dropFilesSub = DesktopWindowService.instance.onFilesDropped.listen((paths) {
-      if (!mounted || AiAssistantSheet.isOpen || paths.isEmpty) return;
+      if (!mounted || paths.isEmpty) return;
       _openAiAssistant(
         isDesktop: isDesktopLayout(MediaQuery.sizeOf(context).width),
         initialFilePaths: paths,
@@ -81,12 +104,14 @@ class _HomePageState extends State<HomePage> {
   void dispose() {
     _dropFilesSub?.cancel();
     _shareSub?.cancel();
+    _ownedFallbackAiChat?.dispose();
     super.dispose();
   }
 
   void _selectDesktopTab(int index) {
     setState(() {
-      if (index != 3) _lastWorkspaceIndex = index;
+      _showQuickAiOverlay = false;
+      if (index != 4) _lastWorkspaceIndex = index;
       _currentIndex = index;
     });
   }
@@ -95,31 +120,75 @@ class _HomePageState extends State<HomePage> {
     DesktopSettingsTab tab = DesktopSettingsTab.general,
   ]) {
     setState(() {
-      if (_currentIndex != 3) _lastWorkspaceIndex = _currentIndex;
+      _showQuickAiOverlay = false;
+      if (_currentIndex != 4) _lastWorkspaceIndex = _currentIndex;
       _settingsTab = tab;
-      _currentIndex = 3;
+      _currentIndex = 4;
     });
   }
 
-  void _openAiAssistant({
+  Future<void> _openAiAssistant({
     required bool isDesktop,
     List<String> initialFilePaths = const [],
     String initialPrompt = '',
     AiWorkflowKind? initialWorkflow,
-  }) {
-    AiAssistantSheet.show(
-      context,
-      initialFilePaths: initialFilePaths,
-      initialPrompt: initialPrompt,
-      initialWorkflow: initialWorkflow,
-      onOpenAiSettings: isDesktop
-          ? () => _openDesktopSettings(DesktopSettingsTab.ai)
-          : () => Navigator.of(
-              context,
-            ).push(MaterialPageRoute(builder: (_) => const SettingsPage())),
-      onOpenSubject: (id) =>
-          _openSubjectFromAnywhere(id, isDesktop: isDesktop),
-    );
+  }) async {
+    final chat = _resolveAiChatProvider(context);
+    final settings = context.read<SettingsProvider>();
+
+    if (!chat.initialized && !chat.lazyInit) {
+      await chat.init();
+    }
+    if (!mounted) return;
+
+    final hasErrorTail =
+        chat.activeMessages.isNotEmpty && chat.activeMessages.last.hasError;
+    if (chat.isStreaming || hasErrorTail) {
+      await chat.startNewConversation();
+      if (!mounted) return;
+    }
+
+    if (initialWorkflow != null) {
+      chat.setSelectedWorkflow(initialWorkflow);
+      chat.setPlanMode(true);
+    }
+
+    final trimmedPrompt = initialPrompt.trim();
+    if (trimmedPrompt.isNotEmpty) {
+      final current = chat.draftPrompt.trim();
+      chat.setDraftPrompt(
+        current.isEmpty ? trimmedPrompt : '$current\n$trimmedPrompt',
+      );
+    }
+
+    if (initialFilePaths.isNotEmpty) {
+      final existingPaths = chat.draftAttachments
+          .map((a) => a.path)
+          .whereType<String>()
+          .toSet();
+      final extracted = <AiAttachment>[];
+      for (final path in initialFilePaths) {
+        if (existingPaths.contains(path)) continue;
+        extracted.add(
+          await DocumentExtractService.extractFromFile(
+            path,
+            routeMode: settings.aiRouteMode,
+          ),
+        );
+      }
+      if (!mounted) return;
+      if (extracted.isNotEmpty) {
+        chat.addDraftAttachments(extracted);
+        chat.setPlanMode(true);
+      }
+    }
+
+    if (!mounted) return;
+    setState(() {
+      _showQuickAiOverlay = false;
+      _lastWorkspaceIndex = 3;
+      _currentIndex = 3;
+    });
   }
 
   void _openCommandPalette() {
@@ -237,6 +306,19 @@ class _HomePageState extends State<HomePage> {
     }
   }
 
+  String _quickOverlayContextLabel(WorkspaceProvider ws, int tabIndex) {
+    return switch (tabIndex) {
+      0 => '当前页：今日总览',
+      1 => '当前页：周课表',
+      2 =>
+        ws.selectedSubjectId != null &&
+                ws.findSummaryById(ws.selectedSubjectId) != null
+            ? '当前课程：${ws.findSummaryById(ws.selectedSubjectId)!.subject.name}'
+            : '当前页：课程空间',
+      _ => '当前页：工作台',
+    };
+  }
+
   @override
   Widget build(BuildContext context) {
     final ws = context.watch<WorkspaceProvider>();
@@ -244,10 +326,20 @@ class _HomePageState extends State<HomePage> {
     final isDark = Theme.of(context).brightness == Brightness.dark;
     DesktopWindowService.instance.setDarkMode(isDark);
 
-    return LayoutBuilder(
+    var hasAncestorChat = true;
+    try {
+      context.watch<AiChatProvider>();
+    } on ProviderNotFoundException {
+      hasAncestorChat = false;
+    }
+
+    final shell = LayoutBuilder(
       builder: (context, constraints) {
         final wide = isDesktopLayout(constraints.maxWidth);
-        final mobileIndex = _currentIndex > 2 ? _lastWorkspaceIndex : _currentIndex;
+        final mobileIndex = _currentIndex > 3 ? _lastWorkspaceIndex : _currentIndex;
+        final activeTabIndex = wide ? _currentIndex : mobileIndex;
+        final showQuickAiFab = activeTabIndex < 3;
+        final overlayContextLabel = _quickOverlayContextLabel(ws, activeTabIndex);
 
         if (wide) {
           return CallbackShortcuts(
@@ -258,6 +350,8 @@ class _HomePageState extends State<HomePage> {
                   () => _selectDesktopTab(1),
               const SingleActivator(LogicalKeyboardKey.digit3, control: true):
                   () => _selectDesktopTab(2),
+              const SingleActivator(LogicalKeyboardKey.digit4, control: true):
+                  () => _selectDesktopTab(3),
               const SingleActivator(LogicalKeyboardKey.comma, control: true):
                   () => _openDesktopSettings(),
               const SingleActivator(LogicalKeyboardKey.keyK, control: true):
@@ -288,8 +382,6 @@ class _HomePageState extends State<HomePage> {
                           onCreateSubject: () =>
                               _showQuickCreateSubject(context),
                           onOpenCommandPalette: _openCommandPalette,
-                          onOpenAiAssistant: () =>
-                              _openAiAssistant(isDesktop: true),
                           onOpenSettings: () => _openDesktopSettings(),
                           onOpenSettingsTab: (tab) => _openDesktopSettings(tab),
                         ),
@@ -326,6 +418,17 @@ class _HomePageState extends State<HomePage> {
                                 onOpenAiAssistant: () =>
                                     _openAiAssistant(isDesktop: true),
                               ),
+                              AiChatPage(
+                                gatewayOverride: widget.gatewayOverride,
+                                dbOverride: widget.dbOverride,
+                                onOpenAiSettings: () =>
+                                    _openDesktopSettings(DesktopSettingsTab.ai),
+                                onOpenSubject: (id) =>
+                                    _openSubjectFromAnywhere(
+                                      id,
+                                      isDesktop: true,
+                                    ),
+                              ),
                               DesktopSettingsView(
                                 initialTab: _settingsTab,
                                 onClose: () =>
@@ -336,7 +439,29 @@ class _HomePageState extends State<HomePage> {
                         ),
                       ],
                     ),
-                    // Windows 全局文件拖放虚线遮罩（松手即弹出全局 AI 工作台）
+                    if (showQuickAiFab && !_showQuickAiOverlay)
+                      Positioned(
+                        right: 20,
+                        bottom: 20,
+                        child: _QuickAiCornerButton(
+                          onTap: () =>
+                              setState(() => _showQuickAiOverlay = true),
+                        ),
+                      ),
+                    if (showQuickAiFab && _showQuickAiOverlay)
+                      Positioned.fill(
+                        child: QuickAiCommandOverlay(
+                          contextLabel: overlayContextLabel,
+                          gatewayOverride: widget.gatewayOverride,
+                          dbOverride: widget.dbOverride,
+                          onClose: () =>
+                              setState(() => _showQuickAiOverlay = false),
+                          onJumpToFullAi: () => _selectDesktopTab(3),
+                          onOpenAiSettings: () =>
+                              _openDesktopSettings(DesktopSettingsTab.ai),
+                        ),
+                      ),
+                    // Windows 全局文件拖放虚线遮罩（松手即切到 AI 助手并导入）
                     ValueListenableBuilder<bool>(
                       valueListenable: DesktopWindowService.instance.isFileDragging,
                       builder: (context, dragging, _) {
@@ -367,8 +492,8 @@ class _HomePageState extends State<HomePage> {
                                       ),
                                       const SizedBox(height: 12),
                                       Text(
-                                        '松开以交给全局 AI 工作台解析',
-                                        style: TextStyle(
+                                        '松开以交给 AI 助手解析',
+                                        style: AppTypography.uiStyle(
                                           fontSize: 18,
                                           fontWeight: FontWeight.w700,
                                           color: cs.onSurface,
@@ -377,7 +502,7 @@ class _HomePageState extends State<HomePage> {
                                       const SizedBox(height: 6),
                                       Text(
                                         '支持课程大纲 (PDF/DOCX)、课件 (PPTX)、表格 (XLSX)、笔记 (MD/TXT) 或课表/通知截图',
-                                        style: TextStyle(
+                                        style: AppTypography.uiStyle(
                                           fontSize: 13,
                                           color: cs.onSurfaceVariant,
                                         ),
@@ -404,26 +529,78 @@ class _HomePageState extends State<HomePage> {
             children: [
               const CompactWindowsFallbackTitleBar(),
               Expanded(
-                child: IndexedStack(
-                  index: mobileIndex,
+                child: Stack(
                   children: [
-                    TodayWorkspacePage(
-                      onOpenSubject: (id) =>
-                          _openSubjectFromAnywhere(id, isDesktop: false),
-                      onOpenSchedule: () => setState(() => _currentIndex = 1),
-                      onOpenAiAssistant: () =>
-                          _openAiAssistant(isDesktop: false),
+                    IndexedStack(
+                      index: mobileIndex,
+                      children: [
+                        TodayWorkspacePage(
+                          onOpenSubject: (id) =>
+                              _openSubjectFromAnywhere(id, isDesktop: false),
+                          onOpenSchedule: () => setState(() {
+                            _showQuickAiOverlay = false;
+                            _lastWorkspaceIndex = 1;
+                            _currentIndex = 1;
+                          }),
+                          onOpenAiAssistant: () =>
+                              _openAiAssistant(isDesktop: false),
+                        ),
+                        SchedulePage(
+                          onOpenSubject: (id) =>
+                              _openSubjectFromAnywhere(id, isDesktop: false),
+                          onOpenAiAssistant: () =>
+                              _openAiAssistant(isDesktop: false),
+                        ),
+                        SubjectsHubPage(
+                          onOpenAiAssistant: () =>
+                              _openAiAssistant(isDesktop: false),
+                        ),
+                        AiChatPage(
+                          gatewayOverride: widget.gatewayOverride,
+                          dbOverride: widget.dbOverride,
+                          onOpenAiSettings: () => Navigator.of(context).push(
+                            MaterialPageRoute(
+                              builder: (_) => const SettingsPage(
+                                initialTab: DesktopSettingsTab.ai,
+                              ),
+                            ),
+                          ),
+                          onOpenSubject: (id) =>
+                              _openSubjectFromAnywhere(id, isDesktop: false),
+                        ),
+                      ],
                     ),
-                    SchedulePage(
-                      onOpenSubject: (id) =>
-                          _openSubjectFromAnywhere(id, isDesktop: false),
-                      onOpenAiAssistant: () =>
-                          _openAiAssistant(isDesktop: false),
-                    ),
-                    SubjectsHubPage(
-                      onOpenAiAssistant: () =>
-                          _openAiAssistant(isDesktop: false),
-                    ),
+                    if (showQuickAiFab && !_showQuickAiOverlay)
+                      Positioned(
+                        right: 14,
+                        bottom: 14,
+                        child: _QuickAiCornerButton(
+                          onTap: () =>
+                              setState(() => _showQuickAiOverlay = true),
+                        ),
+                      ),
+                    if (showQuickAiFab && _showQuickAiOverlay)
+                      Positioned.fill(
+                        child: QuickAiCommandOverlay(
+                          contextLabel: overlayContextLabel,
+                          gatewayOverride: widget.gatewayOverride,
+                          dbOverride: widget.dbOverride,
+                          onClose: () =>
+                              setState(() => _showQuickAiOverlay = false),
+                          onJumpToFullAi: () => setState(() {
+                            _showQuickAiOverlay = false;
+                            _lastWorkspaceIndex = 3;
+                            _currentIndex = 3;
+                          }),
+                          onOpenAiSettings: () => Navigator.of(context).push(
+                            MaterialPageRoute(
+                              builder: (_) => const SettingsPage(
+                                initialTab: DesktopSettingsTab.ai,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
                   ],
                 ),
               ),
@@ -440,8 +617,11 @@ class _HomePageState extends State<HomePage> {
             ),
             child: NavigationBar(
               selectedIndex: mobileIndex,
-              onDestinationSelected: (index) =>
-                  setState(() => _currentIndex = index),
+              onDestinationSelected: (index) => setState(() {
+                _showQuickAiOverlay = false;
+                _lastWorkspaceIndex = index;
+                _currentIndex = index;
+              }),
               destinations: [
                 NavigationDestination(
                   icon: Badge(
@@ -466,11 +646,81 @@ class _HomePageState extends State<HomePage> {
                   selectedIcon: Icon(Icons.auto_stories),
                   label: '课程',
                 ),
+                const NavigationDestination(
+                  icon: Icon(Icons.auto_awesome_outlined),
+                  selectedIcon: Icon(Icons.auto_awesome),
+                  label: 'AI',
+                ),
               ],
             ),
           ),
         );
       },
+    );
+
+    if (!hasAncestorChat) {
+      final fallback = _ownedFallbackAiChat ??= AiChatProvider(
+        db: widget.dbOverride,
+        gatewayOverride: widget.gatewayOverride,
+        lazyInit: true,
+      );
+      return ChangeNotifierProvider<AiChatProvider>.value(
+        value: fallback,
+        child: shell,
+      );
+    }
+    return shell;
+  }
+}
+
+class _QuickAiCornerButton extends StatelessWidget {
+  const _QuickAiCornerButton({required this.onTap});
+
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    final wsColors = WorkspaceColors.of(context);
+    return Tooltip(
+      message: '快捷 AI 指令',
+      child: Material(
+        key: const Key('quick_ai_fab'),
+        color: wsColors.cardBg,
+        elevation: 3,
+        shadowColor: Colors.black.withValues(alpha: 0.16),
+        borderRadius: BorderRadius.circular(999),
+        child: InkWell(
+          onTap: onTap,
+          borderRadius: BorderRadius.circular(999),
+          child: Container(
+            height: 40,
+            padding: const EdgeInsets.symmetric(horizontal: 13),
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(999),
+              border: Border.all(
+                color: cs.primary.withValues(alpha: 0.35),
+                width: 0.85,
+              ),
+            ),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(Icons.auto_awesome, size: 17, color: cs.primary),
+                const SizedBox(width: 6),
+                Text(
+                  'AI',
+                  style: AppTypography.uiStyle(
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w700,
+                    color: cs.primary,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
     );
   }
 }
@@ -484,7 +734,6 @@ class _DesktopSidebar extends StatelessWidget {
     required this.onSelectSubject,
     required this.onCreateSubject,
     required this.onOpenCommandPalette,
-    required this.onOpenAiAssistant,
     required this.onOpenSettings,
     required this.onOpenSettingsTab,
   });
@@ -495,7 +744,6 @@ class _DesktopSidebar extends StatelessWidget {
   final ValueChanged<String> onSelectSubject;
   final VoidCallback onCreateSubject;
   final VoidCallback onOpenCommandPalette;
-  final VoidCallback onOpenAiAssistant;
   final VoidCallback onOpenSettings;
   final ValueChanged<DesktopSettingsTab> onOpenSettingsTab;
 
@@ -676,61 +924,6 @@ class _DesktopSidebar extends StatelessWidget {
             ),
           ),
 
-          // 全局 AI 工作台触发条（点击打开或直接将文件拖入窗口）
-          Padding(
-            padding: const EdgeInsets.fromLTRB(8, 0, 8, 6),
-            child: Material(
-              color: cs.primary.withValues(alpha: 0.08),
-              borderRadius: BorderRadius.circular(6),
-              child: InkWell(
-                borderRadius: BorderRadius.circular(6),
-                onTap: onOpenAiAssistant,
-                child: Container(
-                  height: 30,
-                  padding: const EdgeInsets.symmetric(horizontal: 8),
-                  decoration: BoxDecoration(
-                    borderRadius: BorderRadius.circular(6),
-                    border: Border.all(
-                      color: cs.primary.withValues(alpha: 0.24),
-                      width: 0.75,
-                    ),
-                  ),
-                  child: Row(
-                    children: [
-                      Icon(
-                        Icons.auto_awesome,
-                        size: 13.5,
-                        color: cs.primary,
-                      ),
-                      const SizedBox(width: 6),
-                      Expanded(
-                        child: Text(
-                          'AI 助手 · 拖入文档',
-                          style: TextStyle(
-                            fontSize: 12,
-                            fontWeight: FontWeight.w600,
-                            color: cs.primary,
-                          ),
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                        ),
-                      ),
-                      Text(
-                        'Ctrl J',
-                        style: TextStyle(
-                          fontSize: 10,
-                          fontWeight: FontWeight.w600,
-                          color: cs.primary.withValues(alpha: 0.72),
-                          fontFeatures: tabularFigureFeatures,
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-            ),
-          ),
-
           // 主视图导航
           Padding(
             padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
@@ -766,6 +959,14 @@ class _DesktopSidebar extends StatelessWidget {
                     workspace.selectSubject(null);
                     onSelectTab(2);
                   },
+                ),
+                const SizedBox(height: 1),
+                _SidebarNavItem(
+                  icon: Icons.auto_awesome_outlined,
+                  selectedIcon: Icons.auto_awesome,
+                  label: 'AI 助手',
+                  selected: currentIndex == 3,
+                  onTap: () => onSelectTab(3),
                 ),
               ],
             ),
@@ -923,7 +1124,7 @@ class _DesktopSidebar extends StatelessWidget {
                   icon: Icons.settings_outlined,
                   selectedIcon: Icons.settings,
                   label: '设置',
-                  selected: currentIndex == 3,
+                  selected: currentIndex == 4,
                   onTap: onOpenSettings,
                 ),
                 const SizedBox(height: 6),

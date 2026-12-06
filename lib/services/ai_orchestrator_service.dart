@@ -8,6 +8,7 @@ import '../models/ai/ai_action_plan.dart';
 import '../models/course.dart';
 import '../models/time_slot.dart';
 import '../models/workspace/workspace_models.dart';
+import '../providers/workspace_provider.dart';
 import '../utils/constants.dart';
 import 'ai_gateway_service.dart';
 import 'ai_quiz_generator.dart';
@@ -49,6 +50,7 @@ class AiContextSnapshot {
     required this.courses,
     required this.pendingTasks,
     required this.now,
+    this.subjectSummaries = const [],
   });
 
   final String semesterId;
@@ -59,6 +61,7 @@ class AiContextSnapshot {
   final List<Course> courses;
   final List<TaskEvent> pendingTasks;
   final DateTime now;
+  final List<SubjectSummary> subjectSummaries;
 
   int get maxPeriod => timeSlots.isNotEmpty ? timeSlots.last.period : 12;
 }
@@ -85,10 +88,18 @@ class AiOrchestratorService {
 2. 优先复用上下文中「当前学期已有课程」的名称（如用户说“高数”且已有“高等数学”，请填写“高等数学”）。
 3. 严禁凭空编造未在材料中出现的日期或节次；若大纲给出“第X周周Y”，请直接填入 relativeWeek (1-25) 与 relativeWeekday (1-7)，客户端会结合学期开学日期精确换算。
 4. 若用户请求“调课”（例如把第9周周三1-2节调到教二305），在 scheduleSlots 中设 action="reschedule"，并尽量填写 originalDay、originalStartPeriod、moveWeeks。
-5. 输出 JSON Schema：
+5. 自然对话与可视化展示要求（务必遵守）：
+   - 若用户只是**咨询/查询**（例如「最近十天有什么 DDL」「我周三有哪些课」「对比各科错题数量」），不需要新建或修改任何数据，请将 subjects、scheduleSlots、taskEvents、courseNotes、quizTopics、quizQuestions 全部留空 []，并在 reply 字段中直接用清晰自然的 Markdown 回复，同时按需在 reply 中嵌入 ` ```ui ` 声明式可视化块（JSON 字符串内换行请正确转义为 \n）：
+     * 展示未完成 DDL / 考试列表时：先给 1 句简短总结，紧接着嵌入 ` ```ui\n{"type":"task_list","title":"未来 10 天待办","taskIds":["任务id1","任务id2"]}\n``` `（优先填上下文中真实的 task id，客户端会自动渲成带倒计时与可勾选复选框的实景待办卡片，切勿把多条待办挤成一段长文字）。
+     * 展示课表安排时：嵌入 ` ```ui\n{"type":"schedule_list","title":"今日/本周课程","scope":"today"}\n``` `（或 `"day": 3`）。
+     * 展示数量对比、占比或趋势时：嵌入 ` ```ui\n{"type":"chart","chartType":"bar","title":"...","unit":"道","data":[{"label":"课程A","value":4}]}\n``` `（chartType 支持 bar / line / donut）。
+     * 展示概览指标、进度或复习路线图时：可使用 `stats` / `progress` / `timeline` 块。
+   - 若用户确实需要**创建/整理/写入**内容（如出题、整理速记、安排待办、导入课表），请在 reply 字段写一段简洁自然的中文说明（例如「以下是依据你最近的错题本为你整理的复盘速记与变式题，请审阅：」），并在下方对应数组填充结构化内容。
+6. 输出 JSON Schema：
 {
   "workflowKind": "syllabus_init | notice_schedule_ddl | notes_to_quiz | timetable_import | wrong_quiz_review | general",
-  "summary": "一句话总结本次提取了哪些内容",
+  "reply": "面向用户的自然中文 Markdown 回复（纯问答时直接排版作答；含写入项时作简洁引导说明）",
+  "summary": "简短的一句话摘要（供操作历史与撤销记录展示）",
   "suggestNewSemester": false,
   "suggestedSemesterName": "",
   "subjects": [
@@ -185,15 +196,19 @@ class AiOrchestratorService {
       attachments: usableAttachments,
     );
 
-    // WF-5 错题复盘：仅在允许附带学习上下文时才从 SQLite 拉取相关科目的真实错题（P1-20）
-    String wrongQuizDigest = '';
+    // WF-5 错题复盘：仅在允许附带学习上下文时才从 SQLite 拉取相关科目的真实错题（P1-20），
+    // 同时保留分科目错题摘要映射，防止 Step B 跨科目错题混装并误标为同一门课程。
+    var wrongQuizDigest = '';
+    var wrongQuizBySubject = <String, ({String name, String digest})>{};
     if (inferredKind == AiWorkflowKind.wrongQuizReview &&
         request.includeWorkspaceContext) {
       onStageChanged?.call('正在查询本地错题本…');
-      wrongQuizDigest = await _buildWrongQuizDigest(
+      final digestResult = await _buildWrongQuizDigest(
         prompt: cleanedPrompt,
         subjects: context.subjects,
       );
+      wrongQuizDigest = digestResult.combined;
+      wrongQuizBySubject = digestResult.bySubject;
       _checkCancelled(cancelToken);
     }
 
@@ -224,20 +239,25 @@ class AiOrchestratorService {
     }
     final cappedImages = images.take(3).toList();
 
-    final rawPlannerOutput = await gateway.complete(
+    final firstResult = await _invokeGateway(
       systemPrompt: _plannerSystemPrompt,
       userPrompt: userPrompt,
-      imageBytes: cappedImages.isNotEmpty ? cappedImages.first.bytes : null,
-      imageMimeType: cappedImages.isNotEmpty
-          ? cappedImages.first.mimeType
-          : null,
-      extraImages: cappedImages.length > 1 ? cappedImages.sublist(1) : null,
+      images: cappedImages,
+      responseFormat: AiResponseFormat.jsonObject,
+      maxTokens: 8192,
+      temperature: 0.2,
       cancelToken: cancelToken,
       onDelta: onStreamDelta,
     );
     _checkCancelled(cancelToken);
 
-    final decoded = _decodePlannerJson(rawPlannerOutput);
+    final decoded = await _decodeOrRecoverPlannerJson(
+      firstResult: firstResult,
+      userPrompt: userPrompt,
+      images: cappedImages,
+      cancelToken: cancelToken,
+      onStageChanged: onStageChanged,
+    );
     final workflowKind = decoded['workflowKind'] is String
         ? AiWorkflowKind.fromValue(decoded['workflowKind'] as String)
         : inferredKind;
@@ -256,27 +276,37 @@ class AiOrchestratorService {
             workflowKind == AiWorkflowKind.wrongQuizReview);
 
     if (shouldRunStepB) {
-      final materialForQuiz = _composeQuizMaterial(
-        usableAttachments: usableAttachments,
-        wrongQuizDigest: wrongQuizDigest,
-        courseNotesRaw: _extractRawList(decoded['courseNotes']),
-        prompt: cleanedPrompt,
+      final courseNotesRaw = _extractRawList(decoded['courseNotes']);
+      final subjectGroups = _buildStepBSubjectGroups(
+        decoded: decoded,
+        quizTopics: quizTopics,
+        wrongQuizBySubject: wrongQuizBySubject,
+        fallbackPrompt: cleanedPrompt,
+        totalQuizBudget: request.quizCount.clamp(2, 15),
       );
-      if (materialForQuiz.length >= 15) {
-        onStageChanged?.call('正在按章节生成测验题库…');
-        final primarySubjectName = _pickPrimarySubjectName(
-          decoded: decoded,
-          quizTopics: quizTopics,
-          fallbackPrompt: cleanedPrompt,
+      final firstDocName = usableAttachments.isNotEmpty
+          ? usableAttachments.first.name
+          : null;
+
+      for (var idx = 0; idx < subjectGroups.length; idx++) {
+        _checkCancelled(cancelToken);
+        final group = subjectGroups[idx];
+        final subjectMaterial = _composeSubjectScopedQuizMaterial(
+          subjectName: group.subjectName,
+          normKey: group.normKey,
+          isMultiSubject: subjectGroups.length > 1,
+          usableAttachments: usableAttachments,
+          wrongQuizBySubject: wrongQuizBySubject,
+          courseNotesRaw: courseNotesRaw,
+          prompt: cleanedPrompt,
         );
-        final chapterHint = quizTopics
-            .whereType<Map>()
+        final chapterHint = group.topics
             .map((t) => (t['chapter'] ?? '').toString().trim())
             .where((c) => c.isNotEmpty)
+            .toSet()
             .take(3)
             .join(' / ');
-        final topicGuide = quizTopics
-            .whereType<Map>()
+        final topicGuide = group.topics
             .map((t) {
               final ch = (t['chapter'] ?? '').toString().trim();
               final focus = (t['focus'] ?? '').toString().trim();
@@ -285,26 +315,34 @@ class AiOrchestratorService {
             .where((s) => s.length > 6)
             .join('\n');
 
-        final combinedSource = topicGuide.isEmpty
-            ? materialForQuiz
-            : '重点出题章节方向：\n$topicGuide\n\n原始学习材料：\n$materialForQuiz';
+        final combinedSourceParts = <String>[
+          if (subjectGroups.length > 1)
+            '【严格科目限定】本次仅针对课程「${group.subjectName}」出题，严禁混入其他学科的知识点或题目。',
+          if (topicGuide.isNotEmpty) '重点出题章节方向：\n$topicGuide',
+          if (subjectMaterial.isNotEmpty) '本科目学习材料：\n$subjectMaterial',
+        ];
+        final combinedSource = combinedSourceParts.join('\n\n').trim();
+        if (combinedSource.length < 15) continue;
+
+        onStageChanged?.call(
+          subjectGroups.length > 1
+              ? '正在为「${group.subjectName}」生成测验题库（${idx + 1}/${subjectGroups.length}）…'
+              : '正在按章节生成测验题库…',
+        );
 
         try {
           final generated = await AiQuizGenerator.generateFromMarkdown(
             gateway: gateway,
             subjectId: '__pending__',
-            subjectName: primarySubjectName,
+            subjectName: group.subjectName,
             markdownSource: combinedSource,
-            count: request.quizCount.clamp(2, 15),
+            count: group.count,
             chapterHint: chapterHint.isEmpty ? '核心考点' : chapterHint,
             cancelToken: cancelToken,
           );
-          final firstDocName = usableAttachments.isNotEmpty
-              ? usableAttachments.first.name
-              : null;
           for (final q in generated) {
             stepBQuestions.add((
-              subjectName: primarySubjectName,
+              subjectName: group.subjectName,
               sourceFile: firstDocName,
               question: q,
             ));
@@ -312,7 +350,7 @@ class AiOrchestratorService {
         } on AiCancelledException {
           rethrow;
         } catch (_) {
-          // 出题阶段失败不阻塞 Step A 已成功提取的大纲/笔记/DDL
+          // 单个科目出题阶段失败不阻塞 Step A 或其他科目已成功提取的内容
         }
       }
     }
@@ -364,7 +402,8 @@ class AiOrchestratorService {
 
   int cleanedLength(String s) => s.trim().length;
 
-  Future<String> _buildWrongQuizDigest({
+  Future<({String combined, Map<String, ({String name, String digest})> bySubject})>
+  _buildWrongQuizDigest({
     required String prompt,
     required List<Subject> subjects,
   }) async {
@@ -393,6 +432,7 @@ class AiOrchestratorService {
 
     final querySubjects = targeted.isNotEmpty ? targeted : subjects;
     final buf = StringBuffer();
+    final bySubject = <String, ({String name, String digest})>{};
     var totalWrong = 0;
 
     for (final subj in querySubjects) {
@@ -401,22 +441,31 @@ class AiOrchestratorService {
         wrongOnly: true,
       );
       if (wrongList.isEmpty) continue;
-      buf.writeln('### 课程：${subj.name}（错题 ${wrongList.length} 道）');
+      final subBuf = StringBuffer()
+        ..writeln('### 课程：${subj.name}（错题 ${wrongList.length} 道）');
       for (final q in wrongList.take(12)) {
         totalWrong++;
-        buf.writeln('- [${q.chapter}] ${q.stem}');
-        buf.writeln('  正确答案：${q.answer}');
+        subBuf.writeln('- [${q.chapter}] ${q.stem}');
+        subBuf.writeln('  正确答案：${q.answer}');
         if (q.explanation.isNotEmpty) {
-          buf.writeln('  解析：${q.explanation}');
+          subBuf.writeln('  解析：${q.explanation}');
         }
       }
+      final subText = subBuf.toString().trim();
+      final normKey = AiTargetResolver.normalizeName(subj.name);
+      final key = normKey.isEmpty ? subj.name.trim() : normKey;
+      bySubject[key] = (name: subj.name, digest: subText);
+      buf.writeln(subText);
       buf.writeln();
     }
 
     if (totalWrong == 0) {
-      return '（当前学期所选科目暂无错题记录，请结合用户指令给出复习建议与巩固计划）';
+      return (
+        combined: '（当前学期所选科目暂无错题记录，请结合用户指令给出复习建议与巩固计划）',
+        bySubject: const <String, ({String name, String digest})>{},
+      );
     }
-    return buf.toString().trim();
+    return (combined: buf.toString().trim(), bySubject: bySubject);
   }
 
   String _buildPlannerUserPrompt({
@@ -458,10 +507,24 @@ class AiOrchestratorService {
       }
 
       if (context.pendingTasks.isNotEmpty) {
-        buf.writeln('- 近期已有未完成 DDL/考试（避免重复生成）：');
-        for (final t in context.pendingTasks.take(10)) {
+        final subjNameById = {for (final s in context.subjects) s.id: s.name};
+        buf.writeln('- 近期已有未完成 DDL/考试（附真实 id，可直接用于 task_list 展示或避免重复生成）：');
+        for (final t in context.pendingTasks.take(20)) {
+          final sName = subjNameById[t.subjectId];
+          final loc = t.location.trim().isNotEmpty ? ' @${t.location.trim()}' : '';
           buf.writeln(
-            '  * ${t.title} (${DateFormat('yyyy-MM-dd HH:mm').format(t.dueAt)})',
+            '  * [id=${t.id}] [${t.kind == TaskEventKind.exam ? '考试' : 'DDL'}] '
+            '${t.title} (${DateFormat('yyyy-MM-dd HH:mm').format(t.dueAt)})'
+            '${sName != null ? ' · $sName' : ''}$loc',
+          );
+        }
+      }
+
+      if (context.subjectSummaries.isNotEmpty) {
+        buf.writeln('- 各科学习统计（可直接用于 chart / stats / progress 可视化）：');
+        for (final s in context.subjectSummaries.take(20)) {
+          buf.writeln(
+            '  * ${s.subject.name}：排课 ${s.slotCount} 节、待办 ${s.pendingTaskCount} 条、速记 ${s.noteCount} 篇、题库 ${s.quizCount} 道（错题 ${s.wrongQuizCount} 道）',
           );
         }
       }
@@ -476,8 +539,15 @@ class AiOrchestratorService {
       ..writeln('## 任务意图提示')
       ..writeln('- 推断工作流：${inferredKind.value}（${inferredKind.label}）')
       ..writeln(
-        '- 是否需要出题：${request.generateQuizzes ? '是（建议输出 quizTopics 或约 ${request.quizCount} 道 quizQuestions）' : '否（本次跳过出题）'}',
+        request.generateQuizzes
+            ? '- 是否需要出题：是（请仅输出精简的 quizTopics 指定出题章节与考点，将 quizQuestions 留空 []，客户端会在下一步专项出题；切勿在规划 JSON 中堆砌大段题干以防超长截断）'
+            : '- 是否需要出题：否（本次跳过出题，quizTopics 与 quizQuestions 均留空 []）',
       );
+    if (inferredKind == AiWorkflowKind.wrongQuizReview) {
+      buf.writeln(
+        '- 错题复盘输出规范：courseNotes 中的 markdown 保持条理精炼（无需嵌套冗余代码块），优先通过 taskEvents 安排具体复盘时段，并${request.generateQuizzes ? '输出 quizTopics 供专项生成变式练习题' : '无需生成练习题'}。',
+      );
+    }
 
     if (request.prompt.trim().isNotEmpty) {
       buf
@@ -516,16 +586,168 @@ class AiOrchestratorService {
     return buf.toString();
   }
 
+  static const String _repairSystemPrompt = '''
+你是严格的 JSON 修复与压缩引擎。用户会提供原始规划需求以及上一次模型输出（可能被截断、混杂多余文本、或 JSON 语法有误）。
+请直接输出一个合法、完整、紧凑的 JSON 对象，严格匹配原规划 Schema（workflowKind、reply、summary、subjects、scheduleSlots、taskEvents、courseNotes、quizTopics、quizQuestions）。
+硬性规则：
+1. 必须直接以 `{` 开头、`}` 结尾，严禁输出任何 Markdown 代码块围栏或解释文字。
+2. 所有字符串内部的双引号、换行、反斜杠必须正确转义；严禁使用 ``` 代码块围栏。
+3. 精简 courseNotes[].markdown 与非关键文本长度，优先保留全部 subjects、scheduleSlots、taskEvents、quizTopics，将 quizQuestions 保持为空数组 [] 以防止再次超长截断。
+''';
+
+  Future<AiCompletionResult> _invokeGateway({
+    required String systemPrompt,
+    required String userPrompt,
+    required List<AiImagePayload> images,
+    AiResponseFormat responseFormat = AiResponseFormat.jsonObject,
+    int? maxTokens = 8192,
+    double temperature = 0.2,
+    AiCancelToken? cancelToken,
+    ValueChanged<String>? onDelta,
+  }) async {
+    final gw = gateway;
+    if (gw is RichAiGateway) {
+      return gw.completeRich(
+        systemPrompt: systemPrompt,
+        userPrompt: userPrompt,
+        images: images,
+        responseFormat: responseFormat,
+        maxTokens: maxTokens,
+        temperature: temperature,
+        cancelToken: cancelToken,
+        onDelta: onDelta,
+      );
+    }
+    final content = await gw.complete(
+      systemPrompt: systemPrompt,
+      userPrompt: userPrompt,
+      imageBytes: images.isNotEmpty ? images.first.bytes : null,
+      imageMimeType: images.isNotEmpty ? images.first.mimeType : null,
+      extraImages: images.length > 1 ? images.sublist(1) : null,
+      cancelToken: cancelToken,
+      onDelta: onDelta,
+    );
+    return AiCompletionResult(content: content);
+  }
+
+  Future<Map<String, dynamic>> _decodeOrRecoverPlannerJson({
+    required AiCompletionResult firstResult,
+    required String userPrompt,
+    required List<AiImagePayload> images,
+    AiCancelToken? cancelToken,
+    ValueChanged<String>? onStageChanged,
+  }) async {
+    final wasLengthTruncated = firstResult.finishReason == 'length';
+    if (!wasLengthTruncated) {
+      try {
+        return _decodePlannerJson(firstResult.content);
+      } on AiGatewayException {
+        // 进入一次严格 JSON 自动修复重试
+      }
+    }
+
+    onStageChanged?.call('正在修复并校验 AI 规划结构…');
+    final repairPrompt = _buildRepairUserPrompt(
+      originalUserPrompt: userPrompt,
+      brokenOutput: firstResult.content,
+      wasTruncated: wasLengthTruncated,
+    );
+    final repairedResult = await _invokeGateway(
+      systemPrompt: _repairSystemPrompt,
+      userPrompt: repairPrompt,
+      images: firstResult.content.trim().length < 50 ? images : const [],
+      responseFormat: AiResponseFormat.jsonObject,
+      maxTokens: 8192,
+      temperature: 0,
+      cancelToken: cancelToken,
+      onDelta: null,
+    );
+    _checkCancelled(cancelToken);
+
+    if (repairedResult.finishReason == 'length') {
+      throw AiGatewayException(
+        '模型输出超出长度上限被截断，请减少附件或分批分析后重试',
+        technicalDetail: _buildTechnicalDetail(repairedResult),
+      );
+    }
+
+    try {
+      return _decodePlannerJson(repairedResult.content);
+    } on AiGatewayException catch (e) {
+      if (wasLengthTruncated) {
+        throw AiGatewayException(
+          '模型输出超出长度上限被截断，请减少附件或分批分析后重试',
+          technicalDetail:
+              e.technicalDetail ?? _buildTechnicalDetail(repairedResult),
+        );
+      }
+      throw AiGatewayException(
+        e.message,
+        technicalDetail:
+            e.technicalDetail ?? _buildTechnicalDetail(repairedResult),
+      );
+    }
+  }
+
+  String _buildRepairUserPrompt({
+    required String originalUserPrompt,
+    required String brokenOutput,
+    required bool wasTruncated,
+  }) {
+    final truncatedSource = originalUserPrompt.length > 6000
+        ? '${originalUserPrompt.substring(0, 6000)}\n...（上下文已精简）'
+        : originalUserPrompt;
+    final brokenSlice = brokenOutput.trim().length > 4000
+        ? brokenOutput.trim().substring(0, 4000)
+        : brokenOutput.trim();
+    return '''
+上次输出原因：${wasTruncated ? '输出因达到长度上限被截断 (finish_reason=length)' : '输出不是合法 JSON 对象'}。
+请根据原始请求与残缺输出，重新生成一份精简、完整且严格合法的 JSON（courseNotes 正文保持简洁且不要包含 ``` 代码块，quizQuestions 留空 [] 仅保留 quizTopics）。
+
+## 原始请求摘要
+$truncatedSource
+
+## 上次无效/截断输出
+$brokenSlice
+''';
+  }
+
+  String? _buildTechnicalDetail(AiCompletionResult result) {
+    final reason = result.finishReason != null
+        ? 'finish_reason=${result.finishReason}; '
+        : '';
+    final snippet = _sanitizeSnippet(result.content);
+    if (reason.isEmpty && snippet == null) return null;
+    return '$reason${snippet ?? ''}'.trim();
+  }
+
+  String? _sanitizeSnippet(String raw, {String? error}) {
+    final compact = raw.replaceAll(RegExp(r'\s+'), ' ').trim();
+    final clipped = compact.length > 360
+        ? '${compact.substring(0, 360)}…'
+        : compact;
+    if (error != null && error.isNotEmpty) {
+      return clipped.isEmpty ? 'error=$error' : 'error=$error | raw=$clipped';
+    }
+    return clipped.isEmpty ? null : 'raw=$clipped';
+  }
+
   Map<String, dynamic> _decodePlannerJson(String raw) {
     final extracted = UnifiedAiGateway.extractJsonPayload(raw);
     dynamic decoded;
     try {
       decoded = jsonDecode(extracted);
-    } on FormatException {
-      throw const AiGatewayException('AI 规划响应不是有效 JSON，请点击「重试」或精简输入');
+    } on FormatException catch (e) {
+      throw AiGatewayException(
+        'AI 规划响应不是有效 JSON，请点击「重试」或精简输入',
+        technicalDetail: _sanitizeSnippet(raw, error: e.message),
+      );
     }
     if (decoded is! Map) {
-      throw const AiGatewayException('AI 规划响应格式异常（根节点必须为 JSON 对象）');
+      throw AiGatewayException(
+        'AI 规划响应格式异常（根节点必须为 JSON 对象）',
+        technicalDetail: _sanitizeSnippet(raw),
+      );
     }
     return Map<String, dynamic>.from(decoded);
   }
@@ -776,10 +998,11 @@ class AiOrchestratorService {
       final markdown = (raw['markdown'] ?? '').toString().trim();
       if (title.isEmpty && markdown.isEmpty) continue;
       final subjName = (raw['subjectName'] ?? '').toString().trim();
+      final fallbackNoteSubject = resolutionByKey.length == 1
+          ? resolutionByKey.values.first.proposedName
+          : '学习速记';
       final res = ensureResolution(
-        subjName.isNotEmpty
-            ? subjName
-            : (resolutionByKey.values.firstOrNull?.proposedName ?? '学习速记'),
+        subjName.isNotEmpty ? subjName : fallbackNoteSubject,
       );
       if (res.createNew && !seenSubjectKeys.contains(res.key)) {
         seenSubjectKeys.add(res.key);
@@ -820,10 +1043,11 @@ class AiOrchestratorService {
     for (final raw in _extractRawList(decoded['quizQuestions'])) {
       if (raw is! Map) continue;
       final subjName = (raw['subjectName'] ?? '').toString().trim();
+      final fallbackQuizSubject = resolutionByKey.length == 1
+          ? resolutionByKey.values.first.proposedName
+          : '综合练习';
       final res = ensureResolution(
-        subjName.isNotEmpty
-            ? subjName
-            : (resolutionByKey.values.firstOrNull?.proposedName ?? '综合练习'),
+        subjName.isNotEmpty ? subjName : fallbackQuizSubject,
       );
       if (res.createNew && !seenSubjectKeys.contains(res.key)) {
         seenSubjectKeys.add(res.key);
@@ -908,7 +1132,8 @@ class AiOrchestratorService {
       workflowKind: workflowKind,
       summary: (decoded['summary'] ?? '').toString().trim().isNotEmpty
           ? (decoded['summary'] as String).trim()
-          : '已解析出待确认操作，请检查归属与勾选状态后应用',
+          : '已整理待确认内容，请审阅后写入工作台',
+      reply: (decoded['reply'] ?? '').toString().trim(),
       activeSemesterId: context.semesterId,
       activeSemesterName: context.semesterName,
       targetSemesterMode: suggestNewSemester
@@ -1002,25 +1227,224 @@ class AiOrchestratorService {
     return (23, 59);
   }
 
-  String _composeQuizMaterial({
+  List<
+    ({
+      String subjectName,
+      String normKey,
+      List<Map<String, dynamic>> topics,
+      int count,
+    })
+  >
+  _buildStepBSubjectGroups({
+    required Map<String, dynamic> decoded,
+    required List<dynamic> quizTopics,
+    required Map<String, ({String name, String digest})> wrongQuizBySubject,
+    required String fallbackPrompt,
+    required int totalQuizBudget,
+  }) {
+    final groupedTopics = <String, List<Map<String, dynamic>>>{};
+    final displayNameByKey = <String, String>{};
+    final requestedWeightByKey = <String, int>{};
+    final orderedKeys = <String>[];
+
+    String resolveGroupKey(String rawSubject) {
+      final norm = AiTargetResolver.normalizeName(rawSubject);
+      final candidate = norm.isEmpty ? rawSubject.trim() : norm;
+      for (final existingKey in orderedKeys) {
+        final existingName = displayNameByKey[existingKey]!;
+        if (existingKey == candidate ||
+            AiTargetResolver.computeSubjectSimilarity(rawSubject, existingName) >=
+                0.82) {
+          return existingKey;
+        }
+      }
+      return candidate;
+    }
+
+    for (final raw in quizTopics) {
+      if (raw is! Map) continue;
+      final map = Map<String, dynamic>.from(raw);
+      final subj = (map['subjectName'] ?? '').toString().trim();
+      if (subj.isEmpty) continue;
+      final key = resolveGroupKey(subj);
+      if (!groupedTopics.containsKey(key)) {
+        orderedKeys.add(key);
+        displayNameByKey[key] = subj;
+        groupedTopics[key] = <Map<String, dynamic>>[];
+        requestedWeightByKey[key] = 0;
+      }
+      groupedTopics[key]!.add(map);
+      final topicCount = _readNullableInt(map['count']) ?? 2;
+      requestedWeightByKey[key] =
+          requestedWeightByKey[key]! + topicCount.clamp(1, 10);
+    }
+
+    // 若 Step A 输出的科目名均未命中任何真实错题科目（例如笼统写了“全科错题”），且本地查到了真实错题科目，
+    // 优先按真实错题科目拆组，避免跨科混题或错题摘要无法匹配。
+    if (wrongQuizBySubject.isNotEmpty && orderedKeys.isNotEmpty) {
+      final hasAnyRealSubjectMatch = orderedKeys.any(
+        (k) => wrongQuizBySubject.entries.any(
+          (e) =>
+              e.key == k ||
+              _subjectNameMatchesGroup(
+                candidateName: e.value.name,
+                groupSubjectName: displayNameByKey[k]!,
+                groupNormKey: k,
+              ),
+        ),
+      );
+      if (!hasAnyRealSubjectMatch) {
+        orderedKeys.clear();
+        displayNameByKey.clear();
+        groupedTopics.clear();
+        requestedWeightByKey.clear();
+      }
+    }
+
+    // 若 Step A 未拆分出带科目名的 quizTopics，但本地查到了多科错题，则直接按真实错题科目拆组
+    if (orderedKeys.isEmpty && wrongQuizBySubject.isNotEmpty) {
+      for (final entry in wrongQuizBySubject.entries) {
+        orderedKeys.add(entry.key);
+        displayNameByKey[entry.key] = entry.value.name;
+        groupedTopics[entry.key] = const [];
+        requestedWeightByKey[entry.key] = 2;
+      }
+    }
+
+    // 兜底单科场景（如单份大纲/课件未填 quizTopics.subjectName）
+    if (orderedKeys.isEmpty) {
+      final primary = _pickPrimarySubjectName(
+        decoded: decoded,
+        quizTopics: quizTopics,
+        fallbackPrompt: fallbackPrompt,
+      );
+      final norm = AiTargetResolver.normalizeName(primary);
+      final key = norm.isEmpty ? primary : norm;
+      orderedKeys.add(key);
+      displayNameByKey[key] = primary;
+      groupedTopics[key] = quizTopics
+          .whereType<Map>()
+          .map((e) => Map<String, dynamic>.from(e))
+          .toList();
+      requestedWeightByKey[key] = totalQuizBudget;
+    }
+
+    // 按总题量预算均衡分配给各科目（最多不超过 totalQuizBudget 个科目，每科至少 1 题）
+    final cappedKeys = orderedKeys.take(totalQuizBudget).toList();
+    if (cappedKeys.length == 1) {
+      final k = cappedKeys.first;
+      return [
+        (
+          subjectName: displayNameByKey[k]!,
+          normKey: k,
+          topics: groupedTopics[k]!,
+          count: totalQuizBudget,
+        ),
+      ];
+    }
+
+    final totalWeight = cappedKeys.fold<int>(
+      0,
+      (sum, k) => sum + (requestedWeightByKey[k] ?? 1),
+    );
+    final counts = <String, int>{
+      for (final k in cappedKeys) k: 1,
+    };
+    var remaining = totalQuizBudget - cappedKeys.length;
+    if (remaining > 0 && totalWeight > 0) {
+      final remainders = <({String key, double frac})>[];
+      for (final k in cappedKeys) {
+        final share = remaining * (requestedWeightByKey[k] ?? 1) / totalWeight;
+        final whole = share.floor();
+        counts[k] = counts[k]! + whole;
+        remainders.add((key: k, frac: share - whole));
+      }
+      var assigned = counts.values.fold<int>(0, (a, b) => a + b);
+      remainders.sort((a, b) => b.frac.compareTo(a.frac));
+      var rIdx = 0;
+      while (assigned < totalQuizBudget && remainders.isNotEmpty) {
+        final k = remainders[rIdx % remainders.length].key;
+        counts[k] = counts[k]! + 1;
+        assigned++;
+        rIdx++;
+      }
+    }
+
+    return [
+      for (final k in cappedKeys)
+        (
+          subjectName: displayNameByKey[k]!,
+          normKey: k,
+          topics: groupedTopics[k]!,
+          count: counts[k]!,
+        ),
+    ];
+  }
+
+  bool _subjectNameMatchesGroup({
+    required String candidateName,
+    required String groupSubjectName,
+    required String groupNormKey,
+  }) {
+    final trimmed = candidateName.trim();
+    if (trimmed.isEmpty) return false;
+    final candNorm = AiTargetResolver.normalizeName(trimmed);
+    if (candNorm.isNotEmpty && candNorm == groupNormKey) return true;
+    return AiTargetResolver.computeSubjectSimilarity(
+          trimmed,
+          groupSubjectName,
+        ) >=
+        0.75;
+  }
+
+  String _composeSubjectScopedQuizMaterial({
+    required String subjectName,
+    required String normKey,
+    required bool isMultiSubject,
     required List<AiAttachment> usableAttachments,
-    required String wrongQuizDigest,
+    required Map<String, ({String name, String digest})> wrongQuizBySubject,
     required List<dynamic> courseNotesRaw,
     required String prompt,
   }) {
     final parts = <String>[];
-    if (wrongQuizDigest.isNotEmpty) parts.add(wrongQuizDigest);
+
+    // 1. 仅附带当前科目的错题摘要，严禁混入其他科目的错题
+    for (final entry in wrongQuizBySubject.entries) {
+      if (entry.key == normKey ||
+          _subjectNameMatchesGroup(
+            candidateName: entry.value.name,
+            groupSubjectName: subjectName,
+            groupNormKey: normKey,
+          )) {
+        parts.add(entry.value.digest);
+      }
+    }
+
+    // 2. 仅附带归属于当前科目的速记笔记（单科场景下允许匿名笔记兜底）
+    for (final n in courseNotesRaw) {
+      if (n is! Map) continue;
+      final md = (n['markdown'] ?? '').toString().trim();
+      if (md.isEmpty) continue;
+      final noteSubj = (n['subjectName'] ?? '').toString().trim();
+      final matched =
+          (noteSubj.isEmpty && !isMultiSubject) ||
+          _subjectNameMatchesGroup(
+            candidateName: noteSubj,
+            groupSubjectName: subjectName,
+            groupNormKey: normKey,
+          );
+      if (matched) {
+        parts.add(md);
+      }
+    }
+
+    // 3. 附件材料
     for (final att in usableAttachments) {
       if (att.extractedText.trim().isNotEmpty) {
         parts.add('【${att.name}】\n${att.extractedText.trim()}');
       }
     }
-    for (final n in courseNotesRaw) {
-      if (n is Map) {
-        final md = (n['markdown'] ?? '').toString().trim();
-        if (md.isNotEmpty) parts.add(md);
-      }
-    }
+
     if (parts.isEmpty && prompt.isNotEmpty) {
       parts.add(prompt);
     }
