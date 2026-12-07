@@ -1,29 +1,30 @@
 # 简课表 V3 路线图
 
-> 当前版本：`v3.0.0-alpha.1`
-> 当前阶段：Windows V3 便携预览版验证 + 后端与 CI 稳定
+> 当前版本：`v3.0.0-alpha.2`
+> 当前阶段：Windows V3 桌面完整能力收口 + 后端服务器随时可上线
 > Android V3：暂缓，待 Windows 与后端统一收口后恢复
 
 ## 1. 当前状态
 
-`v3.0.0-alpha.1` Windows x64 便携预览版已通过 GitHub Pre-release 发布，可直接下载解压运行。
+`v3.0.0-alpha.2` 已完成 Windows 桌面端全栈功能闭环与服务器部署就绪。
 
 已落地能力：
 
-- Windows V3 桌面工作台、命令面板、拖放、DPAPI 凭证保护；
-- Windows 原生 C++ 健壮性修复与 MSVC CFG 加固；
-- SQLite Schema v5 安全 upsert，移除父表 `INSERT OR REPLACE` 级联删除风险；
-- V3 全量备份与自动恢复点；
-- AI 预览、单事务提交、版本保护撤销；
-- 客户端接入 `sync_push_batch` 条件 LWW；
-- `(updated_at, id)` 键集分页；
-- 账号、项目、会话和游标隔离；
-- 凭证 fail-closed，不再静默回退明文；
+- Windows V3 桌面工作台、命令面板（`Ctrl+K` 支持课程/DDL/笔记正文/全学期题库直达）、拖放、剪贴板识图、DPAPI 凭证保护；
+- Windows 原生 C++ 系统托盘、关闭最小化到托盘、原生桌面本地提醒（课前 + DDL/考试调度与设置页可观测预览）与 MSVC CFG 加固；
+- 纯 Dart 轻量 Agent Harness：独立 AI 对话页 + 悬浮快问面板、5 个原生工具（查课/DDL/学习数据/预览写入/单科隔离出题）、声明式卡片与图表（Generative UI）、SQLite v7 Append-Only 账本与 KV-Cache 友好派生窗口、自动/手动 `/compact` 压缩；
+- 题库支持 JSON 与 TSV 制表符自动识别批量导入；
+- SQLite Schema v7 安全 upsert（8 张云同步业务表契约零破坏）；
+- V3 全量备份、自动恢复点管理 UI 与同步冲突恢复 UI；
+- Windows 便携包与 Inno Setup 6 安装向导一键打包脚本（`tools/package_windows.ps1`）；
+- AI 预览、单事务提交、版本保护撤销与冲突跳过提示；
+- 客户端接入 `sync_push_batch` 条件 LWW 与 `(updated_at, id)` 键集分页；
+- 账号、项目、会话和游标隔离，凭证 fail-closed；
 - 文档、ZIP、XML、PDF、图片和 WakeUp 资源边界；
 - AI 发送前隐私告知、首次授权确认、上下文精简开关和授权重置；
-- Supabase 复合主键/外键、RLS、服务端时间戳和原子配额；
+- Supabase 复合主键/外键、RLS、服务端时间戳、原子配额与 Agent v2 `ai-proxy` 透传；
 - Ubuntu / Windows / Deno CI 与基础秘密扫描；
-- Supabase 无痕自检脚本 `tests/v3_hardening_smoke.sql`。
+- Supabase 无痕自检脚本 `tests/v3_hardening_smoke.sql` 与上线核对清单（`supabase/README.md`）。
 
 ## 2. 当前优先方向
 
@@ -43,12 +44,12 @@
 - 后端 schema、迁移、Edge Function 和 CI 基础门禁；
 - GitHub Pre-release 发布。
 
-### v3.0.0-alpha.2：Windows 与后端稳定
+### v3.0.0-alpha.2：Windows 完整功能与后端就绪（当前）
 
-- 在真实 Windows 环境验证预览版升级、备份恢复、云同步和 AI 配额；
-- 运行 Supabase smoke SQL 并修复集成问题；
-- 完善同步冲突提示和恢复路径；
-- 修复 Windows 原生边界问题；
+- 完成 Windows 本地课前与 DDL/考试提醒调度、系统托盘与最小化到托盘；
+- 完成纯 Dart Agent Harness（5 原生工具 + SQLite v7 Append-Only 账本 + `/compact` 压缩）与声明式卡片/图表；
+- 完成同步冲突恢复 UI、本地恢复点管理 UI、TSV/JSON 题库批量导入与 `Ctrl+K` 笔记正文/题库全局直达；
+- 提供 Windows Inno Setup 安装包与一键打包脚本，以及 Supabase 服务器部署上线核对清单；
 - 保持 Android 回归 job 通过，但不扩展 Android V3 功能。
 
 ### v3.0.0-beta.1：跨功能稳定性

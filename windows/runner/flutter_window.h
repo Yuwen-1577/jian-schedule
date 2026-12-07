@@ -28,6 +28,14 @@ class FlutterWindow : public Win32Window {
   void SetupWindowChannel();
   void RegisterFileDropTargets();
   void RevokeFileDropTargets();
+  bool EnsureTrayIcon();
+  void RemoveTrayIcon();
+  bool ShowTrayNotificationWide(const std::wstring& title_w,
+                                const std::wstring& body_w);
+  bool ShowTrayNotification(const std::string& title_utf8,
+                            const std::string& body_utf8);
+  void RestoreFromTray();
+  void ShowTrayContextMenu();
 
   flutter::DartProject project_;
   std::unique_ptr<flutter::FlutterViewController> flutter_controller_;
@@ -38,6 +46,11 @@ class FlutterWindow : public Win32Window {
   HWND drop_child_hwnd_ = nullptr;
   bool drag_active_ = false;
   bool last_maximized_ = false;
+  bool tray_icon_added_ = false;
+  bool minimize_to_tray_ = false;
+  bool force_quit_ = false;
+  bool tray_hide_hint_shown_ = false;
+  UINT taskbar_created_msg_ = 0;
 };
 
 #endif  // RUNNER_FLUTTER_WINDOW_H_

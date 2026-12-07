@@ -9,6 +9,7 @@ import '../../models/course.dart';
 import '../../models/workspace/workspace_models.dart';
 import '../../providers/schedule_provider.dart';
 import '../../providers/workspace_provider.dart';
+import '../../services/quiz_import_parser.dart';
 import '../../theme/app_theme.dart';
 import '../../theme/responsive.dart';
 import '../../utils/constants.dart';
@@ -149,46 +150,64 @@ class _SubjectSpaceViewState extends State<SubjectSpaceView> {
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: const Text('导入课程题库 (JSON)'),
+        title: const Text('导入课程题库 (JSON / TSV)'),
         content: SizedBox(
-          width: 460,
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Text(
-                '支持标准题目数组或 {"questions": [...]} 格式（直接兼容历史/Java 刷题 JSON）。',
-                style: TextStyle(
-                  fontSize: 13,
-                  color: Theme.of(ctx).colorScheme.onSurfaceVariant,
+          width: 480,
+          child: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Text(
+                  '自动识别两种格式：\n'
+                  '• JSON：题目数组或 {"questions": [...]}（兼容历史/Java 刷题格式）\n'
+                  '• TSV（Tab 分隔）：支持带表头，或「题干\\t答案\\t解析\\t章节」（闪卡）与「题干\\t答案\\tA\\tB\\tC\\tD\\t解析\\t章节」（客观题）',
+                  style: TextStyle(
+                    fontSize: 12.5,
+                    height: 1.5,
+                    color: Theme.of(ctx).colorScheme.onSurfaceVariant,
+                  ),
                 ),
-              ),
-              const SizedBox(height: Gap.md),
-              OutlinedButton.icon(
-                onPressed: () async {
-                  final picked = await FilePicker.platform.pickFiles(
-                    type: FileType.custom,
-                    allowedExtensions: ['json'],
-                  );
-                  final path = picked?.files.first.path;
-                  if (path != null) {
-                    controller.text = await File(path).readAsString();
-                  }
-                },
-                icon: const Icon(Icons.folder_open_outlined, size: 18),
-                label: const Text('从本地选择 .json 题库文件'),
-              ),
-              const SizedBox(height: Gap.md),
-              TextField(
-                controller: controller,
-                maxLines: 6,
-                decoration: const InputDecoration(
-                  labelText: '或直接粘贴 JSON 内容',
-                  hintText:
-                      '[{"chapter":"第一章","kind":"single","stem":"题干","options":{"A":"..."},"answer":"A"}]',
+                const SizedBox(height: Gap.md),
+                OutlinedButton.icon(
+                  onPressed: () async {
+                    final picked = await FilePicker.platform.pickFiles(
+                      type: FileType.custom,
+                      allowedExtensions: ['json', 'tsv', 'txt'],
+                    );
+                    final path = picked?.files.first.path;
+                    if (path != null) {
+                      final file = File(path);
+                      final length = await file.length();
+                      if (length > QuizImportParser.maxImportBytes) {
+                        if (ctx.mounted) {
+                          AppToast.show(
+                            ctx,
+                            '文件超过 2 MB 上限，请拆分后导入',
+                            isError: true,
+                          );
+                        }
+                        return;
+                      }
+                      controller.text = await file.readAsString();
+                    }
+                  },
+                  icon: const Icon(Icons.folder_open_outlined, size: 18),
+                  label: const Text('从本地选择 .json / .tsv / .txt 文件'),
                 ),
-              ),
-            ],
+                const SizedBox(height: Gap.md),
+                TextField(
+                  controller: controller,
+                  maxLines: 6,
+                  decoration: const InputDecoration(
+                    labelText: '或直接粘贴 JSON / TSV 内容',
+                    hintText:
+                        'JSON: [{"chapter":"第一章","kind":"single","stem":"题干","options":{"A":"..."},"answer":"A"}]\n'
+                        'TSV: 什么是进程与线程的区别？\t进程是资源分配单位，线程是调度单位\t核心考点\t第一章',
+                  ),
+                ),
+              ],
+            ),
           ),
         ),
         actions: [
@@ -209,9 +228,9 @@ class _SubjectSpaceViewState extends State<SubjectSpaceView> {
     if (confirmed != true || raw.isEmpty || !mounted) return;
 
     try {
-      final count = await ws.importQuizJson(
+      final count = await ws.importQuizText(
         subjectId: subject.id,
-        jsonSource: raw,
+        rawSource: raw,
       );
       if (!mounted) return;
       AppToast.show(context, '已导入 $count 道题目到「${subject.name}」');
@@ -1038,7 +1057,7 @@ class _SubjectSpaceViewState extends State<SubjectSpaceView> {
                     OutlinedButton.icon(
                       onPressed: () => _showImportQuizDialog(subject),
                       icon: const Icon(Icons.upload_file_outlined, size: 18),
-                      label: const Text('导入 JSON 题库'),
+                      label: const Text('导入 JSON/TSV 题库'),
                     ),
                     OutlinedButton.icon(
                       onPressed: () => _showQuickAddQuestionDialog(subject),

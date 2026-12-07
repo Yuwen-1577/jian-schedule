@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <cwchar>
 #include <functional>
 #include <limits>
 #include <optional>
@@ -16,8 +17,35 @@
 #include <vector>
 
 #include "flutter/generated_plugin_registrant.h"
+#include "resource.h"
 
 namespace {
+
+constexpr UINT kWmTrayIcon = WM_APP + 101;
+constexpr UINT kTrayIconUid = 1001;
+constexpr UINT kMenuTrayShow = 2001;
+constexpr UINT kMenuTrayExit = 2002;
+
+std::wstring Utf8ToWide(const std::string& utf8) {
+  if (utf8.empty()) return {};
+  const int needed = ::MultiByteToWideChar(
+      CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), nullptr, 0);
+  if (needed <= 0) return {};
+  std::wstring out(static_cast<size_t>(needed), L'\0');
+  ::MultiByteToWideChar(CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()),
+                        out.data(), needed);
+  return out;
+}
+
+void CopyWideTruncated(wchar_t* dst, size_t dst_count,
+                       const std::wstring& src) {
+  if (!dst || dst_count == 0) return;
+  const size_t copy_len = std::min(src.size(), dst_count - 1);
+  if (copy_len > 0) {
+    std::wmemcpy(dst, src.data(), copy_len);
+  }
+  dst[copy_len] = L'\0';
+}
 
 std::string WideToUtf8(const std::wstring& wide) {
   if (wide.empty()) return {};
@@ -355,6 +383,7 @@ bool FlutterWindow::OnCreate() {
     return false;
   }
   RegisterPlugins(flutter_controller_->engine());
+  taskbar_created_msg_ = ::RegisterWindowMessageW(L"TaskbarCreated");
   SetupWindowChannel();
   SetChildContent(flutter_controller_->view()->GetNativeWindow());
   RegisterFileDropTargets();
@@ -433,6 +462,44 @@ void FlutterWindow::SetupWindowChannel() {
           } else {
             result->Success(flutter::EncodableValue());
           }
+        } else if (method == "showDesktopNotification") {
+          std::string title;
+          std::string body;
+          if (const auto* args =
+                  std::get_if<flutter::EncodableMap>(call.arguments())) {
+            const auto title_it = args->find(flutter::EncodableValue("title"));
+            if (title_it != args->end()) {
+              if (const auto* s = std::get_if<std::string>(&title_it->second)) {
+                title = *s;
+              }
+            }
+            const auto body_it = args->find(flutter::EncodableValue("body"));
+            if (body_it != args->end()) {
+              if (const auto* s = std::get_if<std::string>(&body_it->second)) {
+                body = *s;
+              }
+            }
+          }
+          result->Success(
+              flutter::EncodableValue(ShowTrayNotification(title, body)));
+        } else if (method == "setMinimizeToTray") {
+          if (const auto* enabled = std::get_if<bool>(call.arguments())) {
+            minimize_to_tray_ = *enabled;
+            if (minimize_to_tray_) {
+              EnsureTrayIcon();
+            } else if (::IsWindowVisible(hwnd)) {
+              RemoveTrayIcon();
+            }
+          }
+          result->Success();
+        } else if (method == "restoreWindow") {
+          RestoreFromTray();
+          result->Success();
+        } else if (method == "quitApp") {
+          force_quit_ = true;
+          RemoveTrayIcon();
+          PostMessage(hwnd, WM_CLOSE, 0, 0);
+          result->Success();
         } else {
           result->NotImplemented();
         }
@@ -502,7 +569,117 @@ void FlutterWindow::RevokeFileDropTargets() {
   drag_active_ = false;
 }
 
+bool FlutterWindow::EnsureTrayIcon() {
+  if (tray_icon_added_) return true;
+  HWND hwnd = GetHandle();
+  if (!hwnd) return false;
+
+  NOTIFYICONDATAW nid{};
+  nid.cbSize = sizeof(NOTIFYICONDATAW);
+  nid.hWnd = hwnd;
+  nid.uID = kTrayIconUid;
+  nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+  nid.uCallbackMessage = kWmTrayIcon;
+  nid.hIcon = ::LoadIconW(::GetModuleHandleW(nullptr),
+                          MAKEINTRESOURCEW(IDI_APP_ICON));
+  if (!nid.hIcon) {
+    nid.hIcon = ::LoadIconW(nullptr, IDI_APPLICATION);
+  }
+  CopyWideTruncated(nid.szTip, sizeof(nid.szTip) / sizeof(nid.szTip[0]),
+                    L"\u7B80\u8BFE\u8868 - \u5B66\u4E60\u5DE5\u4F5C\u53F0");
+  if (!::Shell_NotifyIconW(NIM_ADD, &nid)) {
+    return false;
+  }
+  tray_icon_added_ = true;
+  return true;
+}
+
+void FlutterWindow::RemoveTrayIcon() {
+  if (!tray_icon_added_) return;
+  HWND hwnd = GetHandle();
+  if (hwnd) {
+    NOTIFYICONDATAW nid{};
+    nid.cbSize = sizeof(NOTIFYICONDATAW);
+    nid.hWnd = hwnd;
+    nid.uID = kTrayIconUid;
+    ::Shell_NotifyIconW(NIM_DELETE, &nid);
+  }
+  tray_icon_added_ = false;
+}
+
+bool FlutterWindow::ShowTrayNotificationWide(const std::wstring& title_w,
+                                             const std::wstring& body_w) {
+  if (!EnsureTrayIcon()) return false;
+  HWND hwnd = GetHandle();
+  if (!hwnd) return false;
+
+  NOTIFYICONDATAW nid{};
+  nid.cbSize = sizeof(NOTIFYICONDATAW);
+  nid.hWnd = hwnd;
+  nid.uID = kTrayIconUid;
+  nid.uFlags = NIF_INFO;
+  nid.dwInfoFlags = NIIF_INFO;
+  const std::wstring safe_title =
+      title_w.empty() ? L"\u7B80\u8BFE\u8868" : title_w;
+  const std::wstring safe_body =
+      body_w.empty() ? L"\u60A8\u6709\u4E00\u6761\u65B0\u63D0\u9192" : body_w;
+  CopyWideTruncated(nid.szInfoTitle,
+                    sizeof(nid.szInfoTitle) / sizeof(nid.szInfoTitle[0]),
+                    safe_title);
+  CopyWideTruncated(nid.szInfo, sizeof(nid.szInfo) / sizeof(nid.szInfo[0]),
+                    safe_body);
+  return ::Shell_NotifyIconW(NIM_MODIFY, &nid) != FALSE;
+}
+
+bool FlutterWindow::ShowTrayNotification(const std::string& title_utf8,
+                                         const std::string& body_utf8) {
+  return ShowTrayNotificationWide(Utf8ToWide(title_utf8),
+                                  Utf8ToWide(body_utf8));
+}
+
+void FlutterWindow::RestoreFromTray() {
+  HWND hwnd = GetHandle();
+  if (!hwnd) return;
+  if (!::IsWindowVisible(hwnd)) {
+    ::ShowWindow(hwnd, SW_SHOW);
+  }
+  if (::IsIconic(hwnd)) {
+    ::ShowWindow(hwnd, SW_RESTORE);
+  }
+  ::SetForegroundWindow(hwnd);
+}
+
+void FlutterWindow::ShowTrayContextMenu() {
+  HWND hwnd = GetHandle();
+  if (!hwnd) return;
+  HMENU menu = ::CreatePopupMenu();
+  if (!menu) return;
+  ::AppendMenuW(menu, MF_STRING, kMenuTrayShow,
+                L"\u663E\u793A\u7B80\u8BFE\u8868");
+  ::AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+  ::AppendMenuW(menu, MF_STRING, kMenuTrayExit,
+                L"\u9000\u51FA\u7B80\u8BFE\u8868");
+
+  POINT pt{};
+  ::GetCursorPos(&pt);
+  ::SetForegroundWindow(hwnd);
+  const UINT cmd = static_cast<UINT>(::TrackPopupMenu(
+      menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY, pt.x, pt.y, 0, hwnd,
+      nullptr));
+  ::PostMessageW(hwnd, WM_NULL, 0, 0);
+  ::DestroyMenu(menu);
+
+  if (cmd == kMenuTrayShow) {
+    RestoreFromTray();
+  } else if (cmd == kMenuTrayExit) {
+    force_quit_ = true;
+    RemoveTrayIcon();
+    ::PostMessageW(hwnd, WM_CLOSE, 0, 0);
+  }
+}
+
 void FlutterWindow::OnDestroy() {
+  RemoveTrayIcon();
   RevokeFileDropTargets();
   window_channel_.reset();
   if (flutter_controller_) {
@@ -525,9 +702,43 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
     }
   }
 
+  if (taskbar_created_msg_ != 0 && message == taskbar_created_msg_) {
+    if (tray_icon_added_) {
+      tray_icon_added_ = false;
+      EnsureTrayIcon();
+    }
+    return 0;
+  }
+
   switch (message) {
+    case WM_CLOSE:
+      if (minimize_to_tray_ && !force_quit_) {
+        if (EnsureTrayIcon()) {
+          ::ShowWindow(hwnd, SW_HIDE);
+          if (!tray_hide_hint_shown_) {
+            tray_hide_hint_shown_ = true;
+            ShowTrayNotificationWide(
+                L"\u7B80\u8BFE\u8868\u5DF2\u6700\u5C0F\u5316\u5230\u7CFB\u7EDF\u6258\u76D8",
+                L"\u8BFE\u524D\u4E0E DDL \u63D0\u9192\u5C06\u7EE7\u7EED\u5728\u540E\u53F0\u8FD0\u884C\uFF0C\u70B9\u51FB\u6258\u76D8\u56FE\u6807\u53EF\u968F\u65F6\u6062\u590D\u7A97\u53E3\u3002");
+          }
+          return 0;
+        }
+      }
+      break;
+    case kWmTrayIcon:
+      if (lparam == WM_LBUTTONUP || lparam == WM_LBUTTONDBLCLK ||
+          lparam == NIN_BALLOONUSERCLICK) {
+        RestoreFromTray();
+        return 0;
+      }
+      if (lparam == WM_RBUTTONUP || lparam == WM_CONTEXTMENU) {
+        ShowTrayContextMenu();
+        return 0;
+      }
+      break;
     case WM_DESTROY:
-      // Revoke OLE IDropTarget while the native HWND handles are still valid.
+      // Remove tray icon & revoke OLE IDropTarget while HWNDs are still valid.
+      RemoveTrayIcon();
       RevokeFileDropTargets();
       break;
     case WM_FONTCHANGE:

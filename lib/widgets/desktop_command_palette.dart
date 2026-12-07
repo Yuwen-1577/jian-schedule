@@ -8,6 +8,7 @@ import '../pages/course_edit_page.dart';
 import '../pages/desktop/desktop_settings_view.dart';
 import '../pages/workspace/account_auth_dialog.dart';
 import '../pages/workspace/note_editor_page.dart';
+import '../pages/workspace/quiz_session_page.dart';
 import '../pages/workspace/task_event_sheet.dart';
 import '../providers/cloud_sync_provider.dart';
 import '../providers/schedule_provider.dart';
@@ -120,7 +121,10 @@ class _DesktopCommandPaletteState extends State<DesktopCommandPalette> {
     super.dispose();
   }
 
-  List<_PaletteAction> _buildAllActions(BuildContext context) {
+  List<_PaletteAction> _buildAllActions(
+    BuildContext context, {
+    required String query,
+  }) {
     final schedule = context.read<ScheduleProvider>();
     final workspace = context.read<WorkspaceProvider>();
     final settings = context.read<SettingsProvider>();
@@ -376,9 +380,17 @@ class _DesktopCommandPaletteState extends State<DesktopCommandPalette> {
       );
     }
 
-    // 4. Markdown 速记与复习提纲
+    // 4. Markdown 速记与复习提纲（支持标题与正文片段检索）
+    final lowerQuery = query.toLowerCase();
     for (final note in workspace.semesterNotes) {
       final subj = workspace.findSummaryById(note.subjectId)?.subject;
+      final compactBody = note.markdown
+          .replaceAll(RegExp(r'\s+'), ' ')
+          .trim();
+      final bodySnippet = _extractMatchSnippet(compactBody, lowerQuery);
+      final indexedBody = compactBody.length > 2000
+          ? compactBody.substring(0, 2000)
+          : compactBody;
       actions.add(
         _PaletteAction(
           group: 'Markdown 速记',
@@ -386,13 +398,16 @@ class _DesktopCommandPaletteState extends State<DesktopCommandPalette> {
           subtitle: [
             if (subj != null) subj.name,
             if (note.isPinned) '已置顶',
-            '${note.markdown.trim().length} 字',
+            if (bodySnippet != null)
+              '正文：$bodySnippet'
+            else
+              '${note.markdown.trim().length} 字',
           ].join(' · '),
           icon: note.isPinned
               ? Icons.push_pin_outlined
               : Icons.description_outlined,
           accentColor: subj != null ? intToColor(subj.colorValue) : null,
-          keywords: '${subj?.name ?? ''} note markdown suji',
+          keywords: '${subj?.name ?? ''} note markdown suji $indexedBody',
           onRun: () async {
             nav.pop();
             final saved = await Navigator.of(rootContext).push<CourseNote>(
@@ -413,7 +428,61 @@ class _DesktopCommandPaletteState extends State<DesktopCommandPalette> {
       );
     }
 
+    // 5. 跨课程题库与闪卡（空查询仅展示前 12 条，输入关键词时检索整学期全部题库）
+    final quizPool = query.isEmpty
+        ? workspace.semesterQuestions.take(12)
+        : workspace.semesterQuestions;
+    for (final q in quizPool) {
+      final subj = workspace.findSummaryById(q.subjectId)?.subject;
+      final compactStem = q.stem.replaceAll(RegExp(r'\s+'), ' ').trim();
+      final displayStem = compactStem.length > 48
+          ? '${compactStem.substring(0, 48)}…'
+          : compactStem;
+      final optionsText = q.options.values.join(' ');
+      actions.add(
+        _PaletteAction(
+          group: '课程题库',
+          title: displayStem,
+          subtitle: [
+            if (subj != null) subj.name,
+            q.kind.label,
+            if (q.chapter.isNotEmpty) q.chapter,
+          ].join(' · '),
+          icon: q.kind == QuizQuestionKind.flashcard
+              ? Icons.style_outlined
+              : Icons.quiz_outlined,
+          accentColor: subj != null ? intToColor(subj.colorValue) : null,
+          keywords:
+              '${subj?.name ?? ''} ${q.chapter} ${q.kind.label} '
+              '$compactStem $optionsText ${q.answer} ${q.explanation} quiz 题库 刷题',
+          onRun: () {
+            nav.pop();
+            Navigator.of(rootContext).push(
+              MaterialPageRoute(
+                builder: (_) => QuizSessionPage(
+                  subjectId: q.subjectId,
+                  subjectName: subj?.name ?? '课程题库',
+                  initialQuestionId: q.id,
+                ),
+              ),
+            );
+          },
+        ),
+      );
+    }
+
     return actions;
+  }
+
+  static String? _extractMatchSnippet(String text, String lowerQuery) {
+    if (lowerQuery.isEmpty || text.isEmpty) return null;
+    final idx = text.toLowerCase().indexOf(lowerQuery);
+    if (idx < 0) return null;
+    final start = (idx - 12).clamp(0, text.length);
+    final end = (idx + lowerQuery.length + 28).clamp(0, text.length);
+    final prefix = start > 0 ? '…' : '';
+    final suffix = end < text.length ? '…' : '';
+    return '$prefix${text.substring(start, end)}$suffix';
   }
 
   void _scrollToActive(int index) {
@@ -434,7 +503,7 @@ class _DesktopCommandPaletteState extends State<DesktopCommandPalette> {
     final cs = Theme.of(context).colorScheme;
     final ws = WorkspaceColors.of(context);
     final query = _queryCtrl.text.trim();
-    final all = _buildAllActions(context);
+    final all = _buildAllActions(context, query: query);
     final filtered = all.where((a) => a.matches(query)).toList();
     if (query.isNotEmpty && widget.onOpenAiAssistant != null) {
       final nav = Navigator.of(context);

@@ -16,7 +16,13 @@ import {
 } from "./index.ts";
 
 function base64(bytes: number[]): string {
-  return btoa(String.fromCharCode(...bytes));
+  const chunkSize = 0x8000;
+  let binary = "";
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    const chunk = bytes.slice(i, i + chunkSize);
+    binary += String.fromCharCode(...chunk);
+  }
+  return btoa(binary);
 }
 
 const jpegBytes = [0xff, 0xd8, 0xff, 0xe0, 0x10, 0x4a, 0x46, 0x49, 0x46];

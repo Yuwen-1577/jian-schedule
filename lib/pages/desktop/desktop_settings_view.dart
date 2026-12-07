@@ -14,6 +14,8 @@ import '../../providers/schedule_provider.dart';
 import '../../providers/settings_provider.dart';
 import '../../providers/workspace_provider.dart';
 import '../../services/ai_gateway_service.dart';
+import '../../services/desktop_reminder_scheduler.dart';
+import '../../services/notification_service.dart';
 import '../../services/schedule_backup_file_service.dart';
 import '../../services/schedule_data_validator.dart';
 import '../../services/server_contracts.dart';
@@ -416,7 +418,7 @@ class _GeneralPane extends StatelessWidget {
         ),
         const SizedBox(height: 20),
         _PrefGroup(
-          title: '视图与提醒',
+          title: '视图与桌面提醒',
           children: [
             _PrefRow(
               title: '在周课表中显示周末',
@@ -427,12 +429,57 @@ class _GeneralPane extends StatelessWidget {
               ),
             ),
             _PrefRow(
-              title: '课前本地提醒（Android）',
-              subtitle: '每门课程可在课程编辑弹窗中单独设置提前 5–60 分钟通知',
-              trailing: Text(
-                '按课程独立配置',
-                style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant),
+              title: 'Windows 桌面本地提醒',
+              subtitle: settings.desktopRemindersEnabled
+                  ? '已启用：到点通过系统通知提醒课前安排与 DDL / 考试（可在课程或待办中分别设置提前分钟数）'
+                  : '已暂停：桌面端将不再弹出课前与 DDL 提醒',
+              trailing: _DesktopToggleSwitch(
+                value: settings.desktopRemindersEnabled,
+                onChanged: settings.setDesktopRemindersEnabled,
               ),
+            ),
+            _PrefRow(
+              title: '关闭窗口时最小化到系统托盘',
+              subtitle: settings.minimizeToTray
+                  ? '点击右上角关闭会隐藏到右下角托盘继续保持提醒，右键托盘图标可彻底退出'
+                  : '点击右上角关闭将直接退出应用',
+              trailing: _DesktopToggleSwitch(
+                value: settings.minimizeToTray,
+                onChanged: settings.setMinimizeToTray,
+              ),
+            ),
+            ValueListenableBuilder<List<ScheduledReminderItem>>(
+              valueListenable:
+                  NotificationService().upcomingRemindersListenable,
+              builder: (context, items, _) {
+                final next = items.isNotEmpty ? items.first : null;
+                final nextSummary = next == null
+                    ? '当前暂无待触发的课前或 DDL 提醒'
+                    : '共 ${items.length} 条已排期 · 下一条：'
+                          '${DateFormat('M/d HH:mm').format(next.fireAt)} '
+                          '${next.title}';
+                return _PrefRow(
+                  title: '即将触发的提醒',
+                  subtitle: nextSummary,
+                  trailing: OutlinedButton.icon(
+                    onPressed: () async {
+                      final ok =
+                          await NotificationService().sendTestNotification();
+                      if (!context.mounted) return;
+                      AppToast.show(
+                        context,
+                        ok ? '已发送 Windows 测试提醒，请留意右下角通知' : '当前环境不支持原生桌面通知',
+                        isError: !ok,
+                      );
+                    },
+                    icon: const Icon(
+                      Icons.notifications_active_outlined,
+                      size: 14,
+                    ),
+                    label: const Text('测试提醒'),
+                  ),
+                );
+              },
             ),
           ],
         ),

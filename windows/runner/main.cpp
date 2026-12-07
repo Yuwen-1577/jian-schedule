@@ -23,6 +23,9 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
     HWND existing = ::FindWindowW(L"FLUTTER_RUNNER_WIN32_WINDOW",
                                   L"\u7B80\u8BFE\u8868");
     if (existing != nullptr) {
+      if (!::IsWindowVisible(existing)) {
+        ::ShowWindow(existing, SW_SHOW);
+      }
       if (::IsIconic(existing)) {
         ::ShowWindow(existing, SW_RESTORE);
       }

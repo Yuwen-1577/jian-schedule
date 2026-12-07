@@ -2,8 +2,10 @@ import 'package:flutter/material.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../services/ai_gateway_service.dart';
+import '../services/notification_service.dart';
 import '../services/secure_credential_storage.dart';
 import '../services/server_contracts.dart';
+import '../widgets/desktop_window_bar.dart';
 
 class SettingsProvider extends ChangeNotifier {
   SettingsProvider({SecureCredentialStorage? secureStorage})
@@ -35,6 +37,8 @@ class SettingsProvider extends ChangeNotifier {
   bool _aiConsentServerManaged = false;
   bool _aiConsentCustomApiKey = false;
   bool _aiShareWorkspaceContext = true;
+  bool _desktopRemindersEnabled = true;
+  bool _minimizeToTray = false;
   bool _initialized = false;
   bool _disposed = false;
   // 克制的编辑感赤陶暖棕作为默认主强调色（用户可在设置里随时切换）
@@ -64,6 +68,8 @@ class SettingsProvider extends ChangeNotifier {
   bool get aiConsentServerManaged => _aiConsentServerManaged;
   bool get aiConsentCustomApiKey => _aiConsentCustomApiKey;
   bool get aiShareWorkspaceContext => _aiShareWorkspaceContext;
+  bool get desktopRemindersEnabled => _desktopRemindersEnabled;
+  bool get minimizeToTray => _minimizeToTray;
   bool get hasCloudServerConfig =>
       _supabaseUrl.trim().isNotEmpty && _supabaseAnonKey.trim().isNotEmpty;
   bool get initialized => _initialized;
@@ -150,6 +156,15 @@ class SettingsProvider extends ChangeNotifier {
           _prefs!.getBool('aiConsentCustomApiKey') ?? false;
       _aiShareWorkspaceContext =
           _prefs!.getBool('aiShareWorkspaceContext') ?? true;
+      _desktopRemindersEnabled =
+          _prefs!.getBool('desktopRemindersEnabled') ?? true;
+      _minimizeToTray = _prefs!.getBool('minimizeToTray') ?? false;
+      NotificationService().setDesktopRemindersEnabled(
+        _desktopRemindersEnabled,
+      );
+      if (DesktopWindowService.isWindowsDesktop) {
+        await DesktopWindowService.instance.setMinimizeToTray(_minimizeToTray);
+      }
     } catch (e) {
       debugPrint('SettingsProvider.init degraded to defaults: $e');
     }
@@ -226,6 +241,22 @@ class SettingsProvider extends ChangeNotifier {
   Future<void> setAiShareWorkspaceContext(bool share) async {
     _aiShareWorkspaceContext = share;
     await _prefs?.setBool('aiShareWorkspaceContext', share);
+    _safeNotify();
+  }
+
+  Future<void> setDesktopRemindersEnabled(bool enabled) async {
+    _desktopRemindersEnabled = enabled;
+    await _prefs?.setBool('desktopRemindersEnabled', enabled);
+    NotificationService().setDesktopRemindersEnabled(enabled);
+    _safeNotify();
+  }
+
+  Future<void> setMinimizeToTray(bool enabled) async {
+    _minimizeToTray = enabled;
+    await _prefs?.setBool('minimizeToTray', enabled);
+    if (DesktopWindowService.isWindowsDesktop) {
+      await DesktopWindowService.instance.setMinimizeToTray(enabled);
+    }
     _safeNotify();
   }
 

@@ -1,13 +1,12 @@
 import 'dart:async';
-import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
-import 'package:uuid/uuid.dart';
 
 import '../models/workspace/workspace_models.dart';
 import '../services/database_service.dart';
 import '../services/notification_service.dart';
+import '../services/quiz_import_parser.dart';
 
 /// 课程聚合摘要：在「课程中心」与「课表详情直达条」中一次性呈现学习全景。
 class SubjectSummary {
@@ -61,6 +60,7 @@ class WorkspaceProvider extends ChangeNotifier {
   List<SubjectSummary> _subjects = const [];
   List<TaskEvent> _tasks = const [];
   List<CourseNote> _semesterNotes = const [];
+  List<QuizQuestion> _semesterQuestions = const [];
 
   // 按需缓存当前打开课程的详细数据，避免切换时重复查询
   final Map<String, List<ScheduleSlot>> _slotsCache = {};
@@ -74,6 +74,8 @@ class WorkspaceProvider extends ChangeNotifier {
   List<SubjectSummary> get subjects => List.unmodifiable(_subjects);
   List<TaskEvent> get tasks => List.unmodifiable(_tasks);
   List<CourseNote> get semesterNotes => List.unmodifiable(_semesterNotes);
+  List<QuizQuestion> get semesterQuestions =>
+      List.unmodifiable(_semesterQuestions);
 
   List<TaskEvent> get pendingTasks =>
       _tasks.where((t) => !t.isDone).toList(growable: false);
@@ -166,6 +168,12 @@ class WorkspaceProvider extends ChangeNotifier {
       if (_disposed || gen != _refreshGeneration || _semesterId != targetSemId) {
         return;
       }
+      final semesterQuestions = await _db.getQuizQuestionsBySemester(
+        targetSemId,
+      );
+      if (_disposed || gen != _refreshGeneration || _semesterId != targetSemId) {
+        return;
+      }
 
       _subjects = rawSubjects.map((subject) {
         final stats = statsMap[subject.id] ?? const <String, int>{};
@@ -180,6 +188,7 @@ class WorkspaceProvider extends ChangeNotifier {
       }).toList();
       _tasks = tasks;
       _semesterNotes = semesterNotes;
+      _semesterQuestions = semesterQuestions;
 
       if (_selectedSubjectId != null &&
           !_subjects.any((s) => s.subject.id == _selectedSubjectId)) {
@@ -382,66 +391,45 @@ class WorkspaceProvider extends ChangeNotifier {
     await refresh();
   }
 
-  /// 支持导入标准 JSON 数组或 `{"questions": [...]}`（兼容你之前 `history_quiz_app` 的题库格式！）。
+  /// 支持导入标准 JSON 数组或 `{"questions": [...]}`（兼容历史/Java 刷题 JSON 格式）。
   Future<int> importQuizJson({
     required String subjectId,
     required String jsonSource,
   }) async {
-    final decoded = jsonDecode(jsonSource);
-    final List<dynamic> rawList;
-    if (decoded is List) {
-      rawList = decoded;
-    } else if (decoded is Map && decoded['questions'] is List) {
-      rawList = decoded['questions'] as List<dynamic>;
-    } else {
-      throw const FormatException('题库 JSON 需为数组或包含 questions 数组的对象');
-    }
+    final questions = QuizImportParser.parseJson(
+      subjectId: subjectId,
+      jsonSource: jsonSource,
+    );
+    await _db.insertQuizQuestions(questions);
+    await loadSubjectDetail(subjectId, notify: false);
+    await refresh();
+    return questions.length;
+  }
 
-    const uuid = Uuid();
-    final questions = <QuizQuestion>[];
-    for (final item in rawList) {
-      if (item is! Map) continue;
-      final map = Map<String, dynamic>.from(item);
-      final stem = (map['stem'] ?? map['question'] ?? '').toString().trim();
-      final answer = (map['answer'] ?? '').toString().trim();
-      if (stem.isEmpty || answer.isEmpty) continue;
+  /// 支持导入制表符分隔（TSV）题库文本（自动识别表头、闪卡 2–4 列与客观题 5+ 列）。
+  Future<int> importQuizTsv({
+    required String subjectId,
+    required String tsvSource,
+  }) async {
+    final questions = QuizImportParser.parseTsv(
+      subjectId: subjectId,
+      tsvSource: tsvSource,
+    );
+    await _db.insertQuizQuestions(questions);
+    await loadSubjectDetail(subjectId, notify: false);
+    await refresh();
+    return questions.length;
+  }
 
-      final rawOpts = map['options'];
-      final options = <String, String>{};
-      if (rawOpts is Map) {
-        rawOpts.forEach((k, v) {
-          options[k.toString().trim()] = (v ?? '').toString().trim();
-        });
-      }
-      final kindRaw = (map['kind'] ?? map['type'] ?? '').toString().trim();
-      final kind = kindRaw.isEmpty
-          ? (options.isEmpty
-                ? QuizQuestionKind.flashcard
-                : (answer.length > 1
-                      ? QuizQuestionKind.multi
-                      : QuizQuestionKind.single))
-          : QuizQuestionKind.fromValue(kindRaw);
-
-      questions.add(
-        QuizQuestion(
-          id: uuid.v4(),
-          subjectId: subjectId,
-          chapter: (map['chapter'] ?? '未分章').toString().trim().isEmpty
-              ? '未分章'
-              : (map['chapter'] ?? '未分章').toString().trim(),
-          kind: kind,
-          stem: stem,
-          options: options,
-          answer: answer,
-          explanation: (map['explanation'] ?? '').toString().trim(),
-        ),
-      );
-    }
-
-    if (questions.isEmpty) {
-      throw const FormatException('未解析出任何有效题目（每题至少需包含 stem 和 answer）');
-    }
-
+  /// 自动识别 JSON 或 TSV 格式并批量导入题库。
+  Future<int> importQuizText({
+    required String subjectId,
+    required String rawSource,
+  }) async {
+    final questions = QuizImportParser.parseAuto(
+      subjectId: subjectId,
+      rawSource: rawSource,
+    );
     await _db.insertQuizQuestions(questions);
     await loadSubjectDetail(subjectId, notify: false);
     await refresh();

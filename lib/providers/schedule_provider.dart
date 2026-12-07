@@ -531,13 +531,16 @@ class ScheduleProvider extends ChangeNotifier {
 
   // 调度课程提醒通知
   Future<void> _scheduleNotifications() async {
-    if (kIsWeb || !(Platform.isAndroid || Platform.isIOS || Platform.isMacOS)) {
+    if (!NotificationService.isSupportedPlatform ||
+        Platform.environment.containsKey('FLUTTER_TEST')) {
       return;
     }
     try {
       final pendingLimit = Platform.isAndroid
           ? NotificationService.androidPendingLimit
-          : NotificationService.darwinPendingLimit;
+          : (Platform.isWindows
+                ? NotificationService.desktopPendingLimit
+                : NotificationService.darwinPendingLimit);
       await NotificationService().scheduleFutureReminders(
         courses: _courses,
         timeSlots: _timeSlots,

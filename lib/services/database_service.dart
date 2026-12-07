@@ -1234,6 +1234,25 @@ class DatabaseService {
     return rows.map(QuizQuestion.fromMap).toList();
   }
 
+  /// 查询指定学期下全部未删除的课程题目（供桌面 Ctrl+K 跨课程题库搜索使用）。
+  Future<List<QuizQuestion>> getQuizQuestionsBySemester(
+    String semesterId,
+  ) async {
+    final db = await database;
+    final ownerId = await getCurrentOwnerId();
+    final rows = await db.rawQuery(
+      '''
+      SELECT q.* FROM quiz_questions q
+      INNER JOIN subjects s ON q.subject_id = s.id
+      WHERE s.semester_id = ? AND q.deleted_at IS NULL AND s.deleted_at IS NULL
+      ${_ownerFilterSql(ownerId, alias: 'q')}
+      ORDER BY s.name ASC, q.chapter ASC, q.created_at ASC
+      ''',
+      [semesterId, if (ownerId != null) ownerId],
+    );
+    return rows.map(QuizQuestion.fromMap).toList();
+  }
+
   Future<void> insertQuizQuestions(List<QuizQuestion> questions) async {
     if (questions.isEmpty) return;
     final db = await database;

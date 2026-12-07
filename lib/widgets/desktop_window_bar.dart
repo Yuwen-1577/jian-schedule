@@ -107,6 +107,29 @@ class DesktopWindowService {
   Future<void> maximizeOrRestore() => _invoke('maximizeOrRestore');
   Future<void> close() => _invoke('close');
   Future<void> setDarkMode(bool dark) => _invoke('setDarkMode', dark);
+  Future<void> setMinimizeToTray(bool enabled) =>
+      _invoke('setMinimizeToTray', enabled);
+  Future<void> restoreWindow() => _invoke('restoreWindow');
+  Future<void> quitApp() => _invoke('quitApp');
+
+  /// 发送一条 Windows 系统托盘气球 / 通知中心提醒。
+  Future<bool> showDesktopNotification({
+    required String title,
+    required String body,
+  }) async {
+    if (!isWindowsDesktop) return false;
+    try {
+      final ok = await _channel.invokeMethod<bool>('showDesktopNotification', {
+        'title': title,
+        'body': body,
+      });
+      return ok ?? false;
+    } on MissingPluginException {
+      return false;
+    } catch (_) {
+      return false;
+    }
+  }
 
   Future<ClipboardImagePayload?> readClipboardImage() async {
     if (!isWindowsDesktop) return null;

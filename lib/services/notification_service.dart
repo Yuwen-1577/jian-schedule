@@ -9,6 +9,8 @@ import '../models/course.dart';
 import '../models/time_slot.dart';
 import '../models/workspace/task_event.dart';
 import '../utils/constants.dart';
+import '../widgets/desktop_window_bar.dart';
+import 'desktop_reminder_scheduler.dart';
 
 @immutable
 class CourseReminderPlan {
@@ -194,24 +196,78 @@ class NotificationService {
   static const int androidPendingLimit = 450;
   // Apple platforms retain at most 64 pending local notifications per app.
   static const int darwinPendingLimit = 64;
+  // Windows in-process desktop reminder scheduler has no OS alarm cap.
+  static const int desktopPendingLimit = 128;
 
-  /// 当前运行平台是否支持本地推送提醒（Android / iOS / macOS）。
+  /// 当前运行平台是否支持本地推送提醒（Android / iOS / macOS / Windows 桌面）。
   static bool get isSupportedPlatform =>
-      !kIsWeb && (Platform.isAndroid || Platform.isIOS || Platform.isMacOS);
+      !kIsWeb &&
+      (Platform.isAndroid ||
+          Platform.isIOS ||
+          Platform.isMacOS ||
+          Platform.isWindows);
+
+  static bool get isWindowsDesktop => !kIsWeb && Platform.isWindows;
 
   /// 不同平台下 DDL/考试提醒的默认安全上限（为课程提醒留出余量）。
   static int get defaultTaskPendingLimit =>
-      (!kIsWeb && Platform.isAndroid) ? 64 : 24;
+      (!kIsWeb && (Platform.isAndroid || Platform.isWindows)) ? 64 : 24;
 
   final FlutterLocalNotificationsPlugin _plugin =
       FlutterLocalNotificationsPlugin();
+  DesktopReminderScheduler? _desktopScheduler;
   bool _initialized = false;
+  bool _desktopRemindersEnabled = true;
+  String? _lastScheduleError;
 
   bool get isInitialized => _initialized;
+  bool get desktopRemindersEnabled => _desktopRemindersEnabled;
+  String? get lastScheduleError => _lastScheduleError;
+
+  ValueListenable<List<ScheduledReminderItem>>
+      get upcomingRemindersListenable =>
+          _ensureDesktopScheduler().upcomingNotifier;
+
+  List<ScheduledReminderItem> get upcomingReminders =>
+      _ensureDesktopScheduler().upcomingReminders;
+
+  DesktopReminderScheduler _ensureDesktopScheduler() {
+    return _desktopScheduler ??= DesktopReminderScheduler(
+      dispatcher: (item) => DesktopWindowService.instance
+          .showDesktopNotification(title: item.title, body: item.body),
+    )..setEnabled(_desktopRemindersEnabled);
+  }
+
+  /// 开关 Windows 桌面本地提醒（立即启停后台轮询并刷新预览）。
+  void setDesktopRemindersEnabled(bool enabled) {
+    _desktopRemindersEnabled = enabled;
+    _desktopScheduler?.setEnabled(enabled);
+  }
+
+  /// 发送一条即时测试提醒（Windows 端触发系统托盘通知）。
+  Future<bool> sendTestNotification() async {
+    if (isWindowsDesktop) {
+      return DesktopWindowService.instance.showDesktopNotification(
+        title: '简课表 · 桌面提醒测试',
+        body: '课前与 DDL / 考试到点提醒已就绪，开启最小化到托盘后可在后台持续提醒。',
+      );
+    }
+    return false;
+  }
 
   /// 初始化通知服务
   Future<bool> initialize() async {
     if (_initialized) return true;
+
+    if (isWindowsDesktop) {
+      final scheduler = _ensureDesktopScheduler();
+      scheduler.setEnabled(_desktopRemindersEnabled);
+      if (_desktopRemindersEnabled) {
+        scheduler.start();
+      }
+      _initialized = true;
+      return true;
+    }
 
     // 初始化时区数据
     tz.initializeTimeZones();
@@ -279,7 +335,6 @@ class NotificationService {
   }) async {
     if (!_initialized) return;
 
-    await _cancelCourseRemindersOnly();
     final now = DateTime.now();
     final plans = buildCourseReminderPlans(
       courses: courses,
@@ -288,6 +343,35 @@ class NotificationService {
       now: now,
       maxPendingNotifications: maxPendingNotifications,
     );
+
+    final desktopItems = plans
+        .map((plan) {
+          final course = plan.course;
+          final body = course.room.isNotEmpty
+              ? '${course.room}${course.teacher.isNotEmpty ? " · ${course.teacher}" : ""}'
+              : (course.teacher.isNotEmpty ? course.teacher : '准备上课');
+          return ScheduledReminderItem(
+            key:
+                'course:${course.id}@${plan.week}@${plan.reminderTime.millisecondsSinceEpoch}',
+            kind: ScheduledReminderKind.course,
+            title: '${course.name} · ${course.reminderMinutesBefore}分钟后上课',
+            body: body,
+            fireAt: plan.reminderTime,
+            targetTime: plan.reminderTime.add(
+              Duration(minutes: course.reminderMinutesBefore),
+            ),
+            payload: course.id,
+          );
+        })
+        .toList(growable: false);
+    _ensureDesktopScheduler().setCourseReminders(desktopItems);
+
+    if (isWindowsDesktop) {
+      _lastScheduleError = null;
+      return;
+    }
+
+    await _cancelCourseRemindersOnly();
 
     for (final plan in plans) {
       final course = plan.course;
@@ -327,6 +411,7 @@ class NotificationService {
       );
     }
 
+    _lastScheduleError = null;
     debugPrint(
       'Scheduled ${plans.length} future course reminders '
       '(limit: $maxPendingNotifications)',
@@ -340,12 +425,45 @@ class NotificationService {
   }) async {
     if (!_initialized) return;
 
-    await _cancelTaskRemindersOnly();
     final plans = buildTaskReminderPlans(
       tasks: tasks,
       now: DateTime.now(),
       maxPendingNotifications: maxPendingNotifications,
     );
+
+    final desktopItems = plans
+        .map((plan) {
+          final task = plan.task;
+          final prefix = task.kind == TaskEventKind.exam ? '考试提醒' : 'DDL 提醒';
+          final leadLabel = task.reminderMinutesBefore >= 60
+              ? '${(task.reminderMinutesBefore / 60).round()}小时后'
+              : '${task.reminderMinutesBefore}分钟后';
+          final bodyParts = <String>[
+            if (task.location.trim().isNotEmpty) '地点：${task.location.trim()}',
+            if (task.note.trim().isNotEmpty) task.note.trim(),
+          ];
+          return ScheduledReminderItem(
+            key:
+                'task:${task.id}@${plan.reminderTime.millisecondsSinceEpoch}',
+            kind: task.kind == TaskEventKind.exam
+                ? ScheduledReminderKind.exam
+                : ScheduledReminderKind.ddl,
+            title: '$prefix · ${task.title}（$leadLabel）',
+            body: bodyParts.isEmpty ? '请及时处理该项日程' : bodyParts.join(' · '),
+            fireAt: plan.reminderTime,
+            targetTime: task.dueAt,
+            payload: 'task:${task.id}',
+          );
+        })
+        .toList(growable: false);
+    _ensureDesktopScheduler().setTaskReminders(desktopItems);
+
+    if (isWindowsDesktop) {
+      _lastScheduleError = null;
+      return;
+    }
+
+    await _cancelTaskRemindersOnly();
 
     for (final plan in plans) {
       final task = plan.task;
@@ -390,6 +508,7 @@ class NotificationService {
       );
     }
 
+    _lastScheduleError = null;
     debugPrint('Scheduled ${plans.length} future task/exam reminders');
   }
 
@@ -414,12 +533,16 @@ class NotificationService {
   /// 取消所有通知
   Future<void> cancelAll() async {
     if (!_initialized) return;
+    _desktopScheduler?.clearAll();
+    if (isWindowsDesktop) return;
     await _plugin.cancelAll();
   }
 
   /// 取消指定课程的通知
   Future<void> cancelForCourse(String courseId) async {
     if (!_initialized) return;
+    _desktopScheduler?.cancelByPayload(courseId);
+    if (isWindowsDesktop) return;
     final pending = await _plugin.pendingNotificationRequests();
     for (final request in pending) {
       if (request.payload == courseId) {
@@ -431,6 +554,7 @@ class NotificationService {
   /// 检查通知权限状态
   Future<bool> areNotificationsEnabled() async {
     if (!_initialized) return false;
+    if (isWindowsDesktop) return _desktopRemindersEnabled;
     final android = _plugin
         .resolvePlatformSpecificImplementation<
           AndroidFlutterLocalNotificationsPlugin

@@ -13,6 +13,13 @@ enum QuizQuestionKind {
   const QuizQuestionKind(this.value);
   final String value;
 
+  String get label => switch (this) {
+    QuizQuestionKind.single => '单选',
+    QuizQuestionKind.multi => '多选',
+    QuizQuestionKind.judge => '判断',
+    QuizQuestionKind.flashcard => '闪卡',
+  };
+
   static QuizQuestionKind fromValue(String? value) {
     return switch (value) {
       'multi' || 'multiple' => QuizQuestionKind.multi,

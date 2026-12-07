@@ -153,7 +153,9 @@ ORDER BY updated_at ASC, id ASC
 
 ## 6. AI Proxy HTTP 契约
 
-请求字段：
+`ai-proxy` 同时支持 **经典单轮模式（v1）** 与 **Agent Harness 工具调用模式（v2）**，两者均按每次请求走同一套 `reserve_ai_quota` / `finalize_ai_quota` 原子配额与失败自动退款，无需新增服务端 SQL 迁移。
+
+### 6.1 经典单轮请求字段
 
 ```json
 {
@@ -167,23 +169,58 @@ ORDER BY updated_at ASC, id ASC
 }
 ```
 
+### 6.2 Agent Harness 模式请求字段（`messages` + `tools`）
+
+```json
+{
+  "messages": [
+    { "role": "system", "content": "固定系统提示词" },
+    { "role": "user", "content": "最近十天我有什么 DDL？" }
+  ],
+  "tools": [
+    {
+      "type": "function",
+      "function": {
+        "name": "query_tasks",
+        "description": "查询待办与考试 DDL",
+        "parameters": { "type": "object", "properties": {} }
+      }
+    }
+  ],
+  "toolChoice": "auto",
+  "maxTokens": 4096,
+  "temperature": 0.2,
+  "requestId": "可选幂等 ID"
+}
+```
+
 响应：
 
-- 200：`{ content, model, dailyQuota, remainingQuota }`
+- 200：`{ content, model, dailyQuota, remainingQuota, toolCalls?, finishReason?, usage? }`（`usage` 含 `promptTokens`、`completionTokens`、`totalTokens`、`promptCacheHitTokens`）
 - 429：`{ error, dailyQuota, remainingQuota: 0 }`
 - 4xx/5xx：`{ error }`
 
-限制：
+安全限制：
 
 - 请求体最大 12 MB；
-- `systemPrompt` 最大 6000 字符；
-- `userPrompt` 最大 24000 字符；
-- 最多 3 张图片；
-- 图片仅允许 JPEG/PNG/WebP/GIF，并校验 Base64 与文件魔数；
+- 经典模式：`systemPrompt` 最大 6000 字符，`userPrompt` 最大 24000 字符；
+- Agent 模式：`system` 仅允许位于 `messages[0]`；纯文本总长度上限 160,000 字符（不计内联图片 base64）；内联 `image_url` 禁止外链 URL（防 SSRF），仅允许经魔数校验的 `data:image/...;base64,...`；
+- 最多 3 张图片；仅允许 JPEG/PNG/WebP/GIF，并校验 Base64 与文件魔数；
 - 上游超时 55 秒，响应最大 2 MB；
 - 配额通过 `reserve_ai_quota` 原子预占，成功 `succeeded`，失败/超时 `refunded`。
 
-## 7. 本地校验
+## 7. 服务器上线一键核对清单（云托管或自建服务器）
+
+后续上线自己的服务器（Supabase Cloud 或自有 VPS 自托管 Supabase Docker）时，按顺序核对这 6 步即可开箱可用：
+
+1. **初始化数据库**：在 SQL Editor 执行 `supabase/schema.sql`（若升级老库则执行 `supabase/migrations/20261205_v3_hardening.sql`）。
+2. **跑无痕自检**：在 SQL Editor 执行 `supabase/tests/v3_hardening_smoke.sql`，确认全断言通过并自动 `ROLLBACK`。
+3. **开启邮箱认证**：在 Auth Providers 启用 Email 登录（并按需配置自定义 SMTP）。
+4. **配置 Secrets 并部署 `ai-proxy`**：按第 3.3 节设置 `DEEPSEEK_API_KEY` 等环境变量并执行 `supabase functions deploy ai-proxy`。
+5. **注入客户端配置打包**：运行 `pwsh -File tools/package_windows.ps1 -SupabaseUrl "https://<你的域名>" -SupabaseAnonKey "<anon-key>"`。
+6. **端到端验收**：在 Windows 客户端注册/登录 → 触发「立即云同步」→ 切换至「官方托管 AI」提问一次确认 `tools` 与配额扣减均正常。
+
+## 8. 本地校验
 
 ```bash
 cd supabase/functions/ai-proxy
@@ -193,7 +230,7 @@ deno test index_test.ts
 
 数据库脚本可通过 PostgreSQL 解析器或 Supabase SQL Editor 校验。CI 中的 `edge-function` job 会执行 Deno 类型检查和单元测试。
 
-## 8. 安全说明
+## 9. 安全说明
 
 - `SUPABASE_ANON_KEY` 是公开客户端标识，不是服务端密钥。
 - `SUPABASE_SERVICE_ROLE_KEY`、`DEEPSEEK_API_KEY`、`DEEPSEEK_VISION_API_KEY` 只能保存在 Edge Function Secrets。

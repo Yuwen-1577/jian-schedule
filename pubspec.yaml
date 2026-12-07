@@ -1,7 +1,7 @@
 name: simple_schedule
 description: 简课表 - 大学生个人学习工作台 (Android & Windows)
 publish_to: 'none'
-version: 3.0.0-alpha.1+28
+version: 3.0.0-alpha.2+29
 
 environment:
   sdk: '>=3.11.0 <4.0.0'

@@ -19,12 +19,14 @@ class QuizSessionPage extends StatefulWidget {
     required this.subjectName,
     this.wrongOnly = false,
     this.initialChapter,
+    this.initialQuestionId,
   });
 
   final String subjectId;
   final String subjectName;
   final bool wrongOnly;
   final String? initialChapter;
+  final String? initialQuestionId;
 
   @override
   State<QuizSessionPage> createState() => _QuizSessionPageState();
@@ -49,10 +51,20 @@ class _QuizSessionPageState extends State<QuizSessionPage> {
     super.initState();
     _wrongOnly = widget.wrongOnly;
     _chapter = widget.initialChapter ?? '全部';
-    WidgetsBinding.instance.addPostFrameCallback((_) => _buildDeck());
+    WidgetsBinding.instance.addPostFrameCallback((_) => _initDeck());
   }
 
-  void _buildDeck() {
+  Future<void> _initDeck() async {
+    if (!mounted) return;
+    final ws = context.read<WorkspaceProvider>();
+    if (ws.questionsForSubject(widget.subjectId, wrongOnly: _wrongOnly).isEmpty) {
+      await ws.loadSubjectDetail(widget.subjectId);
+    }
+    if (!mounted) return;
+    _buildDeck(pinQuestionId: widget.initialQuestionId);
+  }
+
+  void _buildDeck({String? pinQuestionId}) {
     final ws = context.read<WorkspaceProvider>();
     final source = ws.questionsForSubject(
       widget.subjectId,
@@ -62,6 +74,13 @@ class _QuizSessionPageState extends State<QuizSessionPage> {
         ? List<QuizQuestion>.from(source)
         : source.where((q) => q.chapter == _chapter).toList();
     filtered.shuffle(_random);
+    if (pinQuestionId != null && pinQuestionId.isNotEmpty) {
+      final hitIdx = filtered.indexWhere((q) => q.id == pinQuestionId);
+      if (hitIdx > 0) {
+        final target = filtered.removeAt(hitIdx);
+        filtered.insert(0, target);
+      }
+    }
     setState(() {
       _deck = filtered;
       _index = 0;
