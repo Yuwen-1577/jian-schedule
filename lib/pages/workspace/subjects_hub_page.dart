@@ -8,6 +8,7 @@ import '../../theme/responsive.dart';
 import '../../utils/constants.dart';
 import '../../widgets/ai_assistant_sheet.dart';
 import '../../widgets/desktop_window_bar.dart';
+import '../../widgets/motion_widgets.dart';
 import 'subject_edit_dialog.dart';
 import 'subject_space_view.dart';
 
@@ -421,28 +422,34 @@ class _SubjectSummaryCardState extends State<_SubjectSummaryCard> {
         ? cs.primary
         : (_hovered ? accent.withValues(alpha: 0.65) : ws.subtleBorder);
 
-    return MouseRegion(
-      onEnter: (_) => setState(() => _hovered = true),
-      onExit: (_) => setState(() => _hovered = false),
-      child: Material(
-        color: bgColor,
-        borderRadius: BorderRadius.circular(10),
-        child: InkWell(
-          onTap: widget.onTap,
-          borderRadius: BorderRadius.circular(10),
-          child: Container(
-            padding: const EdgeInsets.symmetric(
-              horizontal: Gap.md,
-              vertical: 11,
+    return SpringTapScale(
+      pressedScale: 0.985,
+      child: MouseRegion(
+        onEnter: (_) => setState(() => _hovered = true),
+        onExit: (_) => setState(() => _hovered = false),
+        child: AnimatedContainer(
+          duration: AppMotion.duration(context, AppMotion.fastEffectsDuration),
+          curve: AppMotion.fastEffectsCurve,
+          decoration: BoxDecoration(
+            color: bgColor,
+            borderRadius: BorderRadius.circular(10),
+            border: Border.all(
+              color: borderColor,
+              width: widget.selected ? 1.2 : 0.75,
             ),
-            decoration: BoxDecoration(
+          ),
+          child: Material(
+            color: Colors.transparent,
+            borderRadius: BorderRadius.circular(10),
+            child: InkWell(
+              onTap: widget.onTap,
               borderRadius: BorderRadius.circular(10),
-              border: Border.all(
-                color: borderColor,
-                width: widget.selected ? 1.2 : 0.75,
-              ),
-            ),
-            child: Row(
+              child: Padding(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: Gap.md,
+                  vertical: 11,
+                ),
+                child: Row(
               children: [
                 Container(
                   width: 3.5,
@@ -604,6 +611,8 @@ class _SubjectSummaryCardState extends State<_SubjectSummaryCard> {
             ),
           ),
         ),
+      ),
+      ),
       ),
     );
   }

@@ -19,6 +19,7 @@ import '../services/wakeup_bin_import_helper.dart';
 import '../theme/app_theme.dart';
 import '../utils/constants.dart';
 import 'app_toast.dart';
+import 'motion_widgets.dart';
 
 class _PaletteAction {
   const _PaletteAction({
@@ -74,21 +75,19 @@ class DesktopCommandPalette extends StatefulWidget {
     required ValueChanged<DesktopSettingsTab> onOpenSettingsTab,
     ValueChanged<String>? onOpenAiAssistant,
   }) {
-    return showDialog<void>(
+    return showExpressiveDialog<void>(
       context: context,
-      barrierColor: Colors.black.withValues(alpha: 0.32),
-      builder: (_) => Align(
-        alignment: const Alignment(0, -0.32),
-        child: Material(
-          color: Colors.transparent,
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 560, maxHeight: 480),
-            child: DesktopCommandPalette(
-              onSelectTab: onSelectTab,
-              onSelectSubject: onSelectSubject,
-              onOpenSettingsTab: onOpenSettingsTab,
-              onOpenAiAssistant: onOpenAiAssistant,
-            ),
+      barrierColor: Colors.black.withValues(alpha: 0.30),
+      alignment: const Alignment(0, -0.32),
+      builder: (_) => Material(
+        color: Colors.transparent,
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 560, maxHeight: 480),
+          child: DesktopCommandPalette(
+            onSelectTab: onSelectTab,
+            onSelectSubject: onSelectSubject,
+            onOpenSettingsTab: onOpenSettingsTab,
+            onOpenAiAssistant: onOpenAiAssistant,
           ),
         ),
       ),

@@ -21,6 +21,7 @@ import '../utils/constants.dart';
 import '../widgets/app_toast.dart';
 import '../widgets/desktop_command_palette.dart';
 import '../widgets/desktop_window_bar.dart';
+import '../widgets/motion_widgets.dart';
 import '../widgets/quick_ai_overlay.dart';
 import '../widgets/sync_conflicts_dialog.dart';
 import 'ai/ai_chat_page.dart';
@@ -388,7 +389,7 @@ class _HomePageState extends State<HomePage> {
                           color: WorkspaceColors.of(context).subtleBorder,
                         ),
                         Expanded(
-                          child: IndexedStack(
+                          child: FadeThroughIndexedStack(
                             index: _currentIndex,
                             children: [
                               TodayWorkspacePage(
@@ -446,19 +447,26 @@ class _HomePageState extends State<HomePage> {
                               setState(() => _showQuickAiOverlay = true),
                         ),
                       ),
-                    if (showQuickAiFab && _showQuickAiOverlay)
-                      Positioned.fill(
-                        child: QuickAiCommandOverlay(
-                          contextLabel: overlayContextLabel,
-                          gatewayOverride: widget.gatewayOverride,
-                          dbOverride: widget.dbOverride,
-                          onClose: () =>
-                              setState(() => _showQuickAiOverlay = false),
-                          onJumpToFullAi: () => _selectDesktopTab(3),
-                          onOpenAiSettings: () =>
-                              _openDesktopSettings(DesktopSettingsTab.ai),
+                    Positioned.fill(
+                      child: IgnorePointer(
+                        ignoring: !(showQuickAiFab && _showQuickAiOverlay),
+                        child: ExpressiveOverlayTransition(
+                          visible: showQuickAiFab && _showQuickAiOverlay,
+                          alignment: Alignment.bottomRight,
+                          child: QuickAiCommandOverlay(
+                            key: const ValueKey('desktop_quick_ai_overlay'),
+                            contextLabel: overlayContextLabel,
+                            gatewayOverride: widget.gatewayOverride,
+                            dbOverride: widget.dbOverride,
+                            onClose: () =>
+                                setState(() => _showQuickAiOverlay = false),
+                            onJumpToFullAi: () => _selectDesktopTab(3),
+                            onOpenAiSettings: () =>
+                                _openDesktopSettings(DesktopSettingsTab.ai),
+                          ),
                         ),
                       ),
+                    ),
                     // Windows 全局文件拖放虚线遮罩（松手即切到 AI 助手并导入）
                     ValueListenableBuilder<bool>(
                       valueListenable: DesktopWindowService.instance.isFileDragging,
@@ -529,7 +537,7 @@ class _HomePageState extends State<HomePage> {
               Expanded(
                 child: Stack(
                   children: [
-                    IndexedStack(
+                    FadeThroughIndexedStack(
                       index: mobileIndex,
                       children: [
                         TodayWorkspacePage(
@@ -577,28 +585,35 @@ class _HomePageState extends State<HomePage> {
                               setState(() => _showQuickAiOverlay = true),
                         ),
                       ),
-                    if (showQuickAiFab && _showQuickAiOverlay)
-                      Positioned.fill(
-                        child: QuickAiCommandOverlay(
-                          contextLabel: overlayContextLabel,
-                          gatewayOverride: widget.gatewayOverride,
-                          dbOverride: widget.dbOverride,
-                          onClose: () =>
-                              setState(() => _showQuickAiOverlay = false),
-                          onJumpToFullAi: () => setState(() {
-                            _showQuickAiOverlay = false;
-                            _lastWorkspaceIndex = 3;
-                            _currentIndex = 3;
-                          }),
-                          onOpenAiSettings: () => Navigator.of(context).push(
-                            MaterialPageRoute(
-                              builder: (_) => const SettingsPage(
-                                initialTab: DesktopSettingsTab.ai,
+                    Positioned.fill(
+                      child: IgnorePointer(
+                        ignoring: !(showQuickAiFab && _showQuickAiOverlay),
+                        child: ExpressiveOverlayTransition(
+                          visible: showQuickAiFab && _showQuickAiOverlay,
+                          alignment: Alignment.bottomRight,
+                          child: QuickAiCommandOverlay(
+                            key: const ValueKey('mobile_quick_ai_overlay'),
+                            contextLabel: overlayContextLabel,
+                            gatewayOverride: widget.gatewayOverride,
+                            dbOverride: widget.dbOverride,
+                            onClose: () =>
+                                setState(() => _showQuickAiOverlay = false),
+                            onJumpToFullAi: () => setState(() {
+                              _showQuickAiOverlay = false;
+                              _lastWorkspaceIndex = 3;
+                              _currentIndex = 3;
+                            }),
+                            onOpenAiSettings: () => Navigator.of(context).push(
+                              MaterialPageRoute(
+                                builder: (_) => const SettingsPage(
+                                  initialTab: DesktopSettingsTab.ai,
+                                ),
                               ),
                             ),
                           ),
                         ),
                       ),
+                    ),
                   ],
                 ),
               ),
@@ -680,41 +695,45 @@ class _QuickAiCornerButton extends StatelessWidget {
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
     final wsColors = WorkspaceColors.of(context);
-    return Tooltip(
-      message: '快捷 AI 指令',
-      child: Material(
-        key: const Key('quick_ai_fab'),
-        color: wsColors.cardBg,
-        elevation: 3,
-        shadowColor: Colors.black.withValues(alpha: 0.16),
-        borderRadius: BorderRadius.circular(999),
-        child: InkWell(
-          onTap: onTap,
+    return SpringTapScale(
+      pressedScale: 0.94,
+      hoverScale: 1.03,
+      child: Tooltip(
+        message: '快捷 AI 指令',
+        child: Material(
+          key: const Key('quick_ai_fab'),
+          color: wsColors.cardBg,
+          elevation: 3,
+          shadowColor: Colors.black.withValues(alpha: 0.16),
           borderRadius: BorderRadius.circular(999),
-          child: Container(
-            height: 40,
-            padding: const EdgeInsets.symmetric(horizontal: 13),
-            decoration: BoxDecoration(
-              borderRadius: BorderRadius.circular(999),
-              border: Border.all(
-                color: cs.primary.withValues(alpha: 0.35),
-                width: 0.85,
-              ),
-            ),
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Icon(Icons.auto_awesome, size: 17, color: cs.primary),
-                const SizedBox(width: 6),
-                Text(
-                  'AI',
-                  style: AppTypography.uiStyle(
-                    fontSize: 12.5,
-                    fontWeight: FontWeight.w700,
-                    color: cs.primary,
-                  ),
+          child: InkWell(
+            onTap: onTap,
+            borderRadius: BorderRadius.circular(999),
+            child: Container(
+              height: 40,
+              padding: const EdgeInsets.symmetric(horizontal: 13),
+              decoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(999),
+                border: Border.all(
+                  color: cs.primary.withValues(alpha: 0.35),
+                  width: 0.85,
                 ),
-              ],
+              ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(Icons.auto_awesome, size: 17, color: cs.primary),
+                  const SizedBox(width: 6),
+                  Text(
+                    'AI',
+                    style: AppTypography.uiStyle(
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w700,
+                      color: cs.primary,
+                    ),
+                  ),
+                ],
+              ),
             ),
           ),
         ),
@@ -1370,51 +1389,78 @@ class _SidebarNavItem extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
-    return Material(
-      color: selected
-          ? cs.onSurface.withValues(alpha: 0.075)
-          : Colors.transparent,
-      borderRadius: BorderRadius.circular(6),
-      child: InkWell(
-        onTap: onTap,
-        borderRadius: BorderRadius.circular(6),
-        child: SizedBox(
-          height: 31,
-          child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 8),
-            child: Row(
-              children: [
-                Icon(
-                  selected ? selectedIcon : icon,
-                  size: 16,
-                  color: selected ? cs.primary : cs.onSurfaceVariant,
-                ),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: Text(
-                    label,
-                    style: TextStyle(
-                      fontSize: 13,
-                      fontWeight: selected ? FontWeight.w600 : FontWeight.w400,
-                      color: selected
-                          ? cs.onSurface
-                          : cs.onSurface.withValues(alpha: 0.86),
+    return SpringTapScale(
+      pressedScale: 0.984,
+      child: AnimatedContainer(
+        duration: AppMotion.duration(context, AppMotion.fastEffectsDuration),
+        curve: AppMotion.fastEffectsCurve,
+        decoration: BoxDecoration(
+          color: selected
+              ? cs.onSurface.withValues(alpha: 0.08)
+              : Colors.transparent,
+          borderRadius: BorderRadius.circular(7),
+        ),
+        child: Material(
+          color: Colors.transparent,
+          borderRadius: BorderRadius.circular(7),
+          child: InkWell(
+            onTap: onTap,
+            borderRadius: BorderRadius.circular(7),
+            child: SizedBox(
+              height: 31,
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 8),
+                child: Row(
+                  children: [
+                    AnimatedContainer(
+                      duration: AppMotion.duration(
+                        context,
+                        AppMotion.fastEffectsDuration,
+                      ),
+                      curve: AppMotion.spatialEnterCurve,
+                      width: selected ? 2.5 : 0,
+                      height: selected ? 14 : 0,
+                      margin: EdgeInsets.only(right: selected ? 6 : 0),
+                      decoration: BoxDecoration(
+                        color: cs.primary,
+                        borderRadius: BorderRadius.circular(99),
+                      ),
                     ),
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                  ),
-                ),
-                if (badge != null)
-                  Text(
-                    badge!,
-                    style: TextStyle(
-                      fontSize: 11.5,
-                      fontWeight: FontWeight.w600,
+                    Icon(
+                      selected ? selectedIcon : icon,
+                      size: 16,
                       color: selected ? cs.primary : cs.onSurfaceVariant,
-                      fontFeatures: tabularFigureFeatures,
                     ),
-                  ),
-              ],
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        label,
+                        style: TextStyle(
+                          fontSize: 13,
+                          fontWeight: selected
+                              ? FontWeight.w600
+                              : FontWeight.w500,
+                          color: selected
+                              ? cs.onSurface
+                              : cs.onSurface.withValues(alpha: 0.86),
+                        ),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                    if (badge != null)
+                      Text(
+                        badge!,
+                        style: TextStyle(
+                          fontSize: 11.5,
+                          fontWeight: FontWeight.w600,
+                          color: selected ? cs.primary : cs.onSurfaceVariant,
+                          fontFeatures: tabularFigureFeatures,
+                        ),
+                      ),
+                  ],
+                ),
+              ),
             ),
           ),
         ),

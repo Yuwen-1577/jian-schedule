@@ -19,7 +19,7 @@ $pubspec = Get-Content -Raw -Path (Join-Path $RepoRoot "pubspec.yaml")
 if ($pubspec -match '(?m)^version:\s*([^\+\r\n]+)') {
   $AppVersion = $Matches[1].Trim()
 } else {
-  $AppVersion = "3.0.0-alpha.2"
+  $AppVersion = "3.0.0-alpha.3"
 }
 
 Write-Host "==> Packaging SimpleSchedule v$AppVersion (Windows x64)" -ForegroundColor Cyan

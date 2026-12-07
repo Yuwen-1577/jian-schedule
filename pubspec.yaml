@@ -1,7 +1,7 @@
 name: simple_schedule
 description: 简课表 - 大学生个人学习工作台 (Android & Windows)
 publish_to: 'none'
-version: 3.0.0-alpha.2+29
+version: 3.0.0-alpha.3+30
 
 environment:
   sdk: '>=3.11.0 <4.0.0'
@@ -9,12 +9,15 @@ environment:
 dependencies:
   flutter:
     sdk: flutter
+  flutter_localizations:
+    sdk: flutter
+  animations: ^2.1.0
   provider: ^6.1.1
   sqflite: ^2.3.0
   path: ^1.8.3
   shared_preferences: ^2.2.2
   uuid: ^4.2.1
-  intl: ^0.19.0
+  intl: ^0.20.2
   flutter_colorpicker: ^1.0.3
   path_provider: ^2.1.1
   file_picker: ^8.0.0
@@ -37,3 +40,34 @@ dev_dependencies:
 
 flutter:
   uses-material-design: true
+  fonts:
+    - family: Inter
+      fonts:
+        - asset: assets/fonts/Inter-Regular.ttf
+          weight: 400
+        - asset: assets/fonts/Inter-Medium.ttf
+          weight: 500
+        - asset: assets/fonts/Inter-SemiBold.ttf
+          weight: 600
+        - asset: assets/fonts/Inter-Bold.ttf
+          weight: 700
+    - family: NotoSansSC
+      fonts:
+        - asset: assets/fonts/NotoSansSC-Regular.ttf
+          weight: 400
+        - asset: assets/fonts/NotoSansSC-Medium.ttf
+          weight: 500
+        - asset: assets/fonts/NotoSansSC-SemiBold.ttf
+          weight: 600
+        - asset: assets/fonts/NotoSansSC-Bold.ttf
+          weight: 700
+    - family: NotoSerifSC
+      fonts:
+        - asset: assets/fonts/NotoSerifSC-SemiBold.ttf
+          weight: 600
+        - asset: assets/fonts/NotoSerifSC-Bold.ttf
+          weight: 700
+    - family: CascadiaMono
+      fonts:
+        - asset: assets/fonts/CascadiaMono.ttf
+          weight: 400

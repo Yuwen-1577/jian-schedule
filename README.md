@@ -1,8 +1,8 @@
 # 简课表 (Simple Schedule)
 
-简课表 V3 是一个 **Local-First（本地优先）** 的大学生课程与学习工作台。当前阶段以 **Windows V3 桌面工作台与云端后端完备化** 为优先，已推进至 `v3.0.0-alpha.2`；Android V3 专项暂缓，待后续统一收口。
+简课表 V3 是一个 **Local-First（本地优先）** 的大学生课程与学习工作台。当前阶段以 **Windows V3 桌面工作台与云端后端完备化** 为优先，已推进至 `v3.0.0-alpha.3`；Android V3 专项暂缓，待后续统一收口。
 
-- 当前版本：`3.0.0-alpha.2`
+- 当前版本：`3.0.0-alpha.3`
 - Windows x64 预览发布：[GitHub Releases](../../releases)
 - 未登录、未配置云端时，核心课表、学习工作台与 BYOK AI 助手完全离线/直连可用。
 - 云同步和官方托管 AI 均为可选能力；客户端不会默认上传课程、笔记或错题。
@@ -18,6 +18,7 @@
 - 纯 Dart 轻量 Agent Harness：独立 AI 对话工作台 + 悬浮快问面板，5 个原生工具（查课表/待办/学习数据/暂存写入/单科隔离出题），内嵌声明式交互卡片与图表（Generative UI），SQLite v7 Append-Only 对话账本 + DeepSeek KV Prefix Cache 友好派生窗口 + 自动/手动 `/compact` 压缩。
 - AI 写入先预览再原子提交，支持版本保护的一键撤销与冲突跳过提示。
 - Windows 桌面原生体验：无边框融合标题栏、系统托盘与关闭最小化到托盘、Windows 本地课前与 DDL/考试提醒、`Ctrl+K` 全局检索（课程/DDL/Markdown 笔记正文/跨课程题库直达刷题）、文件拖放与剪贴板贴图、同步冲突恢复 UI、本地安全恢复点管理。
+- 商业级开源混排字体与高帧率动效：内置 SIL OFL 1.1 开源 `Inter` + 思源黑体四字重 + 思源宋体 + `CascadiaMono`，支持「现代极简黑体 / 温润书卷体 / 系统原生字体」实时切换；引入 Google 官方 `animations` 与 M3 Expressive 物理弹簧 + GPU `RasterCache` 纹理缓存级丝滑转场。
 - V3 全量备份与自动恢复点，覆盖课程、任务、笔记、题库和错题记录。
 - PDF、DOCX、PPTX、XLSX、Markdown、文本和图片附件提取。
 - WakeUp `.bin` 课表导入。
@@ -201,6 +202,14 @@ GitHub Actions 覆盖：
 当前发布门禁以 Windows V3 与后端稳定为优先；Android job 保留用于回归，但 Android V3 Release 暂缓。
 
 ## 更新日志
+
+### v3.0.0-alpha.3 (2026-12-08) [Windows 桌面预览版]
+
+- **商业级开源混排字体体系（100% SIL OFL 1.1）**：内置光学调优的静态四字重 `Inter`（`420/515/610/710`，英数与等宽数字）、四字重思源黑体 `NotoSansSC`（`425/520/620/720`，8,109 常用与学术字符全覆盖，彻底消除 Windows 灰度渲染偏细与微软雅黑缺少中字重的问题）、编辑感大标题思源宋体 `NotoSerifSC`（`620/720`）与代码等宽字体 `CascadiaMono`；启用 `flutter_localizations` + `Locale('zh', 'CN')` 确保正确中文标点与字形整形。
+- **三套排版预设实时秒切**：在桌面与移动端「外观与主题」中新增「排版字体风格」切换器，支持 **现代极简黑体**（默认）、**温润书卷体**（思源宋体标题 + 黑体正文）、**系统原生字体** 三套预设持久化并跳过整树 `AnimatedTheme` 重绘实现 0ms 秒切。
+- **Google `animations` + M3 Expressive 物理弹簧动效体系**：新增 `AppMotion` 双轨分层 Token（Spatial 物理弹簧 + Effects 临界阻尼曲线）与全站高帧率动效原语（`FadeThroughIndexedStack`、`SharedAxisSwitcher`、`SpringTapScale`、`showExpressiveDialog`、`ExpressiveOverlayTransition`），桌面路由全面升级为 `SharedAxisPageTransitionsBuilder`，并严格尊重系统「减少动画」无障碍设置。
+- **Windows 120fps GPU 渲染优化**：全屏切页、设置子面板、`Ctrl+K` 命令面板与右下角 AI 浮层统一采用 `RepaintBoundary` + 纯 GPU 平移/透明度（translation-only），彻底规避 Windows Skia 下中文字形逐帧缩放重光栅化掉帧；AI 历史侧栏改用 `OverflowBox` 锁定内部宽度消除折叠期文本重排；优化 `SpringTapScale` 弹簧收敛容差消除长尾微振。
+- **质量保障**：`flutter analyze` 0 issues，`flutter test` **220/220** 全部通过（新增 3 预设排版测试、380dp+1.35x 防溢出测试及 M3 动效原语测试），Windows x64 Release AOT 实机验收通过。
 
 ### v3.0.0-alpha.2 (2026-12-07) [Windows 桌面预览版]
 

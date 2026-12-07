@@ -645,36 +645,79 @@ class _AiChatPageState extends State<AiChatPage> {
             child: Row(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                if (_sidebarExpanded) ...[
-                  SizedBox(
-                    width: 260,
-                    child: _buildHistorySidebar(
-                      context,
-                      chat: chat,
-                      settings: settings,
-                      cloud: cloud,
-                      inDrawer: false,
+                AnimatedSwitcher(
+                  duration: AppMotion.duration(
+                    context,
+                    AppMotion.defaultEffectsDuration,
+                  ),
+                  reverseDuration: AppMotion.duration(
+                    context,
+                    AppMotion.modalExitDuration,
+                  ),
+                  switchInCurve: AppMotion.spatialEnterCurve,
+                  switchOutCurve: AppMotion.spatialExitCurve,
+                  transitionBuilder: (child, animation) => ClipRect(
+                    child: SizeTransition(
+                      axis: Axis.horizontal,
+                      axisAlignment: 1.0,
+                      sizeFactor: animation,
+                      child: FadeTransition(opacity: animation, child: child),
                     ),
                   ),
-                  VerticalDivider(
-                    width: 1,
-                    color: WorkspaceColors.of(context).subtleBorder,
-                  ),
-                ],
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: [
-                      _buildDesktopHeader(context, chat, settings, cloud),
-                      Expanded(
-                        child: _buildMainCanvas(
-                          context,
-                          chat: chat,
-                          settings: settings,
-                          wide: true,
+                  child: _sidebarExpanded
+                      ? RepaintBoundary(
+                          key: const ValueKey('ai_history_sidebar_open'),
+                          child: SizedBox(
+                            width: 261,
+                            child: OverflowBox(
+                              minWidth: 261,
+                              maxWidth: 261,
+                              alignment: Alignment.centerRight,
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                crossAxisAlignment: CrossAxisAlignment.stretch,
+                                children: [
+                                  SizedBox(
+                                    width: 260,
+                                    child: _buildHistorySidebar(
+                                      context,
+                                      chat: chat,
+                                      settings: settings,
+                                      cloud: cloud,
+                                      inDrawer: false,
+                                    ),
+                                  ),
+                                  VerticalDivider(
+                                    width: 1,
+                                    color: WorkspaceColors.of(
+                                      context,
+                                    ).subtleBorder,
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                        )
+                      : const SizedBox.shrink(
+                          key: ValueKey('ai_history_sidebar_closed'),
                         ),
-                      ),
-                    ],
+                ),
+                Expanded(
+                  child: RepaintBoundary(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        _buildDesktopHeader(context, chat, settings, cloud),
+                        Expanded(
+                          child: _buildMainCanvas(
+                            context,
+                            chat: chat,
+                            settings: settings,
+                            wide: true,
+                          ),
+                        ),
+                      ],
+                    ),
                   ),
                 ),
               ],
@@ -1168,8 +1211,8 @@ class _AiChatPageState extends State<AiChatPage> {
                             Flexible(
                               child: Text(
                                 '你好，有什么我能帮你的吗？',
-                                style: AppTypography.uiStyle(
-                                  fontSize: wide ? 22 : 18,
+                                style: AppTypography.displayStyle(
+                                  fontSize: wide ? 23 : 18,
                                   fontWeight: FontWeight.w700,
                                   color: cs.onSurface,
                                   letterSpacing: -0.3,

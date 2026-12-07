@@ -1,8 +1,11 @@
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
+import 'app_motion.dart';
+export 'app_motion.dart';
+
 /// 简课表 v3 设计 Token 体系 — Things 3 / Claude / Linear 编辑感极简风
-/// 暖纸底色、极细 0.75px 边框、零浑浊投影、清晰的排版字重与等宽数字。
+/// 暖纸底色、极细 0.75px 边框、零浑浊投影、Inter + 思源黑体/宋体混排与 Google M3 Expressive 物理动效。
 
 // ── 间距 ──────────────────────────────────────────
 abstract class Gap {
@@ -22,14 +25,34 @@ abstract class AppRadius {
   static const double full = 999;
 }
 
-// ── 动效节奏 ──────────────────────────────────────
-abstract class AppMotion {
-  static const Duration fast = Duration(milliseconds: 160);
-  static const Duration standard = Duration(milliseconds: 240);
-  static const Curve easeOut = Curves.easeOutCubic;
+/// 排版字体预设（可在「设置 → 外观与主题」实时切换）
+enum AppFontPreset {
+  modernSans(
+    'modern_sans',
+    '现代极简黑体',
+    'Inter（英数）+ 思源黑体四字重，锐利通透（推荐）',
+  ),
+  editorialSerif(
+    'editorial_serif',
+    '温润书卷体',
+    '思源宋体标题 + Inter & 思源黑体正文（Claude 编辑感）',
+  ),
+  systemNative(
+    'system_native',
+    '系统原生字体',
+    '优先本机 HarmonyOS Sans / MiSans / 微软雅黑',
+  );
 
-  static Duration duration(BuildContext context, Duration base) {
-    return MediaQuery.disableAnimationsOf(context) ? Duration.zero : base;
+  const AppFontPreset(this.id, this.label, this.subtitle);
+  final String id;
+  final String label;
+  final String subtitle;
+
+  static AppFontPreset fromId(String? value) {
+    return AppFontPreset.values.firstWhere(
+      (e) => e.id == value,
+      orElse: () => AppFontPreset.modernSans,
+    );
   }
 }
 
@@ -144,39 +167,126 @@ class WorkspaceColors extends ThemeExtension<WorkspaceColors> {
 const List<FontFeature> tabularFigureFeatures = [FontFeature.tabularFigures()];
 
 /// 应用字体配置与排版样式辅助（统一 Windows / Apple / Android / Web 中英混排度量）。
+///
+/// 内置 SIL OFL 1.1 开源字体：
+/// - `Inter`（420/515/610/710 光学调优英数与等宽数字）；
+/// - `NotoSansSC`（425/520/620/720 真四字重中文无衬线，消除 Windows 灰度渲染偏细发虚与雅黑缺 w500 问题）；
+/// - `NotoSerifSC`（620/720 书卷体编辑感大标题，可选）；
+/// - `CascadiaMono`（代码与快捷键等宽字体）。
 abstract final class AppTypography {
+  static const String latinUiFont = 'Inter';
+  static const String cjkSansFont = 'NotoSansSC';
+  static const String cjkSerifFont = 'NotoSerifSC';
+  static const String bundledMonoFont = 'CascadiaMono';
+
+  static AppFontPreset _activePreset = AppFontPreset.modernSans;
+  static AppFontPreset get activePreset => _activePreset;
+
+  static void setActivePreset(AppFontPreset preset) {
+    _activePreset = preset;
+  }
+
   static const List<String> fontFamilyFallback = [
-    'Microsoft YaHei UI',
+    cjkSansFont,
+    'HarmonyOS Sans SC',
+    'MiSans',
     'PingFang SC',
     'Noto Sans SC',
     'Noto Sans CJK SC',
+    'Microsoft YaHei UI',
     'Segoe UI',
     'sans-serif',
   ];
 
+  static const List<String> systemFontFamilyFallback = [
+    'HarmonyOS Sans SC',
+    'MiSans',
+    'PingFang SC',
+    'Noto Sans SC',
+    'Noto Sans CJK SC',
+    'Microsoft YaHei UI',
+    'Segoe UI',
+    'sans-serif',
+  ];
+
+  static const List<String> editorialDisplayFallback = [
+    latinUiFont,
+    cjkSansFont,
+    'Noto Serif SC',
+    'Microsoft YaHei UI',
+    'serif',
+  ];
+
   static const List<String> monoFontFamilyFallback = [
+    bundledMonoFont,
     'Consolas',
     'Cascadia Mono',
+    cjkSansFont,
     'Microsoft YaHei UI',
     'PingFang SC',
     'Noto Sans SC',
     'monospace',
   ];
 
-  static String? get fontFamily {
-    if (kIsWeb) return null;
-    return switch (defaultTargetPlatform) {
-      TargetPlatform.windows => 'Microsoft YaHei UI',
-      TargetPlatform.iOS || TargetPlatform.macOS => 'PingFang SC',
-      _ => null,
-    };
+  static String? fontFamilyFor(AppFontPreset preset) {
+    if (preset == AppFontPreset.systemNative) {
+      if (kIsWeb) return null;
+      return switch (defaultTargetPlatform) {
+        TargetPlatform.windows => 'Microsoft YaHei UI',
+        TargetPlatform.iOS || TargetPlatform.macOS => 'PingFang SC',
+        _ => null,
+      };
+    }
+    return latinUiFont;
   }
 
+  static List<String> fallbackFor(AppFontPreset preset) {
+    return preset == AppFontPreset.systemNative
+        ? systemFontFamilyFallback
+        : fontFamilyFallback;
+  }
+
+  static String? get fontFamily => fontFamilyFor(_activePreset);
+
   static String get monoFontFamily {
-    if (!kIsWeb && defaultTargetPlatform == TargetPlatform.windows) {
-      return 'Consolas';
+    if (_activePreset == AppFontPreset.systemNative) {
+      if (!kIsWeb && defaultTargetPlatform == TargetPlatform.windows) {
+        return 'Consolas';
+      }
+      return 'monospace';
     }
-    return 'monospace';
+    return bundledMonoFont;
+  }
+
+  /// 标题/欢迎语专用样式：在「温润书卷体」预设下自动启用思源宋体编辑感标题。
+  static TextStyle displayStyle({
+    double? fontSize,
+    FontWeight? fontWeight,
+    Color? color,
+    double? height,
+    double? letterSpacing,
+    List<FontFeature>? fontFeatures,
+  }) {
+    if (_activePreset == AppFontPreset.editorialSerif) {
+      return TextStyle(
+        fontFamily: cjkSerifFont,
+        fontFamilyFallback: editorialDisplayFallback,
+        fontSize: fontSize,
+        fontWeight: fontWeight ?? FontWeight.w600,
+        color: color,
+        height: height,
+        letterSpacing: letterSpacing,
+        fontFeatures: fontFeatures,
+      );
+    }
+    return uiStyle(
+      fontSize: fontSize,
+      fontWeight: fontWeight ?? FontWeight.w700,
+      color: color,
+      height: height,
+      letterSpacing: letterSpacing,
+      fontFeatures: fontFeatures,
+    );
   }
 
   static TextStyle uiStyle({
@@ -192,7 +302,7 @@ abstract final class AppTypography {
   }) {
     return TextStyle(
       fontFamily: fontFamily,
-      fontFamilyFallback: fontFamilyFallback,
+      fontFamilyFallback: fallbackFor(_activePreset),
       fontSize: fontSize,
       fontWeight: fontWeight,
       fontStyle: fontStyle,
@@ -233,7 +343,11 @@ abstract final class AppTypography {
 }
 
 /// 构建浅色主题（暖纸编辑感）
-ThemeData buildLightTheme(Color seed) {
+ThemeData buildLightTheme(
+  Color seed, {
+  AppFontPreset fontPreset = AppFontPreset.modernSans,
+}) {
+  AppTypography.setActivePreset(fontPreset);
   final cs = ColorScheme.fromSeed(
     seedColor: seed,
     brightness: Brightness.light,
@@ -252,11 +366,15 @@ ThemeData buildLightTheme(Color seed) {
     outlineVariant: const Color(0xFFE6E2D8),
   );
 
-  return _buildTheme(warmCs, WorkspaceColors.light);
+  return _buildTheme(warmCs, WorkspaceColors.light, fontPreset: fontPreset);
 }
 
 /// 构建深色主题（低饱和暖炭墨 — 复刻 Claude / Linear 深色质感）
-ThemeData buildDarkTheme(Color seed) {
+ThemeData buildDarkTheme(
+  Color seed, {
+  AppFontPreset fontPreset = AppFontPreset.modernSans,
+}) {
+  AppTypography.setActivePreset(fontPreset);
   final cs = ColorScheme.fromSeed(seedColor: seed, brightness: Brightness.dark);
   final isDefaultTerracotta = seed.toARGB32() == 0xFFC6613F;
 
@@ -283,10 +401,14 @@ ThemeData buildDarkTheme(Color seed) {
     outlineVariant: const Color(0xFF2E2D2A),
   );
 
-  return _buildTheme(warmCs, WorkspaceColors.dark);
+  return _buildTheme(warmCs, WorkspaceColors.dark, fontPreset: fontPreset);
 }
 
-ThemeData _buildTheme(ColorScheme cs, WorkspaceColors ws) {
+ThemeData _buildTheme(
+  ColorScheme cs,
+  WorkspaceColors ws, {
+  required AppFontPreset fontPreset,
+}) {
   final isDark = cs.brightness == Brightness.dark;
   final primaryIsDark =
       ThemeData.estimateBrightnessForColor(cs.primary) == Brightness.dark;
@@ -298,36 +420,61 @@ ThemeData _buildTheme(ColorScheme cs, WorkspaceColors ws) {
   );
   final baseColorTheme = isDark ? typography.white : typography.black;
   final primaryColorTheme = primaryIsDark ? typography.white : typography.black;
+  final resolvedFamily = AppTypography.fontFamilyFor(fontPreset);
+  final resolvedFallback = AppTypography.fallbackFor(fontPreset);
 
-  final textTheme = typography.dense
-      .merge(baseColorTheme)
-      .apply(
-        bodyColor: cs.onSurface,
-        displayColor: cs.onSurface,
-        decorationColor: cs.onSurface,
-        fontFamily: AppTypography.fontFamily,
-        fontFamilyFallback: AppTypography.fontFamilyFallback,
-      );
-  final primaryTextTheme = typography.dense
-      .merge(primaryColorTheme)
-      .apply(
-        fontFamily: AppTypography.fontFamily,
-        fontFamilyFallback: AppTypography.fontFamilyFallback,
-      );
+  TextTheme applyEditorialHeadings(TextTheme base) {
+    if (fontPreset != AppFontPreset.editorialSerif) return base;
+    TextStyle? serifOf(TextStyle? s) => s?.copyWith(
+      fontFamily: AppTypography.cjkSerifFont,
+      fontFamilyFallback: AppTypography.editorialDisplayFallback,
+      fontWeight: FontWeight.w600,
+    );
+    return base.copyWith(
+      displayLarge: serifOf(base.displayLarge),
+      displayMedium: serifOf(base.displayMedium),
+      displaySmall: serifOf(base.displaySmall),
+      headlineLarge: serifOf(base.headlineLarge),
+      headlineMedium: serifOf(base.headlineMedium),
+      headlineSmall: serifOf(base.headlineSmall),
+      titleLarge: serifOf(base.titleLarge),
+    );
+  }
+
+  final textTheme = applyEditorialHeadings(
+    typography.dense
+        .merge(baseColorTheme)
+        .apply(
+          bodyColor: cs.onSurface,
+          displayColor: cs.onSurface,
+          decorationColor: cs.onSurface,
+          fontFamily: resolvedFamily,
+          fontFamilyFallback: resolvedFallback,
+        ),
+  );
+  final primaryTextTheme = applyEditorialHeadings(
+    typography.dense
+        .merge(primaryColorTheme)
+        .apply(
+          fontFamily: resolvedFamily,
+          fontFamilyFallback: resolvedFallback,
+        ),
+  );
 
   return ThemeData(
     useMaterial3: true,
     colorScheme: cs,
     brightness: cs.brightness,
     visualDensity: VisualDensity.adaptivePlatformDensity,
-    fontFamily: AppTypography.fontFamily,
-    fontFamilyFallback: AppTypography.fontFamilyFallback,
+    fontFamily: resolvedFamily,
+    fontFamilyFallback: resolvedFallback,
     typography: typography,
     textTheme: textTheme,
     primaryTextTheme: primaryTextTheme,
     scaffoldBackgroundColor: cs.surface,
     hoverColor: cs.onSurface.withValues(alpha: 0.045),
     splashFactory: InkSparkle.splashFactory,
+    pageTransitionsTheme: AppMotion.pageTransitionsTheme,
     extensions: [ws],
 
     // ── AppBar ──

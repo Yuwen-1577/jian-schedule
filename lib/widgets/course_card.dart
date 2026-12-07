@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import '../models/course.dart';
 import '../theme/app_theme.dart';
 import '../utils/constants.dart';
+import 'motion_widgets.dart';
 
 class CourseCard extends StatefulWidget {
   final Course course;
@@ -92,17 +93,22 @@ class _CourseCardState extends State<CourseCard> {
               '另有${widget.stackCount! - 1}门重叠课程',
           ].join('，'),
           child: ExcludeSemantics(
-            child: Material(
-              color: Colors.transparent,
-              child: InkWell(
-                onTap: widget.onTap,
-                onSecondaryTapDown: widget.onSecondaryTap != null
-                    ? (details) => widget.onSecondaryTap!(details.globalPosition)
-                    : null,
-                borderRadius: BorderRadius.circular(
-                  ScheduleDim.courseCardRadius,
+            child: SpringTapScale(
+              pressedScale: 0.974,
+              enabled: widget.onTap != null,
+              child: Material(
+                color: Colors.transparent,
+                child: InkWell(
+                  onTap: widget.onTap,
+                  onSecondaryTapDown: widget.onSecondaryTap != null
+                      ? (details) =>
+                            widget.onSecondaryTap!(details.globalPosition)
+                      : null,
+                  borderRadius: BorderRadius.circular(
+                    ScheduleDim.courseCardRadius,
+                  ),
+                  child: content,
                 ),
-                child: content,
               ),
             ),
           ),
@@ -156,10 +162,8 @@ class _CourseCardState extends State<CourseCard> {
       child: ClipRRect(
         borderRadius: BorderRadius.circular(ScheduleDim.courseCardRadius),
         child: AnimatedContainer(
-          duration: AppMotion.duration(
-            context,
-            const Duration(milliseconds: 120),
-          ),
+          duration: AppMotion.duration(context, AppMotion.fastEffectsDuration),
+          curve: AppMotion.fastEffectsCurve,
           decoration: BoxDecoration(
             color: bgColor,
             borderRadius: BorderRadius.circular(ScheduleDim.courseCardRadius),

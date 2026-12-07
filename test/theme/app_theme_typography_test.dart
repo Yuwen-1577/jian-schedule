@@ -5,15 +5,21 @@ import 'package:provider/provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:simple_schedule/models/workspace/course_note.dart';
 import 'package:simple_schedule/pages/settings/ocr_config_section.dart';
+import 'package:simple_schedule/pages/settings/theme_section.dart';
 import 'package:simple_schedule/pages/workspace/note_editor_page.dart';
 import 'package:simple_schedule/providers/settings_provider.dart';
 import 'package:simple_schedule/services/server_contracts.dart';
 import 'package:simple_schedule/theme/app_theme.dart';
 
 void main() {
+  tearDown(() {
+    AppTypography.setActivePreset(AppFontPreset.modernSans);
+  });
+
   void assertStyleHasFont(
     TextStyle? style, {
     required String? expectedFontFamily,
+    required String expectedFallback,
     required String label,
   }) {
     expect(style, isNotNull, reason: '$label should not be null');
@@ -26,14 +32,15 @@ void main() {
     }
     expect(
       style!.fontFamilyFallback,
-      contains('Microsoft YaHei UI'),
-      reason: '$label must include CJK fontFamilyFallback',
+      contains(expectedFallback),
+      reason: '$label must include CJK fontFamilyFallback ($expectedFallback)',
     );
   }
 
   void assertTextThemeFonts(
     TextTheme textTheme, {
     required String? expectedFontFamily,
+    required String expectedFallback,
     required String label,
   }) {
     final styles = <String, TextStyle?>{
@@ -57,6 +64,7 @@ void main() {
       assertStyleHasFont(
         entry.value,
         expectedFontFamily: expectedFontFamily,
+        expectedFallback: expectedFallback,
         label: '$label.${entry.key}',
       );
       expect(
@@ -67,31 +75,63 @@ void main() {
     }
   }
 
-  group('AppTypography & ThemeData on Windows', () {
-    test('AppTypography resolves Windows UI and monospace fonts', () {
+  group('AppTypography & ThemeData presets', () {
+    test('Default modernSans uses bundled Inter + NotoSansSC + CascadiaMono', () {
+      debugDefaultTargetPlatformOverride = TargetPlatform.windows;
+      addTearDown(() => debugDefaultTargetPlatformOverride = null);
+      AppTypography.setActivePreset(AppFontPreset.modernSans);
+
+      expect(AppTypography.fontFamily, equals('Inter'));
+      expect(AppTypography.monoFontFamily, equals('CascadiaMono'));
+
+      final ui = AppTypography.uiStyle(fontSize: 13, fontWeight: FontWeight.w500);
+      expect(ui.fontFamily, equals('Inter'));
+      expect(
+        ui.fontFamilyFallback,
+        containsAll(['NotoSansSC', 'Microsoft YaHei UI', 'PingFang SC']),
+      );
+
+      final mono = AppTypography.monoStyle(fontSize: 13, height: 1.55);
+      expect(mono.fontFamily, equals('CascadiaMono'));
+      expect(
+        mono.fontFamilyFallback,
+        containsAll(['CascadiaMono', 'Consolas', 'NotoSansSC']),
+      );
+
+      final display = AppTypography.displayStyle(fontSize: 22);
+      expect(display.fontFamily, equals('Inter'));
+    });
+
+    test('editorialSerif applies NotoSerifSC to display/headline/titleLarge', () {
       debugDefaultTargetPlatformOverride = TargetPlatform.windows;
       addTearDown(() => debugDefaultTargetPlatformOverride = null);
 
-      expect(AppTypography.fontFamily, equals('Microsoft YaHei UI'));
-      expect(AppTypography.monoFontFamily, equals('Consolas'));
+      final theme = buildLightTheme(
+        const Color(0xFFC6613F),
+        fontPreset: AppFontPreset.editorialSerif,
+      );
 
-      final ui = AppTypography.uiStyle(fontSize: 13, fontWeight: FontWeight.w500);
-      expect(ui.fontFamily, equals('Microsoft YaHei UI'));
-      expect(ui.fontFamilyFallback, containsAll(['Microsoft YaHei UI', 'PingFang SC', 'Noto Sans SC']));
-
-      final mono = AppTypography.monoStyle(fontSize: 13, height: 1.55);
-      expect(mono.fontFamily, equals('Consolas'));
-      expect(mono.fontFamily, isNot(equals('monospace')));
+      expect(AppTypography.activePreset, equals(AppFontPreset.editorialSerif));
+      expect(AppTypography.displayStyle().fontFamily, equals('NotoSerifSC'));
+      expect(theme.textTheme.displayLarge?.fontFamily, equals('NotoSerifSC'));
+      expect(theme.textTheme.headlineMedium?.fontFamily, equals('NotoSerifSC'));
+      expect(theme.textTheme.titleLarge?.fontFamily, equals('NotoSerifSC'));
+      expect(theme.textTheme.bodyMedium?.fontFamily, equals('Inter'));
       expect(
-        mono.fontFamilyFallback,
-        containsAll(['Consolas', 'Microsoft YaHei UI', 'PingFang SC']),
+        theme.textTheme.bodyMedium?.fontFamilyFallback,
+        contains('NotoSansSC'),
       );
     });
 
-    test('AppTypography resolves Apple and Android fonts cleanly', () {
-      debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
-      addTearDown(() => debugDefaultTargetPlatformOverride = null);
+    test('systemNative resolves Windows, Apple and Android native fonts cleanly', () {
+      AppTypography.setActivePreset(AppFontPreset.systemNative);
 
+      debugDefaultTargetPlatformOverride = TargetPlatform.windows;
+      addTearDown(() => debugDefaultTargetPlatformOverride = null);
+      expect(AppTypography.fontFamily, equals('Microsoft YaHei UI'));
+      expect(AppTypography.monoFontFamily, equals('Consolas'));
+
+      debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
       expect(AppTypography.fontFamily, equals('PingFang SC'));
       expect(AppTypography.monoFontFamily, equals('monospace'));
       final macMono = AppTypography.monoStyle();
@@ -100,7 +140,10 @@ void main() {
 
       debugDefaultTargetPlatformOverride = TargetPlatform.android;
       expect(AppTypography.fontFamily, isNull);
-      final androidTheme = buildLightTheme(const Color(0xFFC6613F));
+      final androidTheme = buildLightTheme(
+        const Color(0xFFC6613F),
+        fontPreset: AppFontPreset.systemNative,
+      );
       expect(androidTheme.textTheme.bodyMedium?.fontFamily, equals('Roboto'));
       expect(
         androidTheme.textTheme.bodyMedium?.fontFamilyFallback,
@@ -108,7 +151,7 @@ void main() {
       );
     });
 
-    test('buildLightTheme and buildDarkTheme apply uniform Windows CJK fonts', () {
+    test('buildLightTheme and buildDarkTheme apply uniform Inter + NotoSansSC & motion theme', () {
       debugDefaultTargetPlatformOverride = TargetPlatform.windows;
       addTearDown(() => debugDefaultTargetPlatformOverride = null);
 
@@ -122,86 +165,120 @@ void main() {
         final name = entry.key;
         final theme = entry.value;
 
+        expect(
+          theme.pageTransitionsTheme,
+          equals(AppMotion.pageTransitionsTheme),
+          reason: '$name theme must wire AppMotion.pageTransitionsTheme',
+        );
+
         assertTextThemeFonts(
           theme.textTheme,
-          expectedFontFamily: 'Microsoft YaHei UI',
+          expectedFontFamily: 'Inter',
+          expectedFallback: 'NotoSansSC',
           label: '$name.textTheme',
         );
         assertTextThemeFonts(
           theme.primaryTextTheme,
-          expectedFontFamily: 'Microsoft YaHei UI',
+          expectedFontFamily: 'Inter',
+          expectedFallback: 'NotoSansSC',
           label: '$name.primaryTextTheme',
         );
 
         assertStyleHasFont(
           theme.appBarTheme.titleTextStyle,
-          expectedFontFamily: 'Microsoft YaHei UI',
+          expectedFontFamily: 'Inter',
+          expectedFallback: 'NotoSansSC',
           label: '$name.appBarTheme.titleTextStyle',
         );
         assertStyleHasFont(
           theme.navigationBarTheme.labelTextStyle?.resolve({}),
-          expectedFontFamily: 'Microsoft YaHei UI',
+          expectedFontFamily: 'Inter',
+          expectedFallback: 'NotoSansSC',
           label: '$name.navigationBarTheme.labelTextStyle(unselected)',
         );
         assertStyleHasFont(
           theme.navigationBarTheme.labelTextStyle?.resolve({WidgetState.selected}),
-          expectedFontFamily: 'Microsoft YaHei UI',
+          expectedFontFamily: 'Inter',
+          expectedFallback: 'NotoSansSC',
           label: '$name.navigationBarTheme.labelTextStyle(selected)',
         );
         assertStyleHasFont(
           theme.segmentedButtonTheme.style?.textStyle?.resolve({}),
-          expectedFontFamily: 'Microsoft YaHei UI',
+          expectedFontFamily: 'Inter',
+          expectedFallback: 'NotoSansSC',
           label: '$name.segmentedButtonTheme.style.textStyle',
         );
         assertStyleHasFont(
           theme.filledButtonTheme.style?.textStyle?.resolve({}),
-          expectedFontFamily: 'Microsoft YaHei UI',
+          expectedFontFamily: 'Inter',
+          expectedFallback: 'NotoSansSC',
           label: '$name.filledButtonTheme.style.textStyle',
         );
         assertStyleHasFont(
           theme.outlinedButtonTheme.style?.textStyle?.resolve({}),
-          expectedFontFamily: 'Microsoft YaHei UI',
+          expectedFontFamily: 'Inter',
+          expectedFallback: 'NotoSansSC',
           label: '$name.outlinedButtonTheme.style.textStyle',
         );
         assertStyleHasFont(
           theme.textButtonTheme.style?.textStyle?.resolve({}),
-          expectedFontFamily: 'Microsoft YaHei UI',
+          expectedFontFamily: 'Inter',
+          expectedFallback: 'NotoSansSC',
           label: '$name.textButtonTheme.style.textStyle',
         );
         assertStyleHasFont(
           theme.snackBarTheme.contentTextStyle,
-          expectedFontFamily: 'Microsoft YaHei UI',
+          expectedFontFamily: 'Inter',
+          expectedFallback: 'NotoSansSC',
           label: '$name.snackBarTheme.contentTextStyle',
         );
         assertStyleHasFont(
           theme.inputDecorationTheme.hintStyle,
-          expectedFontFamily: 'Microsoft YaHei UI',
+          expectedFontFamily: 'Inter',
+          expectedFallback: 'NotoSansSC',
           label: '$name.inputDecorationTheme.hintStyle',
         );
         assertStyleHasFont(
           theme.inputDecorationTheme.labelStyle,
-          expectedFontFamily: 'Microsoft YaHei UI',
+          expectedFontFamily: 'Inter',
+          expectedFallback: 'NotoSansSC',
           label: '$name.inputDecorationTheme.labelStyle',
         );
         assertStyleHasFont(
           theme.chipTheme.labelStyle,
-          expectedFontFamily: 'Microsoft YaHei UI',
+          expectedFontFamily: 'Inter',
+          expectedFallback: 'NotoSansSC',
           label: '$name.chipTheme.labelStyle',
         );
       }
     });
+
+    test('SettingsProvider persists and restores fontPreset', () async {
+      SharedPreferences.setMockInitialValues({});
+      final settings = SettingsProvider();
+      await settings.init();
+      expect(settings.fontPreset, equals(AppFontPreset.modernSans));
+
+      await settings.setFontPreset(AppFontPreset.editorialSerif);
+      expect(settings.fontPreset, equals(AppFontPreset.editorialSerif));
+      expect(AppTypography.activePreset, equals(AppFontPreset.editorialSerif));
+
+      final reloaded = SettingsProvider();
+      await reloaded.init();
+      expect(reloaded.fontPreset, equals(AppFontPreset.editorialSerif));
+    });
   });
 
-  group('380dp SegmentedButton & NoteEditorPage typography', () {
+  group('380dp SegmentedButton, ThemeSection & NoteEditorPage typography', () {
     testWidgets(
-      'OcrConfigSection renders without overflow at 380dp and large text scaling',
+      'OcrConfigSection & ThemeSection render without overflow at 380dp and 1.35x text scaling',
       variant: TargetPlatformVariant.only(TargetPlatform.windows),
       (tester) async {
         SharedPreferences.setMockInitialValues({});
         final settings = SettingsProvider();
         await tester.runAsync(() => settings.init());
 
-        tester.view.physicalSize = const Size(380, 800);
+        tester.view.physicalSize = const Size(380, 900);
         tester.view.devicePixelRatio = 1.0;
         addTearDown(() {
           tester.view.resetPhysicalSize();
@@ -212,16 +289,19 @@ void main() {
           ChangeNotifierProvider<SettingsProvider>.value(
             value: settings,
             child: MaterialApp(
-              theme: buildLightTheme(settings.seedColor),
+              theme: buildLightTheme(
+                settings.seedColor,
+                fontPreset: settings.fontPreset,
+              ),
               home: MediaQuery(
                 data: const MediaQueryData(
-                  size: Size(380, 800),
+                  size: Size(380, 900),
                   textScaler: TextScaler.linear(1.35),
                 ),
                 child: Scaffold(
                   body: ListView(
                     padding: const EdgeInsets.all(16),
-                    children: const [OcrConfigSection()],
+                    children: const [ThemeSection(), OcrConfigSection()],
                   ),
                 ),
               ),
@@ -231,6 +311,20 @@ void main() {
         await tester.pumpAndSettle();
 
         expect(tester.takeException(), isNull);
+        expect(find.text('排版字体风格'), findsOneWidget);
+        expect(find.text('温润书卷体'), findsOneWidget);
+
+        await tester.tap(find.text('温润书卷体'));
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull);
+        expect(settings.fontPreset, equals(AppFontPreset.editorialSerif));
+
+        await tester.scrollUntilVisible(
+          find.text('自备 Key'),
+          200,
+          scrollable: find.byType(Scrollable).first,
+        );
+        await tester.pumpAndSettle();
         expect(find.text('路由模式'), findsOneWidget);
         expect(find.text('官方托管'), findsOneWidget);
         expect(find.text('自备 Key'), findsOneWidget);
@@ -244,7 +338,7 @@ void main() {
     );
 
     testWidgets(
-      'NoteEditorPage markdown code uses AppTypography.monoStyle on Windows',
+      'NoteEditorPage markdown code uses AppTypography.monoStyle (CascadiaMono) by default',
       variant: TargetPlatformVariant.only(TargetPlatform.windows),
       (tester) async {
         tester.view.physicalSize = const Size(390, 844);
@@ -274,17 +368,17 @@ void main() {
         await tester.pumpAndSettle();
 
         final inlineCodeWidget = tester.widget<Text>(find.text('中文变量'));
-        expect(inlineCodeWidget.style?.fontFamily, equals('Consolas'));
+        expect(inlineCodeWidget.style?.fontFamily, equals('CascadiaMono'));
         expect(
           inlineCodeWidget.style?.fontFamilyFallback,
-          contains('Microsoft YaHei UI'),
+          contains('NotoSansSC'),
         );
 
         final blockCodeWidget = tester.widget<Text>(find.text('print("你好世界")'));
-        expect(blockCodeWidget.style?.fontFamily, equals('Consolas'));
+        expect(blockCodeWidget.style?.fontFamily, equals('CascadiaMono'));
         expect(
           blockCodeWidget.style?.fontFamilyFallback,
-          contains('Microsoft YaHei UI'),
+          contains('NotoSansSC'),
         );
       },
     );

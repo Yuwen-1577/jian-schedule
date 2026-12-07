@@ -5,6 +5,7 @@ import '../services/ai_gateway_service.dart';
 import '../services/notification_service.dart';
 import '../services/secure_credential_storage.dart';
 import '../services/server_contracts.dart';
+import '../theme/app_theme.dart';
 import '../widgets/desktop_window_bar.dart';
 
 class SettingsProvider extends ChangeNotifier {
@@ -39,6 +40,7 @@ class SettingsProvider extends ChangeNotifier {
   bool _aiShareWorkspaceContext = true;
   bool _desktopRemindersEnabled = true;
   bool _minimizeToTray = false;
+  AppFontPreset _fontPreset = AppFontPreset.modernSans;
   bool _initialized = false;
   bool _disposed = false;
   // 克制的编辑感赤陶暖棕作为默认主强调色（用户可在设置里随时切换）
@@ -70,6 +72,7 @@ class SettingsProvider extends ChangeNotifier {
   bool get aiShareWorkspaceContext => _aiShareWorkspaceContext;
   bool get desktopRemindersEnabled => _desktopRemindersEnabled;
   bool get minimizeToTray => _minimizeToTray;
+  AppFontPreset get fontPreset => _fontPreset;
   bool get hasCloudServerConfig =>
       _supabaseUrl.trim().isNotEmpty && _supabaseAnonKey.trim().isNotEmpty;
   bool get initialized => _initialized;
@@ -159,6 +162,8 @@ class SettingsProvider extends ChangeNotifier {
       _desktopRemindersEnabled =
           _prefs!.getBool('desktopRemindersEnabled') ?? true;
       _minimizeToTray = _prefs!.getBool('minimizeToTray') ?? false;
+      _fontPreset = AppFontPreset.fromId(_prefs!.getString('fontPreset'));
+      AppTypography.setActivePreset(_fontPreset);
       NotificationService().setDesktopRemindersEnabled(
         _desktopRemindersEnabled,
       );
@@ -257,6 +262,14 @@ class SettingsProvider extends ChangeNotifier {
     if (DesktopWindowService.isWindowsDesktop) {
       await DesktopWindowService.instance.setMinimizeToTray(enabled);
     }
+    _safeNotify();
+  }
+
+  Future<void> setFontPreset(AppFontPreset preset) async {
+    if (_fontPreset == preset) return;
+    _fontPreset = preset;
+    AppTypography.setActivePreset(preset);
+    await _prefs?.setString('fontPreset', preset.id);
     _safeNotify();
   }
 

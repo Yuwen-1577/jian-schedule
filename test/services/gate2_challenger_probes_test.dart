@@ -171,7 +171,7 @@ void main() {
 
   group('R1 Typography Audit Probes on Windows', () {
     testWidgets(
-      'SegmentedButton in OcrConfigSection & DesktopSettingsView and CourseDetailBottomSheet inherit Microsoft YaHei UI',
+      'SegmentedButton in OcrConfigSection & DesktopSettingsView and CourseDetailBottomSheet inherit Inter + NotoSansSC typography',
       variant: TargetPlatformVariant.only(TargetPlatform.windows),
       (tester) async {
         SharedPreferences.setMockInitialValues({});
@@ -229,8 +229,8 @@ void main() {
           final segStyle = DefaultTextStyle.of(
             tester.element(find.text('自备 Key')),
           ).style;
-          expect(segStyle.fontFamily, equals('Microsoft YaHei UI'));
-          expect(segStyle.fontFamilyFallback, contains('Microsoft YaHei UI'));
+          expect(segStyle.fontFamily, equals('Inter'));
+          expect(segStyle.fontFamilyFallback, contains('NotoSansSC'));
 
           // CourseDetailBottomSheet
           await tester.pumpWidget(
@@ -264,7 +264,8 @@ void main() {
           final courseTitleStyle = DefaultTextStyle.of(
             tester.element(find.text('高等数学 A')),
           ).style;
-          expect(courseTitleStyle.fontFamily, equals('Microsoft YaHei UI'));
+          expect(courseTitleStyle.fontFamily, equals('Inter'));
+          expect(courseTitleStyle.fontFamilyFallback, contains('NotoSansSC'));
         } finally {
           tester.view.resetPhysicalSize();
           tester.view.resetDevicePixelRatio();

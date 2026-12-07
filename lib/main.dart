@@ -1,5 +1,6 @@
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:provider/provider.dart';
 import 'package:home_widget/home_widget.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -141,19 +142,45 @@ Future<void> backgroundCallback(Uri? uri) async {
   }
 }
 
-class ScheduleApp extends StatelessWidget {
+class ScheduleApp extends StatefulWidget {
   const ScheduleApp({super.key});
+
+  @override
+  State<ScheduleApp> createState() => _ScheduleAppState();
+}
+
+class _ScheduleAppState extends State<ScheduleApp> {
+  AppFontPreset? _lastFontPreset;
 
   @override
   Widget build(BuildContext context) {
     return Consumer<SettingsProvider>(
       builder: (context, settings, _) {
+        // 切换字体预设时跳过 AnimatedTheme 整树逐帧重绘（否则 TextStyle.lerp 会在 t=0.5 处卡顿跳变）；
+        // 仅切换明暗模式/强调色时启用利落 140ms 渐变。
+        final fontChanged =
+            _lastFontPreset != null && _lastFontPreset != settings.fontPreset;
+        _lastFontPreset = settings.fontPreset;
+
         return MaterialApp(
           title: '简课表',
           debugShowCheckedModeBanner: false,
+          locale: const Locale('zh', 'CN'),
+          supportedLocales: const [Locale('zh', 'CN'), Locale('en', 'US')],
+          localizationsDelegates: GlobalMaterialLocalizations.delegates,
           themeMode: settings.themeMode,
-          theme: buildLightTheme(settings.seedColor),
-          darkTheme: buildDarkTheme(settings.seedColor),
+          theme: buildLightTheme(
+            settings.seedColor,
+            fontPreset: settings.fontPreset,
+          ),
+          darkTheme: buildDarkTheme(
+            settings.seedColor,
+            fontPreset: settings.fontPreset,
+          ),
+          themeAnimationDuration: fontChanged
+              ? Duration.zero
+              : AppMotion.themeSwitchDuration,
+          themeAnimationCurve: AppMotion.defaultEffectsCurve,
           home: const HomePage(),
         );
       },

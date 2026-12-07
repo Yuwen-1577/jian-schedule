@@ -14,6 +14,7 @@ import '../../utils/time_utils.dart';
 import '../../widgets/ai_assistant_sheet.dart';
 import '../../widgets/app_toast.dart';
 import '../../widgets/desktop_window_bar.dart';
+import '../../widgets/motion_widgets.dart';
 import '../course_detail_sheet.dart';
 import '../settings_page.dart';
 import 'note_editor_page.dart';
@@ -260,8 +261,8 @@ class _TodayWorkspacePageState extends State<TodayWorkspacePage> {
           leading: [
             Text(
               '${DateFormat('M月d日').format(selectedDate)} $weekDay',
-              style: const TextStyle(
-                fontSize: 15,
+              style: AppTypography.displayStyle(
+                fontSize: 15.5,
                 fontWeight: FontWeight.w700,
                 letterSpacing: -0.2,
                 fontFeatures: tabularFigureFeatures,
@@ -301,29 +302,37 @@ class _TodayWorkspacePageState extends State<TodayWorkspacePage> {
                   final d = monday.add(Duration(days: i));
                   final sel = d == selectedDate;
                   final isT = d == today;
-                  return InkWell(
-                    borderRadius: BorderRadius.circular(6),
-                    onTap: () => schedule.setSelectedDate(d),
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 6,
-                        vertical: 4,
-                      ),
-                      decoration: BoxDecoration(
-                        color: sel ? cs.primary : Colors.transparent,
-                        borderRadius: BorderRadius.circular(6),
-                      ),
-                      child: Text(
-                        '${weekdayShortNames[i]} ${d.day}',
-                        style: TextStyle(
-                          fontSize: 12,
-                          fontWeight: sel || isT
-                              ? FontWeight.w600
-                              : FontWeight.w400,
-                          color: sel
-                              ? cs.onPrimary
-                              : (isT ? cs.primary : cs.onSurfaceVariant),
-                          fontFeatures: tabularFigureFeatures,
+                  return SpringTapScale(
+                    pressedScale: 0.94,
+                    child: InkWell(
+                      borderRadius: BorderRadius.circular(6),
+                      onTap: () => schedule.setSelectedDate(d),
+                      child: AnimatedContainer(
+                        duration: AppMotion.duration(
+                          context,
+                          AppMotion.fastEffectsDuration,
+                        ),
+                        curve: AppMotion.fastEffectsCurve,
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 6,
+                          vertical: 4,
+                        ),
+                        decoration: BoxDecoration(
+                          color: sel ? cs.primary : Colors.transparent,
+                          borderRadius: BorderRadius.circular(6),
+                        ),
+                        child: Text(
+                          '${weekdayShortNames[i]} ${d.day}',
+                          style: TextStyle(
+                            fontSize: 12,
+                            fontWeight: sel || isT
+                                ? FontWeight.w600
+                                : FontWeight.w400,
+                            color: sel
+                                ? cs.onPrimary
+                                : (isT ? cs.primary : cs.onSurfaceVariant),
+                            fontFeatures: tabularFigureFeatures,
+                          ),
                         ),
                       ),
                     ),
@@ -741,7 +750,7 @@ class _TodayWorkspacePageState extends State<TodayWorkspacePage> {
                     children: [
                       Text(
                         '${DateFormat('M月d日').format(selectedDate)} $weekDay',
-                        style: const TextStyle(
+                        style: AppTypography.displayStyle(
                           fontSize: 20,
                           fontWeight: FontWeight.w700,
                           letterSpacing: -0.3,

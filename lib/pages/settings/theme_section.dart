@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import 'package:flutter_colorpicker/flutter_colorpicker.dart';
 import '../../providers/settings_provider.dart';
+import '../../theme/app_theme.dart';
 import '../../utils/constants.dart';
 import 'settings_widgets.dart';
 
@@ -71,6 +72,57 @@ class ThemeSection extends StatelessWidget {
               selected: {settings.themeMode},
               onSelectionChanged: (v) => settings.setThemeMode(v.first),
             ),
+          ),
+        ),
+        const SizedBox(height: 20),
+        const SectionTitle(title: '排版字体风格'),
+        Card(
+          clipBehavior: Clip.antiAlias,
+          child: Column(
+            children: [
+              for (int i = 0; i < AppFontPreset.values.length; i++) ...[
+                if (i > 0) const Divider(height: 1),
+                Builder(
+                  builder: (context) {
+                    final preset = AppFontPreset.values[i];
+                    final selected = settings.fontPreset == preset;
+                    final cs = Theme.of(context).colorScheme;
+                    return ListTile(
+                      dense: true,
+                      selected: selected,
+                      leading: Icon(
+                        selected
+                            ? Icons.radio_button_checked
+                            : Icons.radio_button_off,
+                        size: 20,
+                        color: selected ? cs.primary : cs.onSurfaceVariant,
+                      ),
+                      title: Text(
+                        preset.label,
+                        style: TextStyle(
+                          fontSize: 14,
+                          fontWeight: selected
+                              ? FontWeight.w600
+                              : FontWeight.w500,
+                          fontFamily: preset == AppFontPreset.editorialSerif
+                              ? AppTypography.cjkSerifFont
+                              : AppTypography.fontFamilyFor(preset),
+                          fontFamilyFallback: AppTypography.fallbackFor(preset),
+                        ),
+                      ),
+                      subtitle: Text(
+                        preset.subtitle,
+                        style: TextStyle(
+                          fontSize: 12,
+                          color: cs.onSurfaceVariant,
+                        ),
+                      ),
+                      onTap: () => settings.setFontPreset(preset),
+                    );
+                  },
+                ),
+              ],
+            ],
           ),
         ),
         const SizedBox(height: 20),

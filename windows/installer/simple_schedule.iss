@@ -1,10 +1,10 @@
 ; 简课表 V3 Windows 安装包脚本 (Inno Setup 6)
 ; 用法：先执行 `flutter build windows --release`，再运行：
-;   iscc /DAppVersion=3.0.0-alpha.2 windows\installer\simple_schedule.iss
+;   iscc /DAppVersion=3.0.0-alpha.3 windows\installer\simple_schedule.iss
 ; 或直接运行 `pwsh -File tools/package_windows.ps1`
 
 #ifndef AppVersion
-  #define AppVersion "3.0.0-alpha.2"
+  #define AppVersion "3.0.0-alpha.3"
 #endif
 
 #ifndef BuildDir

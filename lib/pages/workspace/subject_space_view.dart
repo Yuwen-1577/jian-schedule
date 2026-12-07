@@ -1,5 +1,6 @@
 import 'dart:io';
 
+import 'package:animations/animations.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
@@ -15,6 +16,7 @@ import '../../theme/responsive.dart';
 import '../../utils/constants.dart';
 import '../../widgets/app_toast.dart';
 import '../../widgets/desktop_window_bar.dart';
+import '../../widgets/motion_widgets.dart';
 import '../course_edit_page.dart';
 import 'ai_quiz_sheet.dart';
 import 'note_editor_page.dart';
@@ -96,6 +98,15 @@ class SubjectSpaceView extends StatefulWidget {
 
 class _SubjectSpaceViewState extends State<SubjectSpaceView> {
   int _tabIndex = 0; // 0: 概览/排课, 1: DDL与考试, 2: 笔记, 3: 刷题
+  int _previousTabIndex = 0;
+
+  void _selectTab(int next) {
+    if (next == _tabIndex) return;
+    setState(() {
+      _previousTabIndex = _tabIndex;
+      _tabIndex = next;
+    });
+  }
 
   @override
   void initState() {
@@ -507,7 +518,7 @@ class _SubjectSpaceViewState extends State<SubjectSpaceView> {
                             if (widget.showHeaderTitle)
                               Text(
                                 subject.name,
-                                style: const TextStyle(
+                                style: AppTypography.displayStyle(
                                   fontSize: 18,
                                   fontWeight: FontWeight.w700,
                                   letterSpacing: -0.3,
@@ -575,7 +586,7 @@ class _SubjectSpaceViewState extends State<SubjectSpaceView> {
                                   label: tabs[i],
                                   selected: _tabIndex == i,
                                   centered: true,
-                                  onTap: () => setState(() => _tabIndex = i),
+                                  onTap: () => _selectTab(i),
                                 ),
                               )
                             else ...[
@@ -583,7 +594,7 @@ class _SubjectSpaceViewState extends State<SubjectSpaceView> {
                                 label: tabs[i],
                                 selected: _tabIndex == i,
                                 centered: false,
-                                onTap: () => setState(() => _tabIndex = i),
+                                onTap: () => _selectTab(i),
                               ),
                               const SizedBox(width: Gap.md),
                             ],
@@ -603,20 +614,30 @@ class _SubjectSpaceViewState extends State<SubjectSpaceView> {
             alignment: Alignment.topLeft,
             child: ConstrainedBox(
               constraints: const BoxConstraints(maxWidth: 880),
-              child: AnimatedSwitcher(
-                duration: AppMotion.duration(context, AppMotion.fast),
-                child: switch (_tabIndex) {
-                  0 => _buildOverviewTab(
-                    context,
-                    subject,
-                    slots,
-                    schedule,
-                    accent,
-                  ),
-                  1 => _buildTasksTab(context, subject, tasks),
-                  2 => _buildNotesTab(context, subject, notes),
-                  _ => _buildQuizTab(context, subject, notes, questions, summary),
-                },
+              child: SharedAxisSwitcher(
+                transitionType: SharedAxisTransitionType.horizontal,
+                reverse: _tabIndex < _previousTabIndex,
+                child: KeyedSubtree(
+                  key: ValueKey<String>('subject_tab_$_tabIndex'),
+                  child: switch (_tabIndex) {
+                    0 => _buildOverviewTab(
+                      context,
+                      subject,
+                      slots,
+                      schedule,
+                      accent,
+                    ),
+                    1 => _buildTasksTab(context, subject, tasks),
+                    2 => _buildNotesTab(context, subject, notes),
+                    _ => _buildQuizTab(
+                      context,
+                      subject,
+                      notes,
+                      questions,
+                      summary,
+                    ),
+                  },
+                ),
               ),
             ),
           ),
@@ -1190,10 +1211,12 @@ class _TaskEventRowCardState extends State<TaskEventRowCard> {
         ? ws.urgentBg
         : (isExam ? ws.examBg : cs.surfaceContainerLow);
 
-    return MouseRegion(
-      onEnter: (_) => setState(() => _hovered = true),
-      onExit: (_) => setState(() => _hovered = false),
-      child: Card(
+    return SpringTapScale(
+      pressedScale: 0.988,
+      child: MouseRegion(
+        onEnter: (_) => setState(() => _hovered = true),
+        onExit: (_) => setState(() => _hovered = false),
+        child: Card(
         child: InkWell(
           borderRadius: BorderRadius.circular(AppRadius.md),
           onTap: widget.onTap,
@@ -1354,7 +1377,11 @@ class _TaskEventRowCardState extends State<TaskEventRowCard> {
                   if (desktop)
                     AnimatedOpacity(
                       opacity: _hovered ? 1.0 : 0.0,
-                      duration: const Duration(milliseconds: 120),
+                      duration: AppMotion.duration(
+                        context,
+                        AppMotion.fastEffectsDuration,
+                      ),
+                      curve: AppMotion.fastEffectsCurve,
                       child: IgnorePointer(
                         ignoring: !_hovered,
                         child: IconButton(
@@ -1388,6 +1415,7 @@ class _TaskEventRowCardState extends State<TaskEventRowCard> {
             ),
           ),
         ),
+      ),
       ),
     );
   }
@@ -1499,30 +1527,35 @@ class _UnderlineTabItem extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
-    return InkWell(
-      onTap: onTap,
-      borderRadius: const BorderRadius.vertical(top: Radius.circular(4)),
-      child: Container(
-        height: 36,
-        alignment: centered ? Alignment.center : Alignment.centerLeft,
-        padding: EdgeInsets.symmetric(horizontal: centered ? 4 : 6),
-        decoration: BoxDecoration(
-          border: Border(
-            bottom: BorderSide(
-              color: selected ? cs.primary : Colors.transparent,
-              width: 2,
+    return SpringTapScale(
+      pressedScale: 0.96,
+      child: InkWell(
+        onTap: onTap,
+        borderRadius: const BorderRadius.vertical(top: Radius.circular(4)),
+        child: AnimatedContainer(
+          duration: AppMotion.duration(context, AppMotion.fastEffectsDuration),
+          curve: AppMotion.fastEffectsCurve,
+          height: 36,
+          alignment: centered ? Alignment.center : Alignment.centerLeft,
+          padding: EdgeInsets.symmetric(horizontal: centered ? 4 : 6),
+          decoration: BoxDecoration(
+            border: Border(
+              bottom: BorderSide(
+                color: selected ? cs.primary : Colors.transparent,
+                width: 2,
+              ),
             ),
           ),
-        ),
-        child: Text(
-          label,
-          maxLines: 1,
-          overflow: TextOverflow.ellipsis,
-          style: TextStyle(
-            fontSize: centered ? 12.5 : 13,
-            fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
-            color: selected ? cs.onSurface : cs.onSurfaceVariant,
-            fontFeatures: tabularFigureFeatures,
+          child: Text(
+            label,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(
+              fontSize: centered ? 12.5 : 13,
+              fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
+              color: selected ? cs.onSurface : cs.onSurfaceVariant,
+              fontFeatures: tabularFigureFeatures,
+            ),
           ),
         ),
       ),

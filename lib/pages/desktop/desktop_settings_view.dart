@@ -25,6 +25,7 @@ import '../../utils/constants.dart';
 import '../../utils/time_utils.dart';
 import '../../widgets/app_toast.dart';
 import '../../widgets/desktop_window_bar.dart';
+import '../../widgets/motion_widgets.dart';
 import '../../widgets/restore_points_dialog.dart';
 import '../../widgets/sync_conflicts_dialog.dart';
 import '../workspace/account_auth_dialog.dart';
@@ -61,19 +62,30 @@ class DesktopSettingsView extends StatefulWidget {
 
 class _DesktopSettingsViewState extends State<DesktopSettingsView> {
   late DesktopSettingsTab _tab;
+  int _previousTabIndex = 0;
 
   @override
   void initState() {
     super.initState();
     _tab = widget.initialTab;
+    _previousTabIndex = _tab.index;
   }
 
   @override
   void didUpdateWidget(covariant DesktopSettingsView oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.initialTab != widget.initialTab) {
+      _previousTabIndex = _tab.index;
       _tab = widget.initialTab;
     }
+  }
+
+  void _selectTab(DesktopSettingsTab next) {
+    if (next == _tab) return;
+    setState(() {
+      _previousTabIndex = _tab.index;
+      _tab = next;
+    });
   }
 
   @override
@@ -129,45 +141,59 @@ class _DesktopSettingsViewState extends State<DesktopSettingsView> {
                     for (final item in DesktopSettingsTab.values)
                       Padding(
                         padding: const EdgeInsets.only(bottom: 2),
-                        child: Material(
-                          color: _tab == item
-                              ? cs.onSurface.withValues(alpha: 0.07)
-                              : Colors.transparent,
-                          borderRadius: BorderRadius.circular(6),
-                          child: InkWell(
-                            borderRadius: BorderRadius.circular(6),
-                            onTap: () => setState(() => _tab = item),
-                            child: SizedBox(
-                              height: 32,
-                              child: Padding(
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 10,
-                                ),
-                                child: Row(
-                                  children: [
-                                    Icon(
-                                      item.icon,
-                                      size: 16,
-                                      color: _tab == item
-                                          ? cs.primary
-                                          : cs.onSurfaceVariant,
+                        child: SpringTapScale(
+                          pressedScale: 0.985,
+                          child: AnimatedContainer(
+                            duration: AppMotion.duration(
+                              context,
+                              AppMotion.fastEffectsDuration,
+                            ),
+                            curve: AppMotion.fastEffectsCurve,
+                            decoration: BoxDecoration(
+                              color: _tab == item
+                                  ? cs.onSurface.withValues(alpha: 0.08)
+                                  : Colors.transparent,
+                              borderRadius: BorderRadius.circular(7),
+                            ),
+                            child: Material(
+                              color: Colors.transparent,
+                              borderRadius: BorderRadius.circular(7),
+                              child: InkWell(
+                                borderRadius: BorderRadius.circular(7),
+                                onTap: () => _selectTab(item),
+                                child: SizedBox(
+                                  height: 32,
+                                  child: Padding(
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 10,
                                     ),
-                                    const SizedBox(width: 9),
-                                    Text(
-                                      item.label,
-                                      style: TextStyle(
-                                        fontSize: 13,
-                                        fontWeight: _tab == item
-                                            ? FontWeight.w600
-                                            : FontWeight.w400,
-                                        color: _tab == item
-                                            ? cs.onSurface
-                                            : cs.onSurface.withValues(
-                                                alpha: 0.85,
-                                              ),
-                                      ),
+                                    child: Row(
+                                      children: [
+                                        Icon(
+                                          item.icon,
+                                          size: 16,
+                                          color: _tab == item
+                                              ? cs.primary
+                                              : cs.onSurfaceVariant,
+                                        ),
+                                        const SizedBox(width: 9),
+                                        Text(
+                                          item.label,
+                                          style: TextStyle(
+                                            fontSize: 13,
+                                            fontWeight: _tab == item
+                                                ? FontWeight.w600
+                                                : FontWeight.w500,
+                                            color: _tab == item
+                                                ? cs.onSurface
+                                                : cs.onSurface.withValues(
+                                                    alpha: 0.85,
+                                                  ),
+                                          ),
+                                        ),
+                                      ],
                                     ),
-                                  ],
+                                  ),
                                 ),
                               ),
                             ),
@@ -179,22 +205,28 @@ class _DesktopSettingsViewState extends State<DesktopSettingsView> {
               ),
 
               Expanded(
-                child: SingleChildScrollView(
-                  padding: const EdgeInsets.fromLTRB(36, 28, 36, 48),
-                  child: Align(
-                    alignment: Alignment.topLeft,
-                    child: ConstrainedBox(
-                      constraints: const BoxConstraints(maxWidth: 620),
-                      child: switch (_tab) {
-                        DesktopSettingsTab.general => const _GeneralPane(),
-                        DesktopSettingsTab.appearance =>
-                          const _AppearancePane(),
-                        DesktopSettingsTab.timetable => const _TimetablePane(),
-                        DesktopSettingsTab.semesters => const _SemestersPane(),
-                        DesktopSettingsTab.data => const _DataPane(),
-                        DesktopSettingsTab.ai => const _AiAndSyncPane(),
-                        DesktopSettingsTab.about => const _AboutPane(),
-                      },
+                child: SharedAxisSwitcher(
+                  reverse: _tab.index < _previousTabIndex,
+                  child: SingleChildScrollView(
+                    key: ValueKey(_tab),
+                    padding: const EdgeInsets.fromLTRB(36, 28, 36, 48),
+                    child: Align(
+                      alignment: Alignment.topLeft,
+                      child: ConstrainedBox(
+                        constraints: const BoxConstraints(maxWidth: 620),
+                        child: switch (_tab) {
+                          DesktopSettingsTab.general => const _GeneralPane(),
+                          DesktopSettingsTab.appearance =>
+                            const _AppearancePane(),
+                          DesktopSettingsTab.timetable =>
+                            const _TimetablePane(),
+                          DesktopSettingsTab.semesters =>
+                            const _SemestersPane(),
+                          DesktopSettingsTab.data => const _DataPane(),
+                          DesktopSettingsTab.ai => const _AiAndSyncPane(),
+                          DesktopSettingsTab.about => const _AboutPane(),
+                        },
+                      ),
                     ),
                   ),
                 ),
@@ -223,8 +255,8 @@ class _PaneHeader extends StatelessWidget {
       children: [
         Text(
           title,
-          style: const TextStyle(
-            fontSize: 18,
+          style: AppTypography.displayStyle(
+            fontSize: 19,
             fontWeight: FontWeight.w700,
             letterSpacing: -0.3,
           ),
@@ -580,6 +612,89 @@ class _AppearancePane extends StatelessWidget {
                 onTap: () => settings.setThemeMode(ThemeMode.system),
               ),
             ),
+          ],
+        ),
+        const SizedBox(height: 24),
+        Text(
+          '排版字体风格',
+          style: TextStyle(
+            fontSize: 12,
+            fontWeight: FontWeight.w600,
+            color: cs.onSurfaceVariant,
+          ),
+        ),
+        const SizedBox(height: 10),
+        _PrefGroup(
+          children: [
+            for (final preset in AppFontPreset.values)
+              InkWell(
+                onTap: () => settings.setFontPreset(preset),
+                borderRadius: BorderRadius.circular(10),
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 16,
+                    vertical: 12,
+                  ),
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              preset.label,
+                              style: TextStyle(
+                                fontFamily: preset == AppFontPreset.editorialSerif
+                                    ? AppTypography.cjkSerifFont
+                                    : AppTypography.fontFamilyFor(preset),
+                                fontFamilyFallback:
+                                    preset == AppFontPreset.editorialSerif
+                                    ? AppTypography.editorialDisplayFallback
+                                    : AppTypography.fallbackFor(preset),
+                                fontSize: 14,
+                                fontWeight: FontWeight.w600,
+                                color: settings.fontPreset == preset
+                                    ? cs.primary
+                                    : cs.onSurface,
+                              ),
+                            ),
+                            const SizedBox(height: 2),
+                            Text(
+                              preset.subtitle,
+                              style: TextStyle(
+                                fontSize: 12,
+                                color: cs.onSurfaceVariant,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(width: 12),
+                      AnimatedSwitcher(
+                        duration: AppMotion.duration(
+                          context,
+                          AppMotion.fastEffectsDuration,
+                        ),
+                        child: settings.fontPreset == preset
+                            ? Icon(
+                                Icons.check_circle_rounded,
+                                key: ValueKey('sel_${preset.id}'),
+                                size: 18,
+                                color: cs.primary,
+                              )
+                            : Icon(
+                                Icons.radio_button_unchecked,
+                                key: ValueKey('unsel_${preset.id}'),
+                                size: 18,
+                                color: cs.onSurfaceVariant.withValues(
+                                  alpha: 0.45,
+                                ),
+                              ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
           ],
         ),
         const SizedBox(height: 24),
