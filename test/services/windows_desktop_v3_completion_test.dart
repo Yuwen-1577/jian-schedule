@@ -1,18 +1,26 @@
+import 'dart:convert';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
 import 'package:provider/provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:simple_schedule/models/course.dart';
 import 'package:simple_schedule/models/workspace/workspace_models.dart';
 import 'package:simple_schedule/pages/settings/notification_section.dart';
 import 'package:simple_schedule/pages/workspace/quiz_session_page.dart';
 import 'package:simple_schedule/providers/schedule_provider.dart';
 import 'package:simple_schedule/providers/settings_provider.dart';
 import 'package:simple_schedule/providers/workspace_provider.dart';
+import 'package:simple_schedule/services/ai_gateway_service.dart';
 import 'package:simple_schedule/services/database_schema.dart';
 import 'package:simple_schedule/services/database_service.dart';
 import 'package:simple_schedule/services/desktop_reminder_scheduler.dart';
 import 'package:simple_schedule/services/quiz_import_parser.dart';
+import 'package:simple_schedule/services/server_contracts.dart';
 import 'package:simple_schedule/theme/app_theme.dart';
+import 'package:simple_schedule/widgets/ai_chat/ai_rich_block_view.dart';
 import 'package:simple_schedule/widgets/desktop_command_palette.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
@@ -349,6 +357,96 @@ TCP 三次握手第三次发送的是？\tC\tSYN\tSYN+ACK\tACK\tFIN\t第三次�
       expect(find.text('通知与提醒'), findsOneWidget);
       expect(find.text('课程与 DDL 提醒规则'), findsOneWidget);
       settings.dispose();
+    });
+
+    test('AiGatewayService auto-retries transient pre-header socket drop once before failing', () async {
+      var attempts = 0;
+      final mockClient = MockClient((request) async {
+        attempts++;
+        if (attempts == 1) {
+          throw http.ClientException(
+            'Connection closed before full header was received',
+          );
+        }
+        return http.Response(
+          jsonEncode({
+            'choices': [
+              {
+                'message': {'role': 'assistant', 'content': '重试后恢复成功'},
+                'finish_reason': 'stop',
+              },
+            ],
+          }),
+          200,
+          headers: {'content-type': 'application/json; charset=utf-8'},
+        );
+      });
+
+      final gateway = UnifiedAiGateway(
+        config: const AiGatewayConfig(
+          routeMode: AiRouteMode.customApiKey,
+          apiUrl: 'https://api.example.com/v1/chat/completions',
+          apiKey: 'test-key',
+          modelName: 'test-model',
+        ),
+        client: mockClient,
+      );
+
+      final result = await gateway.completeAgentTurn(
+        messages: const [AiChatTurn(role: 'user', content: '你好')],
+      );
+      expect(attempts, 2);
+      expect(result.content, '重试后恢复成功');
+    });
+
+    testWidgets('AiRichBlockView schedule_list resolves explicit week parameter cleanly', (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      late ({Database raw, DatabaseService db}) opened;
+      late ScheduleProvider schedule;
+
+      await tester.runAsync(() async {
+        opened = await _openInMemoryDb();
+        schedule = ScheduleProvider(db: opened.db);
+        await schedule.loadData();
+        await schedule.addCourse(
+          Course(
+            id: 'c-w16',
+            name: '第16周专属研讨课',
+            room: '致知楼 A501',
+            teacher: '张教授',
+            day: 3,
+            startPeriod: 1,
+            duration: 2,
+            activeWeeks: const [16],
+          ),
+        );
+      });
+
+      try {
+        await tester.pumpWidget(
+          ChangeNotifierProvider.value(
+            value: schedule,
+            child: MaterialApp(
+              theme: buildLightTheme(const Color(0xFFC6613F)),
+              home: const Scaffold(
+                body: SingleChildScrollView(
+                  child: AiRichBlockView(
+                    rawJson:
+                        '{"type":"schedule_list","title":"第16周课程","scope":"week","week":16}',
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(find.text('第16周课程'), findsOneWidget);
+        expect(find.text('第16周专属研讨课'), findsOneWidget);
+        expect(find.textContaining('周三'), findsOneWidget);
+      } finally {
+        schedule.dispose();
+        await tester.runAsync(opened.raw.close);
+      }
     });
   });
 }

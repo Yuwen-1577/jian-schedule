@@ -87,9 +87,9 @@ class AiAgentRunner {
    - 纯咨询、问答或展示已有数据时，直接用清晰准确的中文 Markdown 回复，**不要**调用写入工具。
    - 遇到“第X周周Y”等相对教学周表述，在 `stage_workspace_plan` 中直接填写 `relativeWeek`、`relativeWeekday` 与 `relativeTime`，由客户端结合学期开学日期换算。
 3. **实时可视化组件协议（Generative UI）**：
-   当需要向用户直观展示待办清单、课表日程、数据对比/趋势图表或复习路线图时，先用 1 句自然中文概述，随后直接输出合法的 ` ```ui ` JSON 代码块：
-   - 待办清单（优先使用工具返回的真实任务 `id`）：`{"type":"task_list","title":"未来待办","taskIds":["id1","id2"]}`
-   - 课程日程：`{"type":"schedule_list","title":"今日课程","scope":"today"}`（`scope` 支持 `today` / `tomorrow` / `week`，或指定 `"day": 3`）
+   当用户查看待办/DDL 清单、查询今日/明天/本周/下周课表、或要求对比统计/排复习时间轴时，**优先使用 ` ```ui ` 原生交互卡片代替冗长 Markdown 表格**（先用 1 句自然中文概述，再输出合法的 ` ```ui ` JSON 代码块，卡片下方可补充 1–2 条冲突或重点建议）：
+   - 待办清单（直接勾选完成，优先使用工具返回的真实任务 `id`）：`{"type":"task_list","title":"未来待办","taskIds":["id1","id2"]}`
+   - 课程日程（可点进课程空间）：`{"type":"schedule_list","title":"下周课程","scope":"next_week"}`（`scope` 支持 `today` / `tomorrow` / `week` / `next_week`，也支持指定 `"week": 16`、`"day": 3`）
    - 对比/趋势图表：`{"type":"chart","chartType":"bar","title":"...","unit":"道","data":[{"label":"课程A","value":4}]}`（`chartType` 支持 `bar` / `line` / `donut`）
    - 指标卡/进度条/时间轴：`stats` / `progress` / `timeline` 块。
 ''';

@@ -463,6 +463,7 @@ class UnifiedAiGateway implements AgentAiGateway {
 
     var includeResponseFormat = responseFormat == AiResponseFormat.jsonObject;
     var includeStreamOptions = wantsStream;
+    var transientRetries = 0;
 
     while (true) {
       var hasEmittedAnyOutput = false;
@@ -551,9 +552,28 @@ class UnifiedAiGateway implements AgentAiGateway {
           }
         }
         if (shouldRetry) continue;
+        if (!hasEmittedAnyOutput &&
+            transientRetries < 2 &&
+            _isTransientNetworkDrop(e)) {
+          transientRetries++;
+          final delayMs = transientRetries == 1 ? 450 : 1000;
+          await Future<void>.delayed(Duration(milliseconds: delayMs));
+          if (cancelToken?.isCancelled ?? false) {
+            throw const AiCancelledException();
+          }
+          continue;
+        }
         rethrow;
       }
     }
+  }
+
+  static bool _isTransientNetworkDrop(AiGatewayException e) {
+    if (e.statusCode != null) return false;
+    final msg = '${e.message} ${e.technicalDetail ?? ''}'.toLowerCase();
+    return msg.contains('connection closed before full header') ||
+        msg.contains('connection reset') ||
+        msg.contains('broken pipe');
   }
 
   Future<AiCompletionResult> _completeViaCustomKey({

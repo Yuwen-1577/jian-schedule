@@ -110,6 +110,7 @@ class _AiChatPageState extends State<AiChatPage> {
   final Set<String> _expandedReasoningIds = {};
   final Set<String> _expandedErrorDetailIds = {};
   final Map<String, AiUndoSnapshot> _sessionUndoByMessageId = {};
+  bool _streamingReasoningExpanded = false;
 
   int _lastObservedMessageCount = 0;
 
@@ -1982,22 +1983,78 @@ class _AiChatPageState extends State<AiChatPage> {
                 ],
                 if (chat.streamingReasoning.trim().isNotEmpty) ...[
                   const SizedBox(height: 8),
-                  Container(
-                    padding: const EdgeInsets.all(10),
-                    decoration: BoxDecoration(
-                      color: cs.surfaceContainerLow,
-                      borderRadius: BorderRadius.circular(8),
-                      border: Border.all(
-                        color: wsColors.subtleBorder,
-                        width: 0.75,
-                      ),
+                  InkWell(
+                    borderRadius: BorderRadius.circular(8),
+                    onTap: () => setState(
+                      () => _streamingReasoningExpanded =
+                          !_streamingReasoningExpanded,
                     ),
-                    child: Text(
-                      chat.streamingReasoning,
-                      style: AppTypography.uiStyle(
-                        fontSize: 12,
-                        color: cs.onSurfaceVariant,
-                        height: 1.45,
+                    child: Container(
+                      width: double.infinity,
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 7,
+                      ),
+                      decoration: BoxDecoration(
+                        color: cs.surfaceContainerLow,
+                        borderRadius: BorderRadius.circular(8),
+                        border: Border.all(
+                          color: wsColors.subtleBorder,
+                          width: 0.75,
+                        ),
+                      ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Row(
+                            children: [
+                              Icon(
+                                Icons.psychology_outlined,
+                                size: 14,
+                                color: cs.onSurfaceVariant,
+                              ),
+                              const SizedBox(width: 6),
+                              Expanded(
+                                child: Text(
+                                  _streamingReasoningExpanded
+                                      ? '思考过程（${chat.streamingReasoning.trim().length} 字）'
+                                      : '思考过程 · ${chat.streamingReasoning.trim().replaceAll(RegExp(r'\s+'), ' ')}',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: AppTypography.uiStyle(
+                                    fontSize: 12,
+                                    color: cs.onSurfaceVariant,
+                                    fontWeight: FontWeight.w500,
+                                  ),
+                                ),
+                              ),
+                              const SizedBox(width: 4),
+                              Icon(
+                                _streamingReasoningExpanded
+                                    ? Icons.expand_less
+                                    : Icons.expand_more,
+                                size: 16,
+                                color: cs.onSurfaceVariant,
+                              ),
+                            ],
+                          ),
+                          if (_streamingReasoningExpanded) ...[
+                            const SizedBox(height: 8),
+                            ConstrainedBox(
+                              constraints: const BoxConstraints(maxHeight: 220),
+                              child: SingleChildScrollView(
+                                child: Text(
+                                  chat.streamingReasoning,
+                                  style: AppTypography.uiStyle(
+                                    fontSize: 12,
+                                    color: cs.onSurfaceVariant,
+                                    height: 1.45,
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ],
+                        ],
                       ),
                     ),
                   ),

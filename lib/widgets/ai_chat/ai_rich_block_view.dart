@@ -535,17 +535,27 @@ class _AiScheduleListCard extends StatelessWidget {
       }
     } else if (schedule != null) {
       final scope = (payload['scope'] ?? 'today').toString().toLowerCase();
+      final explicitWeek = _asNum(payload['week'])?.toInt();
       final explicitDay = _asNum(payload['day'])?.toInt();
       final now = DateTime.now();
       final targetDate = scope == 'tomorrow'
           ? now.add(const Duration(days: 1))
           : now;
-      final week =
+      final baseWeek =
           calculateTeachingWeekOrNull(schedule.semesterStart, targetDate) ??
           schedule.viewedWeek;
+      final week = explicitWeek != null && explicitWeek >= 1 && explicitWeek <= 25
+          ? explicitWeek
+          : (scope == 'next_week'
+                ? (baseWeek + 1).clamp(1, 25)
+                : baseWeek);
+      final isWholeWeek =
+          scope == 'week' ||
+          scope == 'next_week' ||
+          (explicitWeek != null && explicitDay == null);
 
       final List<Course> matchedCourses;
-      if (scope == 'week') {
+      if (isWholeWeek) {
         matchedCourses = schedule.courses
             .where((c) => c.isActiveInWeek(week))
             .toList()
@@ -560,12 +570,14 @@ class _AiScheduleListCard extends StatelessWidget {
         matchedCourses = schedule.getCoursesForDay(week, targetDay);
       }
 
-      for (final c in matchedCourses.take(12)) {
+      for (final c in matchedCourses.take(isWholeWeek ? 24 : 12)) {
         final timeRange = _formatCourseClock(c, schedule.timeSlots);
         items.add(
           _ScheduleDisplayItem(
             name: c.name,
-            dayLabel: scope == 'week' ? '周${weekdayShortNames[(c.day - 1).clamp(0, 6)]}' : '',
+            dayLabel: isWholeWeek
+                ? '周${weekdayShortNames[(c.day - 1).clamp(0, 6)]}'
+                : '',
             timeLabel: timeRange,
             periodLabel: '第${c.startPeriod}–${c.endPeriod}节',
             room: c.room,
