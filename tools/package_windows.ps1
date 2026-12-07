@@ -19,12 +19,21 @@ $pubspec = Get-Content -Raw -Path (Join-Path $RepoRoot "pubspec.yaml")
 if ($pubspec -match '(?m)^version:\s*([^\+\r\n]+)') {
   $AppVersion = $Matches[1].Trim()
 } else {
-  $AppVersion = "3.0.0-alpha.3"
+  $AppVersion = "3.0.0"
 }
 
 Write-Host "==> Packaging SimpleSchedule v$AppVersion (Windows x64)" -ForegroundColor Cyan
 
 if (-not $SkipBuild) {
+  # Clear stale flutter_assets (e.g., Debug kernel_blob.bin) before Release assemble
+  foreach ($dir in @(
+    (Join-Path $RepoRoot "build\flutter_assets"),
+    (Join-Path $RepoRoot "build\windows\x64\runner\Release\data\flutter_assets")
+  )) {
+    if (Test-Path $dir) {
+      Remove-Item -Recurse -Force $dir
+    }
+  }
   $buildArgs = @("build", "windows", "--release")
   if ($SupabaseUrl.Trim() -ne "") {
     $buildArgs += "--dart-define=SUPABASE_URL=$($SupabaseUrl.Trim())"
@@ -54,10 +63,15 @@ Compress-Archive -Path (Join-Path $ReleaseDir "*") -DestinationPath $ZipPath -Co
 Write-Host "Created portable zip: $ZipPath" -ForegroundColor Green
 
 # 2. Optional Inno Setup Installer (if ISCC.exe is installed)
-$Iscc = Get-Command iscc -ErrorAction SilentlyContinue
+$IsccCmd = Get-Command iscc -ErrorAction SilentlyContinue
+$Iscc = if ($IsccCmd) { $IsccCmd.Source } else { $null }
 if (-not $Iscc) {
-  $DefaultIscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
-  if (Test-Path $DefaultIscc) { $Iscc = $DefaultIscc }
+  $CandidatePaths = @(
+    "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+    "${env:ProgramFiles}\Inno Setup 6\ISCC.exe",
+    "${env:LOCALAPPDATA}\Programs\Inno Setup 6\ISCC.exe"
+  )
+  $Iscc = $CandidatePaths | Where-Object { Test-Path $_ } | Select-Object -First 1
 }
 $InstallerPath = $null
 if ($Iscc) {

@@ -27,15 +27,15 @@ abstract class AppRadius {
 
 /// 排版字体预设（可在「设置 → 外观与主题」实时切换）
 enum AppFontPreset {
-  modernSans(
-    'modern_sans',
-    '现代极简黑体',
-    'Inter（英数）+ 思源黑体四字重，锐利通透（推荐）',
-  ),
   editorialSerif(
     'editorial_serif',
     '温润书卷体',
-    '思源宋体标题 + Inter & 思源黑体正文（Claude 编辑感）',
+    '思源宋体标题 + Inter & 思源黑体正文，暖纸编辑感（推荐）',
+  ),
+  modernSans(
+    'modern_sans',
+    '现代极简黑体',
+    'Inter（英数）+ 思源黑体四字重，锐利通透',
   ),
   systemNative(
     'system_native',
@@ -51,7 +51,7 @@ enum AppFontPreset {
   static AppFontPreset fromId(String? value) {
     return AppFontPreset.values.firstWhere(
       (e) => e.id == value,
-      orElse: () => AppFontPreset.modernSans,
+      orElse: () => AppFontPreset.editorialSerif,
     );
   }
 }
@@ -179,7 +179,7 @@ abstract final class AppTypography {
   static const String cjkSerifFont = 'NotoSerifSC';
   static const String bundledMonoFont = 'CascadiaMono';
 
-  static AppFontPreset _activePreset = AppFontPreset.modernSans;
+  static AppFontPreset _activePreset = AppFontPreset.editorialSerif;
   static AppFontPreset get activePreset => _activePreset;
 
   static void setActivePreset(AppFontPreset preset) {
@@ -345,7 +345,7 @@ abstract final class AppTypography {
 /// 构建浅色主题（暖纸编辑感）
 ThemeData buildLightTheme(
   Color seed, {
-  AppFontPreset fontPreset = AppFontPreset.modernSans,
+  AppFontPreset fontPreset = AppFontPreset.editorialSerif,
 }) {
   AppTypography.setActivePreset(fontPreset);
   final cs = ColorScheme.fromSeed(
@@ -372,7 +372,7 @@ ThemeData buildLightTheme(
 /// 构建深色主题（低饱和暖炭墨 — 复刻 Claude / Linear 深色质感）
 ThemeData buildDarkTheme(
   Color seed, {
-  AppFontPreset fontPreset = AppFontPreset.modernSans,
+  AppFontPreset fontPreset = AppFontPreset.editorialSerif,
 }) {
   AppTypography.setActivePreset(fontPreset);
   final cs = ColorScheme.fromSeed(seedColor: seed, brightness: Brightness.dark);

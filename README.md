@@ -1,9 +1,9 @@
 # 简课表 (Simple Schedule)
 
-简课表 V3 是一个 **Local-First（本地优先）** 的大学生课程与学习工作台。当前阶段以 **Windows V3 桌面工作台与云端后端完备化** 为优先，已推进至 `v3.0.0-alpha.3`；Android V3 专项暂缓，待后续统一收口。
+简课表 V3 是一个 **Local-First（本地优先）** 的大学生课程与学习工作台。当前已发布 **Windows x64 `v3.0.0` 正式版**（含安装向导 `Setup.exe` 与免安装便携 `.zip`，离线 + BYOK 开箱即用）；Android V3 与官方托管云服务将在后续小版本陆续补齐。
 
-- 当前版本：`3.0.0-alpha.3`
-- Windows x64 预览发布：[GitHub Releases](../../releases)
+- 当前版本：`3.0.0`
+- Windows x64 正式版下载：[GitHub Releases](../../releases)
 - 未登录、未配置云端时，核心课表、学习工作台与 BYOK AI 助手完全离线/直连可用。
 - 云同步和官方托管 AI 均为可选能力；客户端不会默认上传课程、笔记或错题。
 
@@ -18,7 +18,7 @@
 - 纯 Dart 轻量 Agent Harness：独立 AI 对话工作台 + 悬浮快问面板，5 个原生工具（查课表/待办/学习数据/暂存写入/单科隔离出题），内嵌声明式交互卡片与图表（Generative UI），SQLite v7 Append-Only 对话账本 + DeepSeek KV Prefix Cache 友好派生窗口 + 自动/手动 `/compact` 压缩。
 - AI 写入先预览再原子提交，支持版本保护的一键撤销与冲突跳过提示。
 - Windows 桌面原生体验：无边框融合标题栏、系统托盘与关闭最小化到托盘、Windows 本地课前与 DDL/考试提醒、`Ctrl+K` 全局检索（课程/DDL/Markdown 笔记正文/跨课程题库直达刷题）、文件拖放与剪贴板贴图、同步冲突恢复 UI、本地安全恢复点管理。
-- 商业级开源混排字体与高帧率动效：内置 SIL OFL 1.1 开源 `Inter` + 思源黑体四字重 + 思源宋体 + `CascadiaMono`，支持「现代极简黑体 / 温润书卷体 / 系统原生字体」实时切换；引入 Google 官方 `animations` 与 M3 Expressive 物理弹簧 + GPU `RasterCache` 纹理缓存级丝滑转场。
+- 商业级开源混排字体与高帧率动效：内置 SIL OFL 1.1 开源 `Inter` + 思源黑体四字重 + 思源宋体 + `CascadiaMono`，默认启用「温润书卷体」（支持「现代极简黑体 / 系统原生字体」0ms 秒切）；引入 Google 官方 `animations` 与 M3 Expressive 物理弹簧 + GPU `RasterCache` 纹理缓存级丝滑转场。
 - V3 全量备份与自动恢复点，覆盖课程、任务、笔记、题库和错题记录。
 - PDF、DOCX、PPTX、XLSX、Markdown、文本和图片附件提取。
 - WakeUp `.bin` 课表导入。
@@ -202,6 +202,15 @@ GitHub Actions 覆盖：
 当前发布门禁以 Windows V3 与后端稳定为优先；Android job 保留用于回归，但 Android V3 Release 暂缓。
 
 ## 更新日志
+
+### v3.0.0 (2026-12-08) [Windows 桌面正式版]
+
+- **V3 正式版里程碑（Windows x64 率先 GA）**：完整交付本地优先（Local-First）的大学生课程与学习工作台，同步提供 **Inno Setup 一键安装向导（`Setup.exe`，支持桌面快捷方式与开机自启提醒）** 与 **免安装便携版（`.zip`）**，离线课表、课程空间、题库错题本与 BYOK 自备 Key AI 助手全部开箱即用。
+- **默认启用「温润书卷体」暖纸编辑感排版**：首次打开即呈现思源宋体大标题（`NotoSerifSC`）+ `Inter` 英数等宽数字 + 思源黑体四字重正文（`NotoSansSC`）+ `CascadiaMono` 代码等宽混排，支持在「设置 → 外观与主题」0ms 秒切「现代极简黑体」或「系统原生字体」。
+- **120fps M3 Expressive 物理动效与桌面交互**：全面融合 Google `animations` 共享轴转场、物理弹簧微压反馈与纯 GPU 纹理缓存切页，配合无边框融合标题栏、系统托盘、本地课前/DDL 提醒、`Ctrl+K` 全局检索（课程/DDL/笔记正文/题库直达刷题）、文件拖放与剪贴板贴图。
+- **纯 Dart Agent Harness 与多格式文档解析**：5 个原生工具自动闭环调度、SQLite v7 Append-Only 账本与 DeepSeek KV Prefix Cache 自动/手动 `/compact` 压缩、声明式交互卡片与图表（Generative UI）、PDF/DOCX/PPTX/XLSX/Markdown/图片解析，全部写操作先预览再原子落库并支持一键撤销。
+- **平台路线说明**：Android V3 专项与官方托管云端服务器留待后续 `v3.0.x` / `v3.1` 小版本统一收口发布；当前已预置完整 Supabase 迁移脚本与 `ai-proxy` Edge Function 供自托管部署。
+- **质量保障**：`flutter analyze` 0 issues，`flutter test` **220/220** 全通过，GitHub Actions 4/4 门禁全绿。
 
 ### v3.0.0-alpha.3 (2026-12-08) [Windows 桌面预览版]
 

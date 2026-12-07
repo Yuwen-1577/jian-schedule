@@ -13,7 +13,7 @@ import 'package:simple_schedule/theme/app_theme.dart';
 
 void main() {
   tearDown(() {
-    AppTypography.setActivePreset(AppFontPreset.modernSans);
+    AppTypography.setActivePreset(AppFontPreset.editorialSerif);
   });
 
   void assertStyleHasFont(
@@ -39,11 +39,12 @@ void main() {
 
   void assertTextThemeFonts(
     TextTheme textTheme, {
-    required String? expectedFontFamily,
+    required String? expectedBodyFontFamily,
+    required String? expectedHeadingFontFamily,
     required String expectedFallback,
     required String label,
   }) {
-    final styles = <String, TextStyle?>{
+    final headingStyles = <String, TextStyle?>{
       'displayLarge': textTheme.displayLarge,
       'displayMedium': textTheme.displayMedium,
       'displaySmall': textTheme.displaySmall,
@@ -51,6 +52,8 @@ void main() {
       'headlineMedium': textTheme.headlineMedium,
       'headlineSmall': textTheme.headlineSmall,
       'titleLarge': textTheme.titleLarge,
+    };
+    final bodyStyles = <String, TextStyle?>{
       'titleMedium': textTheme.titleMedium,
       'titleSmall': textTheme.titleSmall,
       'bodyLarge': textTheme.bodyLarge,
@@ -60,10 +63,23 @@ void main() {
       'labelMedium': textTheme.labelMedium,
       'labelSmall': textTheme.labelSmall,
     };
-    for (final entry in styles.entries) {
+    for (final entry in headingStyles.entries) {
       assertStyleHasFont(
         entry.value,
-        expectedFontFamily: expectedFontFamily,
+        expectedFontFamily: expectedHeadingFontFamily,
+        expectedFallback: expectedFallback,
+        label: '$label.${entry.key}',
+      );
+      expect(
+        entry.value!.textBaseline,
+        equals(TextBaseline.ideographic),
+        reason: '$label.${entry.key} should use dense CJK baseline',
+      );
+    }
+    for (final entry in bodyStyles.entries) {
+      assertStyleHasFont(
+        entry.value,
+        expectedFontFamily: expectedBodyFontFamily,
         expectedFallback: expectedFallback,
         label: '$label.${entry.key}',
       );
@@ -151,7 +167,7 @@ void main() {
       );
     });
 
-    test('buildLightTheme and buildDarkTheme apply uniform Inter + NotoSansSC & motion theme', () {
+    test('buildLightTheme and buildDarkTheme default to editorialSerif (NotoSerifSC headings + Inter/NotoSansSC body) & motion theme', () {
       debugDefaultTargetPlatformOverride = TargetPlatform.windows;
       addTearDown(() => debugDefaultTargetPlatformOverride = null);
 
@@ -173,13 +189,15 @@ void main() {
 
         assertTextThemeFonts(
           theme.textTheme,
-          expectedFontFamily: 'Inter',
+          expectedBodyFontFamily: 'Inter',
+          expectedHeadingFontFamily: 'NotoSerifSC',
           expectedFallback: 'NotoSansSC',
           label: '$name.textTheme',
         );
         assertTextThemeFonts(
           theme.primaryTextTheme,
-          expectedFontFamily: 'Inter',
+          expectedBodyFontFamily: 'Inter',
+          expectedHeadingFontFamily: 'NotoSerifSC',
           expectedFallback: 'NotoSansSC',
           label: '$name.primaryTextTheme',
         );
@@ -253,19 +271,19 @@ void main() {
       }
     });
 
-    test('SettingsProvider persists and restores fontPreset', () async {
+    test('SettingsProvider defaults to editorialSerif and persists changes', () async {
       SharedPreferences.setMockInitialValues({});
       final settings = SettingsProvider();
       await settings.init();
-      expect(settings.fontPreset, equals(AppFontPreset.modernSans));
-
-      await settings.setFontPreset(AppFontPreset.editorialSerif);
       expect(settings.fontPreset, equals(AppFontPreset.editorialSerif));
-      expect(AppTypography.activePreset, equals(AppFontPreset.editorialSerif));
+
+      await settings.setFontPreset(AppFontPreset.modernSans);
+      expect(settings.fontPreset, equals(AppFontPreset.modernSans));
+      expect(AppTypography.activePreset, equals(AppFontPreset.modernSans));
 
       final reloaded = SettingsProvider();
       await reloaded.init();
-      expect(reloaded.fontPreset, equals(AppFontPreset.editorialSerif));
+      expect(reloaded.fontPreset, equals(AppFontPreset.modernSans));
     });
   });
 
@@ -312,12 +330,12 @@ void main() {
 
         expect(tester.takeException(), isNull);
         expect(find.text('排版字体风格'), findsOneWidget);
-        expect(find.text('温润书卷体'), findsOneWidget);
+        expect(find.text('现代极简黑体'), findsOneWidget);
 
-        await tester.tap(find.text('温润书卷体'));
+        await tester.tap(find.text('现代极简黑体'));
         await tester.pumpAndSettle();
         expect(tester.takeException(), isNull);
-        expect(settings.fontPreset, equals(AppFontPreset.editorialSerif));
+        expect(settings.fontPreset, equals(AppFontPreset.modernSans));
 
         await tester.scrollUntilVisible(
           find.text('自备 Key'),

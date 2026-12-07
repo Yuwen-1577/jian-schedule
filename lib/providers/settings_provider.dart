@@ -40,7 +40,7 @@ class SettingsProvider extends ChangeNotifier {
   bool _aiShareWorkspaceContext = true;
   bool _desktopRemindersEnabled = true;
   bool _minimizeToTray = false;
-  AppFontPreset _fontPreset = AppFontPreset.modernSans;
+  AppFontPreset _fontPreset = AppFontPreset.editorialSerif;
   bool _initialized = false;
   bool _disposed = false;
   // 克制的编辑感赤陶暖棕作为默认主强调色（用户可在设置里随时切换）
