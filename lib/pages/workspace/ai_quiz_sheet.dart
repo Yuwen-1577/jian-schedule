@@ -172,7 +172,10 @@ class _AiQuizGenerateSheetState extends State<AiQuizGenerateSheet> {
 
     try {
       final list = await AiQuizGenerator.generateFromMarkdown(
-        gateway: UnifiedAiGateway(config: config),
+        gateway: UnifiedAiGateway(
+          config: config,
+          tokenProvider: cloud?.ensureValidAccessToken,
+        ),
         subjectId: widget.subjectId,
         subjectName: widget.subjectName,
         markdownSource: material,

@@ -22,6 +22,11 @@ class AuthSession {
 
   bool get isExpired =>
       expiresAt != null && DateTime.now().toUtc().isAfter(expiresAt!);
+
+  /// 是否已过期或将在 [buffer] 内过期（用于请求前提前静默续期，避开边缘时钟偏差）。
+  bool willExpireWithin(Duration buffer) =>
+      expiresAt != null &&
+      DateTime.now().toUtc().add(buffer).isAfter(expiresAt!);
 }
 
 /// 账号认证契约（可对接 Supabase Auth 或自建服务器 JWT 认证）。

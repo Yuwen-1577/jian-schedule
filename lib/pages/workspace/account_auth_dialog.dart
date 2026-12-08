@@ -7,6 +7,7 @@ import '../../providers/workspace_provider.dart';
 import '../../theme/app_theme.dart';
 import '../../theme/responsive.dart';
 import '../../widgets/app_toast.dart';
+import '../../widgets/motion_widgets.dart';
 
 /// 账号登录 / 注册弹窗（桌面居中 Dialog / 手机底部弹窗）。
 /// 遵循 Local-First 承诺：未登录完全离线可用；首次登录后自动认领本机离线数据并双向增量同步。
@@ -24,7 +25,7 @@ class AccountAuthDialog extends StatefulWidget {
       onOpenServerSettings: onOpenServerSettings,
     );
     if (wide) {
-      return showDialog<bool>(
+      return showExpressiveDialog<bool>(
         context: context,
         builder: (_) => Dialog(
           clipBehavior: Clip.antiAlias,
@@ -59,7 +60,9 @@ class _AccountAuthDialogState extends State<AccountAuthDialog> {
   bool _isSignUp = false;
   bool _obscurePassword = true;
   bool _submitting = false;
+  bool _sendingReset = false;
   String? _error;
+  String? _infoMessage;
 
   @override
   void dispose() {
@@ -105,6 +108,7 @@ class _AccountAuthDialogState extends State<AccountAuthDialog> {
     setState(() {
       _submitting = true;
       _error = null;
+      _infoMessage = null;
     });
 
     try {
@@ -135,6 +139,51 @@ class _AccountAuthDialogState extends State<AccountAuthDialog> {
       if (!mounted) return;
       setState(() {
         _submitting = false;
+        _error = e.toString();
+      });
+    }
+  }
+
+  Future<void> _sendPasswordReset() async {
+    final email = _emailCtrl.text.trim();
+    if (email.isEmpty || !email.contains('@')) {
+      setState(() {
+        _infoMessage = null;
+        _error = '请先在上方填写你要找回密码的注册邮箱';
+      });
+      return;
+    }
+
+    CloudSyncProvider? cloud;
+    try {
+      cloud = context.read<CloudSyncProvider>();
+    } on ProviderNotFoundException {
+      setState(() => _error = '当前环境未挂载云同步服务');
+      return;
+    }
+
+    if (!cloud.isServerConfigured) {
+      setState(() => _error = '尚未配置云端服务地址，请先前往配置');
+      return;
+    }
+
+    setState(() {
+      _sendingReset = true;
+      _error = null;
+      _infoMessage = null;
+    });
+
+    try {
+      await cloud.sendPasswordResetEmail(email);
+      if (!mounted) return;
+      setState(() {
+        _sendingReset = false;
+        _infoMessage = '已向 $email 发送密码重置邮件，请查收收件箱（及垃圾箱）完成重置。';
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _sendingReset = false;
         _error = e.toString();
       });
     }
@@ -219,6 +268,7 @@ class _AccountAuthDialogState extends State<AccountAuthDialog> {
                 : (v) => setState(() {
                     _isSignUp = v.first;
                     _error = null;
+                    _infoMessage = null;
                   }),
           ),
           const SizedBox(height: 14),
@@ -335,6 +385,29 @@ class _AccountAuthDialogState extends State<AccountAuthDialog> {
               ),
             ),
           ),
+          if (!_isSignUp) ...[
+            const SizedBox(height: 4),
+            Align(
+              alignment: Alignment.centerRight,
+              child: TextButton(
+                style: TextButton.styleFrom(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 6,
+                    vertical: 2,
+                  ),
+                  minimumSize: const Size(0, 26),
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                ),
+                onPressed: (_submitting || _sendingReset || !configured)
+                    ? null
+                    : _sendPasswordReset,
+                child: Text(
+                  _sendingReset ? '发送重置邮件中…' : '忘记密码？',
+                  style: const TextStyle(fontSize: 12),
+                ),
+              ),
+            ),
+          ],
           if (_isSignUp) ...[
             const SizedBox(height: 12),
             TextField(
@@ -346,6 +419,25 @@ class _AccountAuthDialogState extends State<AccountAuthDialog> {
                 labelText: '确认密码',
                 hintText: '再次输入密码',
                 isDense: true,
+              ),
+            ),
+          ],
+
+          if (_infoMessage != null) ...[
+            const SizedBox(height: 10),
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+              decoration: BoxDecoration(
+                color: ws.doneBg,
+                borderRadius: BorderRadius.circular(8),
+                border: Border.all(
+                  color: ws.done.withValues(alpha: 0.3),
+                  width: 0.75,
+                ),
+              ),
+              child: Text(
+                _infoMessage!,
+                style: TextStyle(fontSize: 12, color: ws.done, height: 1.4),
               ),
             ),
           ],

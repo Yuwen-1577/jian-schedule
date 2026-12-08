@@ -47,6 +47,7 @@ class AiGatewayConfig {
 class UnifiedAiGateway implements AgentAiGateway {
   UnifiedAiGateway({
     required this.config,
+    this.tokenProvider,
     http.Client? client,
     this.timeout = defaultTimeout,
   }) : _client = client;
@@ -61,6 +62,10 @@ class UnifiedAiGateway implements AgentAiGateway {
   static const int defaultJsonMaxTokens = 8192;
 
   final AiGatewayConfig config;
+
+  /// 可选的动态令牌提供者（通常绑定 `CloudSyncProvider.ensureValidAccessToken`），
+  /// 用于在官方托管模式下发起请求前静默续期过期 JWT，以及收到 401 时强制刷新并重试一次。
+  final Future<String?> Function({bool forceRefresh})? tokenProvider;
   final http.Client? _client;
   final Duration timeout;
 
@@ -191,205 +196,143 @@ class UnifiedAiGateway implements AgentAiGateway {
     );
   }
 
-  Future<AiCompletionResult> _completeViaServerProxy({
-    required String systemPrompt,
-    required String userPrompt,
-    required List<AiChatTurn> history,
-    required List<AiImagePayload> images,
-    required AiResponseFormat responseFormat,
-    int? maxTokens,
-    AiCancelToken? cancelToken,
-    ValueChanged<String>? onDelta,
-    ValueChanged<String>? onReasoningDelta,
-    required double temperature,
-  }) async {
-    final baseUrl = config.supabaseUrl.trim();
-    final token = config.userAccessToken?.trim() ?? '';
-    if (baseUrl.isEmpty) {
-      throw const AiGatewayException('尚未配置云端服务地址，请先在「设置 → AI 与云同步」配置或切换为自带 API Key');
-    }
-    if (token.isEmpty) {
-      throw const AiGatewayException('使用官方托管 AI 额度需要先登录账号，或切至「自备 API Key」模式');
-    }
-
-    final uri = validateSecureUri(
-      '${baseUrl.replaceAll(RegExp(r'/+$'), '')}/functions/v1/ai-proxy',
-      label: '云端 AI 代理地址',
-    );
-
-    final effectiveUserPrompt = _composeServerProxyPrompt(
-      userPrompt: userPrompt,
-      history: history,
-    );
-
-    final cappedImages = images.take(maxServerProxyImages).toList();
-    final body = <String, dynamic>{
-      'requestId': const Uuid().v4(),
-      'systemPrompt': systemPrompt,
-      'userPrompt': effectiveUserPrompt,
-      'temperature': temperature,
-      if (responseFormat == AiResponseFormat.jsonObject)
-        'responseFormat': 'json_object',
-      if (maxTokens != null) 'maxTokens': maxTokens,
-      if (cappedImages.length == 1) ...{
-        'imageBase64': base64Encode(cappedImages.first.bytes),
-        'imageMimeType': cappedImages.first.mimeType,
-      } else if (cappedImages.length > 1) ...{
-        'imageBase64': base64Encode(cappedImages.first.bytes),
-        'imageMimeType': cappedImages.first.mimeType,
-        'imagesBase64': [
-          for (final img in cappedImages)
-            {
-              'base64': base64Encode(img.bytes),
-              'mimeType': img.mimeType,
-            },
-        ],
-      },
-    };
-
-    final headers = <String, String>{
-      'Content-Type': 'application/json; charset=utf-8',
-      'Authorization': 'Bearer $token',
-      if (config.supabaseAnonKey.trim().isNotEmpty)
-        'apikey': config.supabaseAnonKey.trim(),
-    };
-
-    final response = await _postJson(
-      uri,
-      headers: headers,
-      body: body,
-      cancelToken: cancelToken,
-    );
-    _tryCaptureQuota(response);
-
-    if (response.statusCode == 401) {
-      throw const AiGatewayException('登录凭证已失效，请重新登录后重试', statusCode: 401);
-    }
-    if (response.statusCode == 429) {
-      throw const AiGatewayException(
-        '今日官方免费 AI 额度已用完，明日自动重置，或可切至「自备 API Key」继续使用',
-        statusCode: 429,
-      );
-    }
-    if (response.statusCode != 200) {
-      throw AiGatewayException(
-        _extractErrorMessage(response, fallback: '官方 AI 服务异常（HTTP ${response.statusCode}）'),
-        statusCode: response.statusCode,
-        technicalDetail: _truncateResponseDetail(response),
-      );
-    }
-
-    final decoded = _decodeJsonMap(response);
-    final directContent = decoded['content'];
-    if (directContent is String && directContent.trim().isNotEmpty) {
-      final resultText = directContent.trim();
-      final directReasoning = decoded['reasoningContent'] is String
-          ? (decoded['reasoningContent'] as String).trim()
-          : '';
-      if (directReasoning.isNotEmpty) {
-        onReasoningDelta?.call(directReasoning);
+  Future<String> _resolveServerToken({bool forceRefresh = false}) async {
+    if (tokenProvider != null) {
+      try {
+        final dynamicToken = await tokenProvider!(forceRefresh: forceRefresh);
+        final trimmed = dynamicToken?.trim() ?? '';
+        if (trimmed.isNotEmpty) return trimmed;
+      } on AiGatewayException {
+        rethrow;
+      } catch (e) {
+        throw AiGatewayException(e.toString(), statusCode: 401);
       }
-      onDelta?.call(resultText);
-      return AiCompletionResult(
-        content: resultText,
-        reasoningContent: directReasoning,
-        finishReason: decoded['finishReason']?.toString(),
-        usage: _parseTokenUsage(decoded['usage']),
-      );
+      if (forceRefresh) {
+        throw const AiGatewayException('登录凭证已失效，请重新登录后重试', statusCode: 401);
+      }
     }
-    final result = _extractOpenAiChoiceResult(decoded);
-    if (result.reasoningContent.isNotEmpty) {
-      onReasoningDelta?.call(result.reasoningContent);
-    }
-    if (result.content.isNotEmpty) {
-      onDelta?.call(result.content);
-    }
-    return result;
+    return config.userAccessToken?.trim() ?? '';
   }
 
-  Future<AiCompletionResult> _completeAgentViaServerProxy({
-    required List<AiChatTurn> messages,
-    required List<AiToolDefinition> tools,
-    required String? toolChoice,
-    required AiResponseFormat responseFormat,
-    int? maxTokens,
-    required double temperature,
+  Future<AiCompletionResult> _executeServerProxyRequest({
+    required Uri uri,
+    required Map<String, dynamic> body,
+    required bool wantsStream,
     AiCancelToken? cancelToken,
     ValueChanged<String>? onDelta,
     ValueChanged<String>? onReasoningDelta,
   }) async {
-    final baseUrl = config.supabaseUrl.trim();
-    final token = config.userAccessToken?.trim() ?? '';
-    if (baseUrl.isEmpty) {
-      throw const AiGatewayException('尚未配置云端服务地址，请先在「设置 → AI 与云同步」配置或切换为自带 API Key');
+    var didRefresh401 = false;
+    var transientRetries = 0;
+
+    while (true) {
+      final token = await _resolveServerToken(forceRefresh: didRefresh401);
+      if (token.isEmpty) {
+        throw const AiGatewayException('使用官方托管 AI 额度需要先登录账号，或切至「自备 API Key」模式');
+      }
+
+      final headers = <String, String>{
+        'Content-Type': 'application/json; charset=utf-8',
+        'Authorization': 'Bearer $token',
+        if (config.supabaseAnonKey.trim().isNotEmpty)
+          'apikey': config.supabaseAnonKey.trim(),
+        if (wantsStream) 'Accept': 'text/event-stream, application/json',
+      };
+
+      var hasEmittedAnyOutput = false;
+      try {
+        if (wantsStream && onDelta != null) {
+          return await _postOpenAiStream(
+            uri,
+            headers: headers,
+            body: body,
+            cancelToken: cancelToken,
+            isServerProxy: true,
+            onOutputActivity: () => hasEmittedAnyOutput = true,
+            onDelta: (chunk) {
+              hasEmittedAnyOutput = true;
+              onDelta(chunk);
+            },
+            onReasoningDelta: onReasoningDelta == null
+                ? null
+                : (chunk) {
+                    hasEmittedAnyOutput = true;
+                    onReasoningDelta(chunk);
+                  },
+          );
+        }
+
+        final response = await _postJson(
+          uri,
+          headers: headers,
+          body: body,
+          cancelToken: cancelToken,
+        );
+        _tryCaptureQuotaFromHeaders(response.headers);
+        _tryCaptureQuota(response);
+
+        if (response.statusCode == 401) {
+          throw const AiGatewayException('登录凭证已失效，请重新登录后重试', statusCode: 401);
+        }
+        if (response.statusCode == 429) {
+          throw const AiGatewayException(
+            '今日官方免费 AI 额度已用完，明日自动重置，或可切至「自备 API Key」继续使用',
+            statusCode: 429,
+          );
+        }
+        if (response.statusCode != 200) {
+          throw AiGatewayException(
+            _extractErrorMessage(
+              response,
+              fallback: '官方 AI 服务异常（HTTP ${response.statusCode}）',
+            ),
+            statusCode: response.statusCode,
+            technicalDetail: _truncateResponseDetail(response),
+          );
+        }
+
+        final decoded = _decodeJsonMap(response);
+        final result = _parseServerProxyJsonResult(decoded);
+        if (result.reasoningContent.isNotEmpty) {
+          onReasoningDelta?.call(result.reasoningContent);
+        }
+        if (result.content.isNotEmpty) {
+          onDelta?.call(result.content);
+        }
+        return result;
+      } on AiGatewayException catch (e) {
+        if (e.statusCode == 401 &&
+            !hasEmittedAnyOutput &&
+            !didRefresh401 &&
+            tokenProvider != null) {
+          didRefresh401 = true;
+          continue;
+        }
+        if (!hasEmittedAnyOutput &&
+            transientRetries < 2 &&
+            _isTransientNetworkDrop(e)) {
+          transientRetries++;
+          final delayMs = transientRetries == 1 ? 450 : 1000;
+          await Future<void>.delayed(Duration(milliseconds: delayMs));
+          if (cancelToken?.isCancelled ?? false) {
+            throw const AiCancelledException();
+          }
+          continue;
+        }
+        rethrow;
+      }
     }
-    if (token.isEmpty) {
-      throw const AiGatewayException('使用官方托管 AI 额度需要先登录账号，或切至「自备 API Key」模式');
-    }
+  }
 
-    final uri = validateSecureUri(
-      '${baseUrl.replaceAll(RegExp(r'/+$'), '')}/functions/v1/ai-proxy',
-      label: '云端 AI 代理地址',
-    );
-
-    final openAiMessages = _toOpenAiMessages(messages);
-    final body = <String, dynamic>{
-      'requestId': const Uuid().v4(),
-      'messages': openAiMessages,
-      if (tools.isNotEmpty) 'tools': [for (final t in tools) t.toOpenAiJson()],
-      if (tools.isNotEmpty) 'toolChoice': toolChoice ?? 'auto',
-      'temperature': temperature,
-      if (responseFormat == AiResponseFormat.jsonObject)
-        'responseFormat': 'json_object',
-      if (maxTokens != null) 'maxTokens': maxTokens,
-    };
-
-    final headers = <String, String>{
-      'Content-Type': 'application/json; charset=utf-8',
-      'Authorization': 'Bearer $token',
-      if (config.supabaseAnonKey.trim().isNotEmpty)
-        'apikey': config.supabaseAnonKey.trim(),
-    };
-
-    final response = await _postJson(
-      uri,
-      headers: headers,
-      body: body,
-      cancelToken: cancelToken,
-    );
-    _tryCaptureQuota(response);
-
-    if (response.statusCode == 401) {
-      throw const AiGatewayException('登录凭证已失效，请重新登录后重试', statusCode: 401);
-    }
-    if (response.statusCode == 429) {
-      throw const AiGatewayException(
-        '今日官方免费 AI 额度已用完，明日自动重置，或可切至「自备 API Key」继续使用',
-        statusCode: 429,
-      );
-    }
-    if (response.statusCode != 200) {
-      throw AiGatewayException(
-        _extractErrorMessage(response, fallback: '官方 AI 服务异常（HTTP ${response.statusCode}）'),
-        statusCode: response.statusCode,
-        technicalDetail: _truncateResponseDetail(response),
-      );
-    }
-
-    final decoded = _decodeJsonMap(response);
+  static AiCompletionResult _parseServerProxyJsonResult(
+    Map<String, dynamic> decoded,
+  ) {
     final hasDirectContentField = decoded.containsKey('content');
     final hasDirectToolCallsField = decoded.containsKey('toolCalls');
     if (!hasDirectContentField &&
         !hasDirectToolCallsField &&
         decoded['choices'] is List) {
-      final result = _extractOpenAiChoiceResult(decoded);
-      if (result.reasoningContent.isNotEmpty) {
-        onReasoningDelta?.call(result.reasoningContent);
-      }
-      if (result.content.isNotEmpty) {
-        onDelta?.call(result.content);
-      }
-      return result;
+      return _extractOpenAiChoiceResult(decoded);
     }
 
     final rawContent = decoded['content'];
@@ -414,18 +357,121 @@ class UnifiedAiGateway implements AgentAiGateway {
       );
     }
 
-    if (reasoningContent.isNotEmpty) {
-      onReasoningDelta?.call(reasoningContent);
-    }
-    if (content.isNotEmpty) {
-      onDelta?.call(content);
-    }
     return AiCompletionResult(
       content: content,
       reasoningContent: reasoningContent,
       finishReason: finishReason,
       toolCalls: toolCalls,
       usage: usage,
+    );
+  }
+
+  Future<AiCompletionResult> _completeViaServerProxy({
+    required String systemPrompt,
+    required String userPrompt,
+    required List<AiChatTurn> history,
+    required List<AiImagePayload> images,
+    required AiResponseFormat responseFormat,
+    int? maxTokens,
+    AiCancelToken? cancelToken,
+    ValueChanged<String>? onDelta,
+    ValueChanged<String>? onReasoningDelta,
+    required double temperature,
+  }) async {
+    final baseUrl = config.supabaseUrl.trim();
+    if (baseUrl.isEmpty) {
+      throw const AiGatewayException('尚未配置云端服务地址，请先在「设置 → AI 与云同步」配置或切换为自带 API Key');
+    }
+
+    final uri = validateSecureUri(
+      '${baseUrl.replaceAll(RegExp(r'/+$'), '')}/functions/v1/ai-proxy',
+      label: '云端 AI 代理地址',
+    );
+
+    final effectiveUserPrompt = _composeServerProxyPrompt(
+      userPrompt: userPrompt,
+      history: history,
+    );
+
+    final cappedImages = images.take(maxServerProxyImages).toList();
+    final wantsStream = onDelta != null;
+    final body = <String, dynamic>{
+      'requestId': const Uuid().v4(),
+      'systemPrompt': systemPrompt,
+      'userPrompt': effectiveUserPrompt,
+      'temperature': temperature,
+      if (wantsStream) 'stream': true,
+      if (responseFormat == AiResponseFormat.jsonObject)
+        'responseFormat': 'json_object',
+      if (maxTokens != null) 'maxTokens': maxTokens,
+      if (cappedImages.length == 1) ...{
+        'imageBase64': base64Encode(cappedImages.first.bytes),
+        'imageMimeType': cappedImages.first.mimeType,
+      } else if (cappedImages.length > 1) ...{
+        'imageBase64': base64Encode(cappedImages.first.bytes),
+        'imageMimeType': cappedImages.first.mimeType,
+        'imagesBase64': [
+          for (final img in cappedImages)
+            {
+              'base64': base64Encode(img.bytes),
+              'mimeType': img.mimeType,
+            },
+        ],
+      },
+    };
+
+    return _executeServerProxyRequest(
+      uri: uri,
+      body: body,
+      wantsStream: wantsStream,
+      cancelToken: cancelToken,
+      onDelta: onDelta,
+      onReasoningDelta: onReasoningDelta,
+    );
+  }
+
+  Future<AiCompletionResult> _completeAgentViaServerProxy({
+    required List<AiChatTurn> messages,
+    required List<AiToolDefinition> tools,
+    required String? toolChoice,
+    required AiResponseFormat responseFormat,
+    int? maxTokens,
+    required double temperature,
+    AiCancelToken? cancelToken,
+    ValueChanged<String>? onDelta,
+    ValueChanged<String>? onReasoningDelta,
+  }) async {
+    final baseUrl = config.supabaseUrl.trim();
+    if (baseUrl.isEmpty) {
+      throw const AiGatewayException('尚未配置云端服务地址，请先在「设置 → AI 与云同步」配置或切换为自带 API Key');
+    }
+
+    final uri = validateSecureUri(
+      '${baseUrl.replaceAll(RegExp(r'/+$'), '')}/functions/v1/ai-proxy',
+      label: '云端 AI 代理地址',
+    );
+
+    final openAiMessages = _toOpenAiMessages(messages);
+    final wantsStream = onDelta != null;
+    final body = <String, dynamic>{
+      'requestId': const Uuid().v4(),
+      'messages': openAiMessages,
+      if (tools.isNotEmpty) 'tools': [for (final t in tools) t.toOpenAiJson()],
+      if (tools.isNotEmpty) 'toolChoice': toolChoice ?? 'auto',
+      'temperature': temperature,
+      if (wantsStream) 'stream': true,
+      if (responseFormat == AiResponseFormat.jsonObject)
+        'responseFormat': 'json_object',
+      if (maxTokens != null) 'maxTokens': maxTokens,
+    };
+
+    return _executeServerProxyRequest(
+      uri: uri,
+      body: body,
+      wantsStream: wantsStream,
+      cancelToken: cancelToken,
+      onDelta: onDelta,
+      onReasoningDelta: onReasoningDelta,
     );
   }
 
@@ -797,6 +843,7 @@ class UnifiedAiGateway implements AgentAiGateway {
     required Map<String, String> headers,
     required Map<String, dynamic> body,
     AiCancelToken? cancelToken,
+    bool isServerProxy = false,
     required ValueChanged<String> onDelta,
     ValueChanged<String>? onReasoningDelta,
     VoidCallback? onOutputActivity,
@@ -817,6 +864,9 @@ class UnifiedAiGateway implements AgentAiGateway {
         ..body = jsonEncode(body);
 
       final streamed = await client.send(request).timeout(timeout);
+      if (isServerProxy) {
+        _tryCaptureQuotaFromHeaders(streamed.headers);
+      }
       final contentType = (streamed.headers['content-type'] ?? '').toLowerCase();
 
       if (streamed.statusCode != 200 || !contentType.contains('text/event-stream')) {
@@ -824,21 +874,42 @@ class UnifiedAiGateway implements AgentAiGateway {
         if (cancelToken?.isCancelled ?? false) {
           throw const AiCancelledException();
         }
+        if (isServerProxy) {
+          _tryCaptureQuotaFromHeaders(full.headers);
+          _tryCaptureQuota(full);
+        }
         if (full.statusCode == 401) {
-          throw const AiGatewayException('API Key 无效或已过期，请检查配置', statusCode: 401);
+          throw AiGatewayException(
+            isServerProxy
+                ? '登录凭证已失效，请重新登录后重试'
+                : 'API Key 无效或已过期，请检查配置',
+            statusCode: 401,
+          );
         }
         if (full.statusCode == 429) {
-          throw const AiGatewayException('模型服务触发速率限制或余额不足（HTTP 429）', statusCode: 429);
+          throw AiGatewayException(
+            isServerProxy
+                ? '今日官方免费 AI 额度已用完，明日自动重置，或可切至「自备 API Key」继续使用'
+                : '模型服务触发速率限制或余额不足（HTTP 429）',
+            statusCode: 429,
+          );
         }
         if (full.statusCode != 200) {
           throw AiGatewayException(
-            _extractErrorMessage(full, fallback: '模型请求失败（HTTP ${full.statusCode}）'),
+            _extractErrorMessage(
+              full,
+              fallback: isServerProxy
+                  ? '官方 AI 服务异常（HTTP ${full.statusCode}）'
+                  : '模型请求失败（HTTP ${full.statusCode}）',
+            ),
             statusCode: full.statusCode,
             technicalDetail: _truncateResponseDetail(full),
           );
         }
         final decoded = _decodeJsonMap(full);
-        final result = _extractOpenAiChoiceResult(decoded);
+        final result = isServerProxy
+            ? _parseServerProxyJsonResult(decoded)
+            : _extractOpenAiChoiceResult(decoded);
         onOutputActivity?.call();
         if (result.reasoningContent.isNotEmpty) {
           onReasoningDelta?.call(result.reasoningContent);
@@ -1117,6 +1188,26 @@ class UnifiedAiGateway implements AgentAiGateway {
       cancelToken?.removeCancelListener(abort);
       if (ownsClient) client.close();
     }
+  }
+
+  static void _tryCaptureQuotaFromHeaders(Map<String, String> headers) {
+    try {
+      String? readHeader(String name) {
+        for (final entry in headers.entries) {
+          if (entry.key.toLowerCase() == name) return entry.value;
+        }
+        return null;
+      }
+
+      final daily = int.tryParse(readHeader('x-daily-quota') ?? '');
+      final remaining = int.tryParse(readHeader('x-remaining-quota') ?? '');
+      if (daily != null && remaining != null && daily > 0) {
+        AiQuotaStore.instance.update(
+          dailyQuota: daily,
+          remainingQuota: remaining,
+        );
+      }
+    } catch (_) {}
   }
 
   static void _tryCaptureQuota(http.Response response) {

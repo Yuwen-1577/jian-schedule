@@ -1,0 +1,58 @@
+{
+	email {$CADDY_EMAIL}
+}
+
+# 公网 HTTPS 入口（自动签发与续期 Let's Encrypt 证书）
+{$API_DOMAIN} {
+	encode zstd gzip
+
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		-Server
+	}
+
+	# 网关健康检查
+	handle /health {
+		header Content-Type "application/json; charset=utf-8"
+		respond `{"ok":true,"service":"simple-schedule-gateway"}` 200
+	}
+
+	# GoTrue 账号认证（/auth/v1/*）
+	handle_path /auth/v1/* {
+		reverse_proxy auth:9999
+	}
+
+	# PostgREST 同步与 RPC（/rest/v1/*）
+	handle_path /rest/v1/* {
+		reverse_proxy rest:3000
+	}
+
+	# 官方托管 AI 代理（/functions/v1/ai-proxy，关闭代理缓冲以保障 SSE 实时流式推送）
+	handle /functions/v1/ai-proxy* {
+		reverse_proxy ai-proxy:8000 {
+			flush_interval -1
+		}
+	}
+
+	# 其余未匹配路径直接返回 404（不对外暴露主页或管理面板）
+	handle {
+		respond "Not Found" 404
+	}
+}
+
+# Docker 内网专用 HTTP 入口（仅供 ai-proxy 调用本地 GoTrue / PostgREST，绝不暴露宿主机端口）
+:8080 {
+	handle_path /auth/v1/* {
+		reverse_proxy auth:9999
+	}
+
+	handle_path /rest/v1/* {
+		reverse_proxy rest:3000
+	}
+
+	handle {
+		respond "Not Found" 404
+	}
+}

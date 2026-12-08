@@ -48,7 +48,7 @@ class HomePage extends StatefulWidget {
   State<HomePage> createState() => _HomePageState();
 }
 
-class _HomePageState extends State<HomePage> {
+class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   // 0: 今日总览, 1: 周课表, 2: 课程空间, 3: AI 助手, 4: 桌面壳内设置（仅宽屏使用）
   int _currentIndex = 1;
   int _lastWorkspaceIndex = 1;
@@ -58,6 +58,10 @@ class _HomePageState extends State<HomePage> {
   AiChatProvider? _ownedFallbackAiChat;
   StreamSubscription<List<String>>? _dropFilesSub;
   StreamSubscription<IncomingSharePayload>? _shareSub;
+  ScheduleProvider? _boundSchedule;
+  WorkspaceProvider? _boundWorkspace;
+  CloudSyncProvider? _boundCloud;
+  bool _suppressAutoSyncHook = false;
 
   AiChatProvider _resolveAiChatProvider(BuildContext context) {
     try {
@@ -71,9 +75,80 @@ class _HomePageState extends State<HomePage> {
     }
   }
 
+  void _reloadAfterCloudMerge() {
+    if (!mounted) return;
+    _suppressAutoSyncHook = true;
+    try {
+      _boundSchedule?.loadData();
+      _boundWorkspace?.refresh();
+    } finally {
+      Future<void>.microtask(() => _suppressAutoSyncHook = false);
+    }
+  }
+
+  void _onLocalProviderChanged() {
+    if (!mounted || _suppressAutoSyncHook) return;
+    final cloud = _boundCloud;
+    if (cloud == null || !cloud.isLoggedIn || !cloud.isServerConfigured) return;
+    unawaited(
+      cloud.onLocalWorkspaceChanged(onDataMerged: _reloadAfterCloudMerge),
+    );
+  }
+
+  void _attachCloudAutoSync() {
+    if (!mounted) return;
+    try {
+      _boundCloud = Provider.of<CloudSyncProvider>(context, listen: false);
+    } on ProviderNotFoundException {
+      _boundCloud = null;
+    }
+    try {
+      _boundSchedule = Provider.of<ScheduleProvider>(context, listen: false);
+    } on ProviderNotFoundException {
+      _boundSchedule = null;
+    }
+    try {
+      _boundWorkspace = Provider.of<WorkspaceProvider>(context, listen: false);
+    } on ProviderNotFoundException {
+      _boundWorkspace = null;
+    }
+
+    _boundSchedule?.addListener(_onLocalProviderChanged);
+    _boundWorkspace?.addListener(_onLocalProviderChanged);
+
+    final cloud = _boundCloud;
+    if (cloud != null) {
+      cloud.bindAutoSyncRefresh(_reloadAfterCloudMerge);
+      if (cloud.isLoggedIn && cloud.isServerConfigured) {
+        unawaited(
+          cloud.syncIfDue(
+            minInterval: Duration.zero,
+            onDataMerged: _reloadAfterCloudMerge,
+          ),
+        );
+      }
+    }
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed && mounted) {
+      final cloud = _boundCloud;
+      if (cloud != null && cloud.isLoggedIn && cloud.isServerConfigured) {
+        unawaited(
+          cloud.syncIfDue(
+            minInterval: const Duration(minutes: 3),
+            onDataMerged: _reloadAfterCloudMerge,
+          ),
+        );
+      }
+    }
+  }
+
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _dropFilesSub = DesktopWindowService.instance.onFilesDropped.listen((paths) {
       if (!mounted || paths.isEmpty) return;
       _openAiAssistant(
@@ -90,6 +165,8 @@ class _HomePageState extends State<HomePage> {
       );
     });
     WidgetsBinding.instance.addPostFrameCallback((_) async {
+      if (!mounted) return;
+      _attachCloudAutoSync();
       final initial = await PlatformShareService.instance
           .consumeInitialPayload();
       if (!mounted || initial == null || initial.isEmpty) return;
@@ -103,6 +180,11 @@ class _HomePageState extends State<HomePage> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _boundSchedule?.removeListener(_onLocalProviderChanged);
+    _boundWorkspace?.removeListener(_onLocalProviderChanged);
+    _boundCloud?.bindAutoSyncRefresh(null);
+    _boundCloud?.cancelPendingAutoSync();
     _dropFilesSub?.cancel();
     _shareSub?.cancel();
     _ownedFallbackAiChat?.dispose();

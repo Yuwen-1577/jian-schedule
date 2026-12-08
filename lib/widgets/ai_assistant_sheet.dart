@@ -439,7 +439,10 @@ class _AiAssistantSheetState extends State<AiAssistantSheet> {
         });
         return;
       }
-      gateway = UnifiedAiGateway(config: config);
+      gateway = UnifiedAiGateway(
+        config: config,
+        tokenProvider: cloud?.ensureValidAccessToken,
+      );
     }
 
     // P1-20：首次通过当前 AI 路由外发数据前，向用户明确披露接收方与数据范围并获取同意

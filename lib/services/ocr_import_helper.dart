@@ -76,7 +76,10 @@ class OcrImportHelper {
 
       final courses = await OcrImportService.parseImageWithGateway(
         imagePath: filePath,
-        gateway: UnifiedAiGateway(config: gatewayConfig),
+        gateway: UnifiedAiGateway(
+          config: gatewayConfig,
+          tokenProvider: cloud?.ensureValidAccessToken,
+        ),
       );
 
       if (loadingOpen && rootNavigator.mounted) {

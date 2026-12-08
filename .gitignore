@@ -81,3 +81,7 @@ codex_handoff_report.md
 scratch.py
 nuget.exe
 nul
+
+# Self-hosted deployment secrets & backups
+deploy/.env
+deploy/backups/

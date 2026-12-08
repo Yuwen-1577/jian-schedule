@@ -7,11 +7,13 @@ const corsHeaders: Record<string, string> = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Headers":
     "authorization, x-client-info, apikey, content-type",
-  "Access-Control-Allow-Methods": "POST, OPTIONS",
+  "Access-Control-Expose-Headers": "X-Daily-Quota, X-Remaining-Quota",
+  "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
 };
 
 export const MAX_BODY_BYTES = 12 * 1024 * 1024;
 export const MAX_UPSTREAM_RESPONSE_BYTES = 2 * 1024 * 1024;
+export const MAX_UPSTREAM_STREAM_BYTES = 16 * 1024 * 1024;
 export const MAX_SYSTEM_PROMPT_CHARS = 6000;
 export const MAX_USER_PROMPT_CHARS = 24000;
 export const MAX_AGENT_MESSAGES = 80;
@@ -22,6 +24,7 @@ export const MAX_AGENT_MAX_TOKENS = 16384;
 export const MAX_IMAGES = 3;
 export const MAX_IMAGE_BASE64_BYTES = 8 * 1024 * 1024;
 export const UPSTREAM_TIMEOUT_MS = 55_000;
+export const UPSTREAM_STREAM_TIMEOUT_MS = 120_000;
 
 const INLINE_IMAGE_DATA_URL_REGEX =
   /^data:(image\/(?:jpeg|png|webp|gif));base64,([A-Za-z0-9+/=]+)$/i;
@@ -53,6 +56,7 @@ export interface ProxyRequestBody {
   responseFormat?: unknown;
   maxTokens?: unknown;
   temperature?: unknown;
+  stream?: unknown;
   imageBase64?: unknown;
   imageMimeType?: unknown;
   imagesBase64?: unknown;
@@ -104,6 +108,7 @@ export interface ValidatedProxyRequest {
   responseFormat?: "json_object";
   maxTokens?: number;
   temperature: number;
+  stream: boolean;
   requestId: string;
   images: ValidatedImage[];
 }
@@ -382,6 +387,10 @@ export function validateProxyRequestBody(
 
   const responseFormat = validateOptionalResponseFormat(body.responseFormat);
   const maxTokens = validateOptionalMaxTokens(body.maxTokens);
+  if (body.stream !== undefined && typeof body.stream !== "boolean") {
+    throw new ProxyError("stream 必须是布尔值");
+  }
+  const stream = body.stream === true;
 
   if (body.messages !== undefined && body.messages !== null) {
     if (!Array.isArray(body.messages)) {
@@ -591,6 +600,7 @@ export function validateProxyRequestBody(
       responseFormat,
       maxTokens,
       temperature,
+      stream,
       requestId,
       images,
     };
@@ -629,6 +639,7 @@ export function validateProxyRequestBody(
     responseFormat,
     maxTokens,
     temperature,
+    stream,
     requestId,
     images: validateImages(extractBodyImageItems(body)),
   };
@@ -950,9 +961,78 @@ async function finalizeQuota(
   }
 }
 
+export function pipeUpstreamSseStream(options: {
+  upstreamBody: ReadableStream<Uint8Array>;
+  maxBytes?: number;
+  onFinalize: (status: "succeeded" | "refunded") => Promise<void>;
+}): ReadableStream<Uint8Array> {
+  const maxBytes = options.maxBytes ?? MAX_UPSTREAM_STREAM_BYTES;
+  const reader = options.upstreamBody.getReader();
+  let totalBytes = 0;
+  let finalized = false;
+
+  const finalizeOnce = async (status: "succeeded" | "refunded") => {
+    if (finalized) return;
+    finalized = true;
+    try {
+      await options.onFinalize(status);
+    } catch {
+      // 结算失败时保留 reserved 状态避免配额超发
+    }
+  };
+
+  return new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      try {
+        const { done, value } = await reader.read();
+        if (done) {
+          reader.releaseLock();
+          await finalizeOnce(totalBytes > 0 ? "succeeded" : "refunded");
+          controller.close();
+          return;
+        }
+        totalBytes += value.byteLength;
+        if (totalBytes > maxBytes) {
+          await reader.cancel();
+          reader.releaseLock();
+          await finalizeOnce("succeeded");
+          controller.close();
+          return;
+        }
+        controller.enqueue(value);
+      } catch (err) {
+        try {
+          reader.releaseLock();
+        } catch {
+          // ignore
+        }
+        await finalizeOnce(totalBytes > 0 ? "succeeded" : "refunded");
+        controller.error(err);
+      }
+    },
+    async cancel() {
+      try {
+        await reader.cancel();
+      } catch {
+        // ignore
+      }
+      try {
+        reader.releaseLock();
+      } catch {
+        // ignore
+      }
+      await finalizeOnce(totalBytes > 0 ? "succeeded" : "refunded");
+    },
+  });
+}
+
 export async function handleRequest(req: Request): Promise<Response> {
   if (req.method === "OPTIONS") {
     return new Response("ok", { headers: corsHeaders });
+  }
+  const url = new URL(req.url);
+  if (req.method === "GET" && url.pathname.endsWith("/health")) {
+    return jsonResponse({ ok: true, service: "ai-proxy" });
   }
   if (req.method !== "POST") {
     return jsonResponse({ error: "Method not allowed" }, 405);
@@ -1085,9 +1165,12 @@ export async function handleRequest(req: Request): Promise<Response> {
       ? Math.min(body.maxTokens, upstream.maxTokens)
       : upstream.maxTokens;
 
-    const upstreamPayload: Record<string, unknown> = {
+    const buildUpstreamPayload = (includeStreamOptions: boolean): Record<string, unknown> => ({
       model: upstream.model,
-      stream: false,
+      stream: body.stream,
+      ...(body.stream && includeStreamOptions
+        ? { stream_options: { include_usage: true } }
+        : {}),
       temperature: body.temperature,
       max_tokens: effectiveMaxTokens,
       messages: upstreamMessages,
@@ -1096,21 +1179,73 @@ export async function handleRequest(req: Request): Promise<Response> {
       ...(body.responseFormat === "json_object"
         ? { response_format: { type: "json_object" } }
         : {}),
+    });
+
+    const timeoutMs = body.stream
+      ? UPSTREAM_STREAM_TIMEOUT_MS
+      : UPSTREAM_TIMEOUT_MS;
+
+    const callUpstream = async (includeStreamOptions: boolean): Promise<Response> => {
+      try {
+        return await fetch(upstream.url, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${upstream.key}`,
+            ...(body.stream
+              ? { Accept: "text/event-stream, application/json" }
+              : {}),
+          },
+          body: JSON.stringify(buildUpstreamPayload(includeStreamOptions)),
+          signal: AbortSignal.timeout(timeoutMs),
+        });
+      } catch {
+        throw new ProxyError("上游 AI 请求超时或网络失败", 502);
+      }
     };
 
-    let upstreamResponse: Response;
-    try {
-      upstreamResponse = await fetch(upstream.url, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${upstream.key}`,
-        },
-        body: JSON.stringify(upstreamPayload),
-        signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
+    let upstreamResponse = await callUpstream(body.stream);
+    if (
+      body.stream &&
+      (upstreamResponse.status === 400 || upstreamResponse.status === 422)
+    ) {
+      const errPreview = await readResponseTextLimited(upstreamResponse, 16384);
+      if (/stream_options|include_usage/i.test(errPreview)) {
+        upstreamResponse = await callUpstream(false);
+      } else {
+        await finalizeQuota(adminClient, reservationLogId, "refunded");
+        quotaFinalized = true;
+        return jsonResponse({ error: "上游 AI 接口异常" }, 502);
+      }
+    }
+
+    const upstreamContentType =
+      (upstreamResponse.headers.get("content-type") ?? "").toLowerCase();
+    const remainingQuota = Math.max(0, reservation.remaining_quota);
+
+    if (
+      body.stream &&
+      upstreamResponse.ok &&
+      upstreamContentType.includes("text/event-stream") &&
+      upstreamResponse.body
+    ) {
+      const logIdForStream = reservationLogId;
+      quotaFinalized = true;
+      const streamBody = pipeUpstreamSseStream({
+        upstreamBody: upstreamResponse.body,
+        onFinalize: (status) => finalizeQuota(adminClient, logIdForStream, status),
       });
-    } catch {
-      throw new ProxyError("上游 AI 请求超时或网络失败", 502);
+      return new Response(streamBody, {
+        status: 200,
+        headers: {
+          ...corsHeaders,
+          "Content-Type": "text/event-stream; charset=utf-8",
+          "Cache-Control": "no-cache, no-transform",
+          "X-Accel-Buffering": "no",
+          "X-Daily-Quota": String(dailyQuota),
+          "X-Remaining-Quota": String(remainingQuota),
+        },
+      });
     }
 
     let upstreamText: string;
@@ -1144,16 +1279,27 @@ export async function handleRequest(req: Request): Promise<Response> {
     await finalizeQuota(adminClient, reservationLogId, "succeeded");
     quotaFinalized = true;
 
-    return jsonResponse({
-      content: extracted.content,
-      reasoningContent: extracted.reasoningContent,
-      toolCalls: extracted.toolCalls,
-      finishReason: extracted.finishReason,
-      ...(extracted.usage ? { usage: extracted.usage } : {}),
-      model: upstream.model,
-      dailyQuota,
-      remainingQuota: Math.max(0, reservation.remaining_quota),
-    });
+    return new Response(
+      JSON.stringify({
+        content: extracted.content,
+        reasoningContent: extracted.reasoningContent,
+        toolCalls: extracted.toolCalls,
+        finishReason: extracted.finishReason,
+        ...(extracted.usage ? { usage: extracted.usage } : {}),
+        model: upstream.model,
+        dailyQuota,
+        remainingQuota,
+      }),
+      {
+        status: 200,
+        headers: {
+          ...corsHeaders,
+          "Content-Type": "application/json; charset=utf-8",
+          "X-Daily-Quota": String(dailyQuota),
+          "X-Remaining-Quota": String(remainingQuota),
+        },
+      },
+    );
   } catch (error) {
     if (reservationLogId && !quotaFinalized) {
       try {
@@ -1179,5 +1325,9 @@ export async function handleRequest(req: Request): Promise<Response> {
 }
 
 if (import.meta.main) {
-  Deno.serve(handleRequest);
+  const parsedPort = Number.parseInt(Deno.env.get("PORT") ?? "8000", 10);
+  const port = Number.isFinite(parsedPort) && parsedPort > 0
+    ? parsedPort
+    : 8000;
+  Deno.serve({ port }, handleRequest);
 }

@@ -42,6 +42,8 @@ class CloudSyncProvider extends ChangeNotifier {
   static const _prefSessionKey = 'cloud_auth_session_v1';
   static const _prefCursorPrefix = 'cloud_sync_cursors_v2_';
   static const _maxStoredConflicts = 50;
+  static const Duration _tokenRefreshLeadTime = Duration(seconds: 60);
+  static const Duration defaultAutoSyncDebounce = Duration(seconds: 4);
 
   final DatabaseService _db;
   final AuthGateway? _injectedAuthGateway;
@@ -62,6 +64,9 @@ class CloudSyncProvider extends ChangeNotifier {
   bool _disposed = false;
   int _authGeneration = 0;
   Future<void> _opQueue = Future<void>.value();
+  Timer? _autoSyncTimer;
+  VoidCallback? _boundDataMergedCallback;
+  bool _autoSyncRunning = false;
 
   /// 规范化服务端 Origin（用于绑定会话凭证与隔离不同 Supabase 项目的同步游标，修复 P1-04/P1-05）。
   static String normalizeServerOrigin(String rawUrl) {
@@ -115,7 +120,19 @@ class CloudSyncProvider extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    _autoSyncTimer?.cancel();
+    _autoSyncTimer = null;
     super.dispose();
+  }
+
+  /// 绑定后台自动同步拉取到远端变更后的 UI 刷新回调（由 `HomePage` 统一挂载）。
+  void bindAutoSyncRefresh(VoidCallback? onDataMerged) {
+    _boundDataMergedCallback = onDataMerged;
+  }
+
+  void cancelPendingAutoSync() {
+    _autoSyncTimer?.cancel();
+    _autoSyncTimer = null;
   }
 
   Future<void> init({
@@ -191,6 +208,7 @@ class CloudSyncProvider extends ChangeNotifier {
     if (prevOrigin.isNotEmpty && prevOrigin != nextOrigin) {
       // 切换 Supabase 项目或端点时强制吊销本地会话、清游标与配额，绝不向新端点发送旧 token（P1-05）
       _authGeneration++;
+      cancelPendingAutoSync();
       _session = null;
       _tableCursors = {};
       _recentConflicts = [];
@@ -354,6 +372,157 @@ class CloudSyncProvider extends ChangeNotifier {
     }
   }
 
+  /// 获取可用的云端 Access Token；若已过期或即将在 60 秒内过期（或 [forceRefresh] 为 true），
+  /// 在串行队列中自动使用 `refresh_token` 静默续期并持久化，彻底避免官方托管 AI 1 小时后 401 断连。
+  Future<String?> ensureValidAccessToken({bool forceRefresh = false}) async {
+    final current = _session;
+    if (current == null) return null;
+    if (!forceRefresh && !current.willExpireWithin(_tokenRefreshLeadTime)) {
+      return current.accessToken;
+    }
+
+    return _runExclusive(() async {
+      final latest = _session;
+      if (latest == null) return null;
+      // 若前一个排队请求已完成续期，则直接复用最新 token，避免重复消费单次旋转的 refresh_token。
+      if (!forceRefresh && !latest.willExpireWithin(_tokenRefreshLeadTime)) {
+        return latest.accessToken;
+      }
+      if (forceRefresh &&
+          latest.accessToken != current.accessToken &&
+          !latest.willExpireWithin(_tokenRefreshLeadTime)) {
+        return latest.accessToken;
+      }
+
+      final refreshToken = latest.refreshToken?.trim() ?? '';
+      if (refreshToken.isEmpty) {
+        return latest.isExpired ? null : latest.accessToken;
+      }
+
+      final gen = _authGeneration;
+      final origin = normalizeServerOrigin(_supabaseUrl);
+      final auth = _resolveAuthGateway();
+      if (auth is! SupabaseAuthGateway) {
+        return latest.accessToken;
+      }
+
+      try {
+        final refreshed = await auth.refreshSession(refreshToken);
+        if (_disposed ||
+            gen != _authGeneration ||
+            normalizeServerOrigin(_supabaseUrl) != origin) {
+          return null;
+        }
+        await _persistSession(refreshed, serverOrigin: origin);
+        _safeNotify();
+        return refreshed.accessToken;
+      } on CloudServerException catch (e) {
+        // Refresh Token 已被服务端吊销或过期（400/401）：明确报错提示重新登录
+        if (e.statusCode == 400 || e.statusCode == 401) {
+          if (gen == _authGeneration) {
+            _lastError = '登录凭证已过期，请重新登录';
+            _status = CloudSyncStatus.error;
+            _safeNotify();
+          }
+          rethrow;
+        }
+        // 瞬时网络波动：若当前 token 尚未彻底过期则回退原 token，否则透传异常
+        if (!latest.isExpired && !forceRefresh) {
+          return latest.accessToken;
+        }
+        rethrow;
+      }
+    });
+  }
+
+  /// 发送密码重置邮件（Supabase GoTrue `/auth/v1/recover`）。
+  Future<void> sendPasswordResetEmail(String email) async {
+    if (!isServerConfigured) {
+      throw const CloudServerException('请先配置云端服务地址（Supabase URL 与 Anon Key）');
+    }
+    final auth = _resolveAuthGateway();
+    if (auth is SupabaseAuthGateway) {
+      await auth.resetPasswordForEmail(email);
+      return;
+    }
+    throw const CloudServerException('当前认证网关不支持邮箱重置密码');
+  }
+
+  /// 本地工作台发生写入后调用：刷新待同步计数，若存在脏记录则在防抖窗口后自动静默同步。
+  /// 远端拉取合并写入的数据均为 `sync_status = 0`，因此不会触发循环回推。
+  Future<void> onLocalWorkspaceChanged({
+    VoidCallback? onDataMerged,
+    Duration debounce = defaultAutoSyncDebounce,
+  }) async {
+    if (_disposed) return;
+    if (onDataMerged != null) {
+      _boundDataMergedCallback = onDataMerged;
+    }
+    await refreshPendingDirtyCount();
+    if (_disposed ||
+        !isLoggedIn ||
+        !isServerConfigured ||
+        _pendingDirtyCount <= 0) {
+      return;
+    }
+    scheduleAutoSync(debounce: debounce, onDataMerged: onDataMerged);
+  }
+
+  /// 预约一次防抖后台自动同步（短时间内连续多次编辑合并为单次推送）。
+  void scheduleAutoSync({
+    Duration debounce = defaultAutoSyncDebounce,
+    VoidCallback? onDataMerged,
+  }) {
+    if (_disposed || !isLoggedIn || !isServerConfigured) return;
+    if (onDataMerged != null) {
+      _boundDataMergedCallback = onDataMerged;
+    }
+    _autoSyncTimer?.cancel();
+    _autoSyncTimer = Timer(debounce, () {
+      _autoSyncTimer = null;
+      unawaited(_runSilentBackgroundSync(onDataMerged: onDataMerged));
+    });
+  }
+
+  /// 冷启动或窗口回到前台时按节流间隔静默同步（离线或弱网时静默降级，不弹打扰性错误）。
+  Future<void> syncIfDue({
+    Duration minInterval = const Duration(minutes: 3),
+    VoidCallback? onDataMerged,
+  }) async {
+    if (_disposed || !isLoggedIn || !isServerConfigured) return;
+    if (onDataMerged != null) {
+      _boundDataMergedCallback = onDataMerged;
+    }
+    if (_status == CloudSyncStatus.syncing || _autoSyncRunning) return;
+
+    await refreshPendingDirtyCount();
+    if (_disposed || !isLoggedIn || !isServerConfigured) return;
+
+    final neverSynced = _lastSyncedAt == null;
+    final hasDirty = _pendingDirtyCount > 0;
+    final intervalElapsed =
+        _lastSyncedAt != null &&
+        DateTime.now().difference(_lastSyncedAt!) >= minInterval;
+
+    if (!neverSynced && !hasDirty && !intervalElapsed) return;
+    await _runSilentBackgroundSync(onDataMerged: onDataMerged);
+  }
+
+  Future<void> _runSilentBackgroundSync({VoidCallback? onDataMerged}) async {
+    if (_disposed || !isLoggedIn || !isServerConfigured || _autoSyncRunning) {
+      return;
+    }
+    _autoSyncRunning = true;
+    try {
+      await syncNow(onDataMerged: onDataMerged ?? _boundDataMergedCallback);
+    } catch (e) {
+      // 后台自动同步失败时仅记录状态（离线可继续本地使用），不抛出未捕获异步异常
+      debugPrint('CloudSyncProvider background auto-sync skipped/failed: $e');
+    } finally {
+      _autoSyncRunning = false;
+    }
+  }
+
   /// 执行一次单通道互斥的「令牌自动续期 → 先拉取合并 (LWW) → 条件推送脏数据 → 按版本清脏」双向同步。
   Future<CloudSyncSummary> syncNow({VoidCallback? onDataMerged}) {
     return _runExclusive(() => _syncNowInternal(onDataMerged: onDataMerged));
@@ -379,8 +548,8 @@ class CloudSyncProvider extends ChangeNotifier {
     _safeNotify();
 
     try {
-      // 1. 如 Access Token 已过期且持有 refreshToken，自动静默续期
-      if (activeSession.isExpired &&
+      // 1. 如 Access Token 已过期或即将在 60 秒内过期且持有 refreshToken，自动静默续期
+      if (activeSession.willExpireWithin(_tokenRefreshLeadTime) &&
           (activeSession.refreshToken?.isNotEmpty ?? false)) {
         final auth = _resolveAuthGateway();
         if (auth is SupabaseAuthGateway) {
@@ -731,6 +900,7 @@ class CloudSyncProvider extends ChangeNotifier {
   /// 退出云端账号（立即递增世代阻止在途同步回写，清理活跃 owner_id 与会话凭证，不删除本机离线数据）。
   Future<void> signOut() async {
     _authGeneration++;
+    cancelPendingAutoSync();
     final previousAuth = _resolveAuthGateway();
     _session = null;
     _tableCursors = {};

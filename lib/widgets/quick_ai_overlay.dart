@@ -120,7 +120,10 @@ class _QuickAiCommandOverlayState extends State<QuickAiCommandOverlay> {
       if (token != null && token.trim().isNotEmpty) {
         final cfg = settings.buildAiGatewayConfig(userAccessToken: token);
         if (cfg.isReady) {
-          return UnifiedAiGateway(config: cfg);
+          return UnifiedAiGateway(
+            config: cfg,
+            tokenProvider: cloud?.ensureValidAccessToken,
+          );
         }
       }
     }

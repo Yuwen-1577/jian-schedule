@@ -108,6 +108,30 @@ class SupabaseAuthGateway implements AuthGateway {
     return session;
   }
 
+  /// 向指定邮箱发送密码重置邮件（Supabase GoTrue `/auth/v1/recover`）。
+  Future<void> resetPasswordForEmail(String email) async {
+    _ensureConfigured();
+    final trimmed = email.trim();
+    if (trimmed.isEmpty || !trimmed.contains('@')) {
+      throw const CloudServerException('请输入有效的注册邮箱地址');
+    }
+    final uri = UnifiedAiGateway.validateSecureUri(
+      '$_baseUrl/auth/v1/recover',
+      label: '云端重置密码地址',
+    );
+    final res = await _post(
+      uri,
+      headers: _baseHeaders(),
+      body: {'email': trimmed},
+    );
+    if (res.statusCode < 200 || res.statusCode >= 300) {
+      throw CloudServerException(
+        _extractError(res, fallback: '发送重置密码邮件失败（HTTP ${res.statusCode}）'),
+        statusCode: res.statusCode,
+      );
+    }
+  }
+
   @override
   Future<void> signOut() async {
     final token = _session?.accessToken;

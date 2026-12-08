@@ -1700,7 +1700,10 @@ class _AiAndSyncPaneState extends State<_AiAndSyncPane> {
     );
     setState(() => _testingAi = true);
     try {
-      final reply = await UnifiedAiGateway(config: config).ping();
+      final reply = await UnifiedAiGateway(
+        config: config,
+        tokenProvider: cloud?.ensureValidAccessToken,
+      ).ping();
       if (!mounted) return;
       AppToast.show(
         context,
@@ -1996,41 +1999,48 @@ class _AiAndSyncPaneState extends State<_AiAndSyncPane> {
               ),
               const SizedBox(height: 16),
               if (isServerMode)
-                Container(
-                  padding: const EdgeInsets.all(14),
-                  decoration: BoxDecoration(
-                    color: ws.sidebarBg.withValues(alpha: 0.65),
-                    borderRadius: BorderRadius.circular(8),
-                    border: Border.all(color: ws.subtleBorder, width: 0.75),
-                  ),
-                  child: Row(
-                    children: [
-                      Icon(
-                        loggedIn && settings.hasCloudServerConfig
-                            ? Icons.verified_outlined
-                            : Icons.lock_outline,
-                        size: 18,
-                        color: loggedIn && settings.hasCloudServerConfig
-                            ? ws.done
-                            : cs.primary,
+                ValueListenableBuilder<AiQuotaInfo?>(
+                  valueListenable: AiQuotaStore.instance.quota,
+                  builder: (context, quotaInfo, _) {
+                    final ready = loggedIn && settings.hasCloudServerConfig;
+                    final quotaText = ready && quotaInfo != null
+                        ? ' · 今日剩余 ${quotaInfo.remainingQuota}/${quotaInfo.dailyQuota} 次'
+                        : '';
+                    return Container(
+                      padding: const EdgeInsets.all(14),
+                      decoration: BoxDecoration(
+                        color: ws.sidebarBg.withValues(alpha: 0.65),
+                        borderRadius: BorderRadius.circular(8),
+                        border: Border.all(color: ws.subtleBorder, width: 0.75),
                       ),
-                      const SizedBox(width: 10),
-                      Expanded(
-                        child: Text(
-                          loggedIn && settings.hasCloudServerConfig
-                              ? '已就绪：使用当前云端账号 JWT 鉴权，享每日免费 AI 识图与出题配额。'
-                              : !settings.hasCloudServerConfig
-                              ? '需先在上方配置云端服务地址并登录账号，或切换至「自备 Key」直连 DeepSeek。'
-                              : '请先在上方登录账号以激活官方托管免费额度，或切换至「自备 Key」。',
-                          style: TextStyle(
-                            fontSize: 12.5,
-                            color: cs.onSurfaceVariant,
-                            height: 1.45,
+                      child: Row(
+                        children: [
+                          Icon(
+                            ready
+                                ? Icons.verified_outlined
+                                : Icons.lock_outline,
+                            size: 18,
+                            color: ready ? ws.done : cs.primary,
                           ),
-                        ),
+                          const SizedBox(width: 10),
+                          Expanded(
+                            child: Text(
+                              ready
+                                  ? '已就绪：使用当前云端账号 JWT 鉴权（自动续期），享每日免费 AI 问答、识图与出题配额$quotaText。'
+                                  : !settings.hasCloudServerConfig
+                                  ? '需先在上方配置云端服务地址并登录账号，或切换至「自备 Key」直连 DeepSeek。'
+                                  : '请先在上方登录账号以激活官方托管免费额度，或切换至「自备 Key」。',
+                              style: TextStyle(
+                                fontSize: 12.5,
+                                color: cs.onSurfaceVariant,
+                                height: 1.45,
+                              ),
+                            ),
+                          ),
+                        ],
                       ),
-                    ],
-                  ),
+                    );
+                  },
                 )
               else ...[
                 TextField(

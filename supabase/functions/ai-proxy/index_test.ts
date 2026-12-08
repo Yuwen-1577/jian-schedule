@@ -8,6 +8,8 @@ import {
   buildGuardedSystemPrompt,
   detectImageMime,
   extractOpenAiResponse,
+  handleRequest,
+  pipeUpstreamSseStream,
   ProxyError,
   publicErrorMessage,
   readRequestBodyLimited,
@@ -492,4 +494,76 @@ Deno.test("extractOpenAiResponse synthesizes fallback ID when upstream tool_call
   assertEquals(extracted.toolCalls[0].name, "query_schedule");
   assertEquals(extracted.toolCalls[1].id, "call_fallback_1");
   assertEquals(extracted.toolCalls[1].name, "query_tasks");
+});
+
+Deno.test("validateProxyRequestBody validates optional stream boolean", () => {
+  const defaultRes = validateProxyRequestBody({ userPrompt: "hello" });
+  assertEquals(defaultRes.stream, false);
+
+  const streamRes = validateProxyRequestBody({
+    messages: [{ role: "user", content: "hello" }],
+    stream: true,
+  });
+  assertEquals(streamRes.stream, true);
+
+  assertThrows(
+    () => validateProxyRequestBody({ userPrompt: "hello", stream: "yes" }),
+    ProxyError,
+  );
+});
+
+Deno.test("pipeUpstreamSseStream finalizes succeeded on data and refunded on empty stream", async () => {
+  const statuses: string[] = [];
+  const encoder = new TextEncoder();
+  const nonEmpty = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(encoder.encode('data: {"choices":[]}\n\n'));
+      controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+      controller.close();
+    },
+  });
+  const piped = pipeUpstreamSseStream({
+    upstreamBody: nonEmpty,
+    onFinalize: (s) => {
+      statuses.push(s);
+      return Promise.resolve();
+    },
+  });
+  const text = await new Response(piped).text();
+  assertStringIncludes(text, "[DONE]");
+  assertEquals(statuses, ["succeeded"]);
+
+  const emptyStatuses: string[] = [];
+  const empty = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.close();
+    },
+  });
+  const pipedEmpty = pipeUpstreamSseStream({
+    upstreamBody: empty,
+    onFinalize: (s) => {
+      emptyStatuses.push(s);
+      return Promise.resolve();
+    },
+  });
+  assertEquals(await new Response(pipedEmpty).text(), "");
+  assertEquals(emptyStatuses, ["refunded"]);
+});
+
+Deno.test("handleRequest responds 200 on GET /health and 405 on other GET", async () => {
+  const healthRes = await handleRequest(
+    new Request("https://example.com/functions/v1/ai-proxy/health", {
+      method: "GET",
+    }),
+  );
+  assertEquals(healthRes.status, 200);
+  const healthJson = await healthRes.json();
+  assertEquals(healthJson.ok, true);
+
+  const methodRes = await handleRequest(
+    new Request("https://example.com/functions/v1/ai-proxy", {
+      method: "GET",
+    }),
+  );
+  assertEquals(methodRes.status, 405);
 });
