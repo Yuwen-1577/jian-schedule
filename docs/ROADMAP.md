@@ -1,8 +1,8 @@
 # 简课表 V3 路线图
 
-> 当前版本：`v3.0.0-alpha.2`
-> 当前阶段：Windows V3 桌面完整能力收口 + 后端服务器随时可上线
-> Android V3：暂缓，待 Windows 与后端统一收口后恢复
+> 当前版本：`v3.0.0`（Windows x64 已正式发布；`pubspec.yaml` `3.0.0+31`）
+> 当前阶段：Windows 正式版维护 + 香港自托管后端准备；Android V3 恢复收口
+> Android V3：收口进行中（原生 P1-19 加固 → 通知/小组件/R8 修复 → V3 验收文档 → 正式签名与实机总验收）；总验收通过前不视为 Android GA
 
 ## 1. 当前状态
 
@@ -33,7 +33,7 @@
 3. **数据安全优先**：任何备份、同步、AI 提交和撤销都不得静默丢数据。
 4. **本地优先**：未登录、未配置云端时核心功能完整可用。
 5. **AI 可控**：结果先预览，写操作需确认，失败可退款，输入边界清晰。
-6. **Android V3 暂缓**：保留回归门禁，但暂停 Android 专项开发、签名与 Release APK 收口。
+6. **Android V3 收口**：在 Windows/后端基线已发布的前提下，完成 P1-19 原生加固、小组件/通知/R8 审查修复、V3 验收清单与正式签名 Release；总验收通过前 CI 持续保留 Debug APK 回归，不发布未加固正式包。
 
 ## 3. 里程碑
 
@@ -74,16 +74,14 @@
 - 明确 iOS/macOS/Linux/Web 实验性状态；
 - 公布 Windows 构建信息和 APK（如恢复）哈希/证书指纹。
 
-## 4. Android V3 暂缓项
+## 4. Android V3 收口项（原暂缓，现恢复排期）
 
-以下工作当前暂停，待 Windows 与后端统一收口后重新排期：
+以下工作已按协作区子任务 1–4 推进收口，在总验收并经用户审查通过前不作为已发布能力宣传：
 
-- Android V3 Release APK 与正式签名；
-- P1-19 Android 分享/PDF 资源边界和主线程复制问题；
-- Android 通知、Widget、分享和 Keystore 的 V3 专项验收；
-- Android 覆盖升级、Release 构建和发布渠道收口。
-
-暂缓期间保留现有 Android 代码和 CI 回归，不主动扩展新功能。
+- P1-19 Android 原生分享/PDF 资源边界、主线程复制与 Keystore 通道加固（子任务 1）；
+- Android 通知、Widget（含 API 31 兼容与学期前周次修复）与 Release R8/ProGuard 配置核查修复（子任务 2）；
+- V3 验收清单、覆盖升级方案（Schema v7）与构建发版文档升级（子任务 3）；
+- Android V3 Release APK 正式签名构建、哈希/指纹校验与模拟器/真机总验收（子任务 4）。
 
 ## 5. 后续计划
 
@@ -117,13 +115,13 @@
 - `pubspec.lock` 不得在 `flutter pub get` 后发生非预期漂移。
 - 正式签名不进入 CI；CI 不接触正式密钥。
 - Windows 发布前验证：安装、升级、备份恢复、同步、AI 配额、凭证和错误脱敏。
-- Android V3 恢复后重新执行签名、Release APK、覆盖升级和 P1-19 验收。
+- Android V3 收口必须执行：JDK 17 + Flutter 3.41.8 正式签名构建、产物 `JianSchedule_v${versionName}.apk`、证书指纹与 SHA-256 回填、覆盖升级（Schema v7）、备份恢复、Keystore/分享/PDF、通知与三款小组件、云同步与 AI 隐私告知（见 `docs/RELEASE_CHECKLIST.md`）。
 
 ## 7. 非目标
 
 当前阶段不追求：
 
-- Android V3 新功能和 Release 发布；
+- 在 Android V3 总验收经用户审查通过前宣传或分发 Android 正式包；
 - 广告、社交、校园社交和协作编辑；
 - 默认上传用户学习数据；
 - 用远程开关替代本地数据修复；

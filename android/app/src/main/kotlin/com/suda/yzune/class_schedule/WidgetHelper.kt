@@ -1,5 +1,6 @@
 package com.suda.yzune.class_schedule
 
+import android.app.PendingIntent
 import android.appwidget.AppWidgetManager
 import android.content.ComponentName
 import android.content.Context
@@ -24,24 +25,53 @@ object WidgetHelper {
     const val KEY_WEEK_START_DATE = "semesterStartDate"
     const val PREF_NAME = "HomeWidgetPreferences"
 
-    /// 公共 onReceive 处理，避免三个 Provider 重复相同的逻辑
+    private val WIDGET_REFRESH_ACTIONS = setOf(
+        AppWidgetManager.ACTION_APPWIDGET_UPDATE,
+        Intent.ACTION_DATE_CHANGED,
+        Intent.ACTION_TIME_CHANGED,
+        Intent.ACTION_TIMEZONE_CHANGED,
+        Intent.ACTION_BOOT_COMPLETED,
+        Intent.ACTION_MY_PACKAGE_REPLACED,
+    )
+
+    /// 公共 onReceive 处理，覆盖小组件更新及跨天/时区/开机广播
     fun handleOnReceive(context: Context, intent: Intent, clazz: Class<*>) {
-        if (intent.action == AppWidgetManager.ACTION_APPWIDGET_UPDATE) {
-            val mgr = AppWidgetManager.getInstance(context)
-            val ids = mgr.getAppWidgetIds(ComponentName(context, clazz))
-            if (ids.isNotEmpty()) {
-                val todayCourses = getTodayCourses(context)
-                val weekCourses = getAllCoursesForCurrentWeek(context)
-                when (clazz) {
-                    ScheduleWidgetListProvider::class.java ->
-                        ids.forEach { updateListView(context, mgr, it, todayCourses) }
-                    ScheduleWidgetCompactProvider::class.java ->
-                        ids.forEach { updateCompactView(context, mgr, it, todayCourses) }
-                    ScheduleWidgetWeekProvider::class.java ->
-                        ids.forEach { updateWeekView(context, mgr, it, weekCourses) }
+        if (intent.action in WIDGET_REFRESH_ACTIONS) {
+            runCatching {
+                val mgr = AppWidgetManager.getInstance(context)
+                val ids = mgr.getAppWidgetIds(ComponentName(context, clazz))
+                if (ids.isNotEmpty()) {
+                    when (clazz) {
+                        ScheduleWidgetListProvider::class.java -> {
+                            val todayCourses = getTodayCourses(context)
+                            ids.forEach { updateListView(context, mgr, it, todayCourses) }
+                        }
+                        ScheduleWidgetCompactProvider::class.java -> {
+                            val todayCourses = getTodayCourses(context)
+                            ids.forEach { updateCompactView(context, mgr, it, todayCourses) }
+                        }
+                        ScheduleWidgetWeekProvider::class.java -> {
+                            val weekCourses = getAllCoursesForCurrentWeek(context)
+                            ids.forEach { updateWeekView(context, mgr, it, weekCourses) }
+                        }
+                    }
                 }
+            }.onFailure { e ->
+                android.util.Log.w("WidgetHelper", "Widget refresh failed for ${clazz.simpleName}", e)
             }
         }
+    }
+
+    private fun createLaunchPendingIntent(context: Context): PendingIntent {
+        val launchIntent = Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        return PendingIntent.getActivity(
+            context,
+            0,
+            launchIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
     }
 
     fun dpToPx(context: Context, dp: Float): Int {
@@ -83,6 +113,7 @@ object WidgetHelper {
         return try {
             val startDate = LocalDate.parse(weekStartStr)
             val diffDays = ChronoUnit.DAYS.between(startDate, LocalDate.now())
+            if (diffDays < 0) return null
             val week = diffDays / 7 + 1
             week.toInt().takeIf { it in 1..25 }
         } catch (e: DateTimeParseException) {
@@ -140,30 +171,34 @@ object WidgetHelper {
         try {
             val arr = JSONArray(coursesJson)
             for (i in 0 until arr.length()) {
-                val o = arr.getJSONObject(i)
-                val startWeek = o.optInt("startWeek", 1)
-                val endWeek = o.optInt("endWeek", 20)
+                try {
+                    val o = arr.getJSONObject(i)
+                    val startWeek = o.optInt("startWeek", 1)
+                    val endWeek = o.optInt("endWeek", 20)
 
-                val weekType = o.optInt("weekType", 0)
+                    val weekType = o.optInt("weekType", 0)
 
-                courses.add(
-                    Course(
-                        id = o.optInt("id", 0),
-                        name = o.optString("name", ""),
-                        room = o.optString("room", ""),
-                        teacher = o.optString("teacher", ""),
-                        day = o.optInt("day", 0),
-                        startPeriod = o.optInt("startPeriod", 1),
-                        duration = o.optInt("duration", 2),
-                        activeWeeks = if (o.has("activeWeeks")) parseActiveWeeks(o) else null,
-                        startWeek = startWeek,
-                        endWeek = endWeek,
-                        weekType = weekType,
-                        colorValue = o.optInt("colorValue", 0xFF2196F3.toInt()),
-                        startTime = o.optString("startTime", ""),
-                        endTime = o.optString("endTime", "")
+                    courses.add(
+                        Course(
+                            id = o.optInt("id", 0),
+                            name = o.optString("name", ""),
+                            room = o.optString("room", ""),
+                            teacher = o.optString("teacher", ""),
+                            day = o.optInt("day", 0),
+                            startPeriod = o.optInt("startPeriod", 1),
+                            duration = o.optInt("duration", 2),
+                            activeWeeks = if (o.has("activeWeeks")) parseActiveWeeks(o) else null,
+                            startWeek = startWeek,
+                            endWeek = endWeek,
+                            weekType = weekType,
+                            colorValue = o.optInt("colorValue", 0xFF2196F3.toInt()),
+                            startTime = o.optString("startTime", ""),
+                            endTime = o.optString("endTime", "")
+                        )
                     )
-                )
+                } catch (itemError: Exception) {
+                    android.util.Log.w("WidgetHelper", "Skipping malformed course JSON at index $i", itemError)
+                }
             }
         } catch (e: Exception) {
             android.util.Log.w("WidgetHelper", "Failed to parse courses JSON", e)
@@ -200,6 +235,7 @@ object WidgetHelper {
         courses: List<Course>
     ) {
         val views = RemoteViews(context.packageName, R.layout.schedule_widget_list)
+        views.setOnClickPendingIntent(R.id.widget_list_root, createLaunchPendingIntent(context))
 
         if (courses.isEmpty()) {
             views.setViewVisibility(R.id.widget_course_list, View.GONE)
@@ -220,13 +256,7 @@ object WidgetHelper {
                 val timeText = if (course.startTime.isNotEmpty() && course.endTime.isNotEmpty()) {
                     "${course.startTime} - ${course.endTime}"
                 } else {
-                    // Fallback: 使用默认时间计算
-                    val startH = ((course.startPeriod + 1) / 2 + 7).toString()
-                    val startM = if (course.startPeriod % 2 == 1) "00" else "50"
-                    val endP = course.startPeriod + course.duration - 1
-                    val endH = ((endP + 1) / 2 + 7).toString()
-                    val endM = if (endP % 2 == 1) "00" else "50"
-                    "${startH}:${startM} - ${endH}:${endM}"
+                    formatFallbackTimeRange(course.startPeriod, course.duration)
                 }
                 item.setTextViewText(R.id.item_course_time, timeText)
                 val room = if (course.room.isNotBlank()) course.room else ""
@@ -245,6 +275,7 @@ object WidgetHelper {
         courses: List<Course>
     ) {
         val views = RemoteViews(context.packageName, R.layout.schedule_widget_compact)
+        views.setOnClickPendingIntent(R.id.widget_compact_root, createLaunchPendingIntent(context))
 
         if (courses.isEmpty()) {
             views.setViewVisibility(R.id.widget_compact_content, View.GONE)
@@ -288,12 +319,7 @@ object WidgetHelper {
             val timeText = if (course.startTime.isNotEmpty() && course.endTime.isNotEmpty()) {
                 "${course.startTime} - ${course.endTime}"
             } else {
-                val startH = ((course.startPeriod + 1) / 2 + 7).toString()
-                val startM = if (course.startPeriod % 2 == 1) "00" else "50"
-                val endP = course.startPeriod + course.duration - 1
-                val endH = ((endP + 1) / 2 + 7).toString()
-                val endM = if (endP % 2 == 1) "00" else "50"
-                "${startH}:${startM} - ${endH}:${endM}"
+                formatFallbackTimeRange(course.startPeriod, course.duration)
             }
             views.setTextViewText(R.id.widget_compact_time, timeText)
 
@@ -314,9 +340,15 @@ object WidgetHelper {
                 0
             }
 
-            val containerWidth = dpToPx(context, 48f)
-            val fgWidth = (containerWidth * progress / 100f).toInt().coerceIn(0, containerWidth)
-            views.setViewLayoutWidth(R.id.widget_compact_progress_fg, fgWidth.toFloat(), TypedValue.COMPLEX_UNIT_PX)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val containerWidth = dpToPx(context, 48f)
+                val fgWidth = (containerWidth * progress / 100f).toInt().coerceIn(0, containerWidth)
+                views.setViewVisibility(R.id.widget_compact_progress_fg, View.VISIBLE)
+                views.setViewLayoutWidth(R.id.widget_compact_progress_fg, fgWidth.toFloat(), TypedValue.COMPLEX_UNIT_PX)
+            } else {
+                // API < 31 不支持 RemoteViews.setViewLayoutWidth，避免 Android 7–11 抛 NoSuchMethodError
+                views.setViewVisibility(R.id.widget_compact_progress_fg, View.GONE)
+            }
             views.setInt(
                 R.id.widget_compact_progress_fg, "setBackgroundColor",
                 Color.parseColor(toArgbHex(bgColor))
@@ -333,6 +365,7 @@ object WidgetHelper {
         courses: List<Course>
     ) {
         val views = RemoteViews(context.packageName, R.layout.schedule_widget_week)
+        views.setOnClickPendingIntent(R.id.widget_week_root, createLaunchPendingIntent(context))
 
         if (courses.isEmpty()) {
             views.setViewVisibility(R.id.widget_week_content, View.GONE)
@@ -352,6 +385,7 @@ object WidgetHelper {
                 R.id.week_cell_sun
             )
 
+            val dayLabels = arrayOf("一", "二", "三", "四", "五", "六", "日")
             val todayDay = getTodayDayOfWeek()
             for (dayIndex in 0 until 7) {
                 val cellId = cellIds[dayIndex]
@@ -368,13 +402,28 @@ object WidgetHelper {
                     views.addView(cellId, block)
                 }
 
-                if (dayIndex + 1 == todayDay) {
-                    views.setInt(cellId, "setBackgroundColor", 0x33000000)
-                }
+                views.setContentDescription(cellId, "周${dayLabels[dayIndex]}，${colors.size}节课")
+                views.setInt(
+                    cellId,
+                    "setBackgroundColor",
+                    if (dayIndex + 1 == todayDay) 0x33000000 else Color.TRANSPARENT,
+                )
             }
         }
 
         appWidgetManager.updateAppWidget(appWidgetId, views)
+    }
+
+    private fun formatFallbackTimeRange(startPeriod: Int, duration: Int): String {
+        val startMin = periodToMinute(startPeriod)
+        val endPeriod = (startPeriod + duration - 1).coerceAtLeast(startPeriod)
+        val endMin = periodToMinute(endPeriod) + 45
+        return "%02d:%02d - %02d:%02d".format(
+            startMin / 60,
+            startMin % 60,
+            endMin / 60,
+            endMin % 60,
+        )
     }
 
     private fun periodToMinute(period: Int): Int {

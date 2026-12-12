@@ -37,14 +37,14 @@
 | 平台 | 状态 |
 |---|---|
 | Windows | 当前主推平台；支持便携 `.zip` 与 Inno Setup 安装向导（`tools/package_windows.ps1`） |
-| Android | V3 专项暂缓；保留现有能力，待 Windows 与后端统一收口后恢复签名、Release APK 和 P1-19 分享/PDF 加固 |
+| Android | Windows `v3.0.0` 已 GA；Android V3 正按收口流水线推进（P1-19 原生加固、R8/小组件/通知审查修复、V3 验收文档与正式签名构建验收）；总验收通过前暂不标为 Android GA |
 | iOS / macOS | 实验性，原生权限、通知和打包仍需完整验证 |
 | Linux | 实验性 |
 | Web | 暂不建议发布，数据层和文件导入仍依赖 `dart:io` / SQLite |
 
 ## 技术栈
 
-- Flutter 3.41+ / Dart 3.11+
+- Flutter 3.41.8 / Dart 3.11+（Android CI 钉扎 JDK 17、Flutter 3.41.8，详见 `docs/build-guide.md`）
 - Provider 状态管理
 - SQLite (`sqflite` / `sqflite_common_ffi`)
 - `shared_preferences` 配置存储
@@ -106,9 +106,9 @@ supabase/
 
 ### 环境要求
 
-- Flutter SDK 3.41+
-- Dart SDK 3.11+
-- Android SDK（build-tools 35+、platform 35+）
+- Flutter SDK **3.41.8**（与 GitHub Actions 一致；泛用场景 3.41+）
+- Dart SDK 3.11+（随 Flutter；`pubspec.yaml` 约束 `>=3.11.0 <4.0.0`）
+- Android SDK：推荐 `platforms;android-36` + `build-tools` 35+（旧文「35+」视为下限）
 - JDK 17（Android 构建）
 - Visual Studio 2022+ 的 C++ 桌面开发工作负载（Windows 构建）
 
@@ -120,15 +120,15 @@ flutter pub get
 
 ### 构建 Android APK
 
-> Android V3 当前暂缓，以下命令保留供后续统一收口使用。
+> Android V3 收口进行中：请在受控本机环境按 [docs/RELEASE_CHECKLIST.md](docs/RELEASE_CHECKLIST.md) 与 [docs/build-guide.md](docs/build-guide.md) 执行构建与验收。
 
 ```bash
 flutter build apk --release
 ```
 
-输出目录：`build/app/outputs/apk/release/`
+期望产物文件名：`JianSchedule_v3.0.0.apk`（由 `android/app/build.gradle.kts` 按 `versionName` 重命名），常见输出目录：`build/app/outputs/flutter-apk/`。
 
-> 正式发布使用本地 `release.keystore` 签名；密钥、密码和 `key.properties` 不得提交到仓库。
+> 正式发布使用本机 `android/app/release.keystore` + `android/key.properties`（或环境变量）签名；密钥、密码与 `deploy/.env` 严禁提交仓库或进入 CI。
 
 ### 构建 Windows Release 与安装包
 
@@ -169,7 +169,7 @@ flutter build apk --release \
 - 业务删除使用 `deleted_at` 软删除墓碑，RLS 不授予客户端物理删除权限。
 - AI 文档、课程上下文和错题内容会发送到所选模型服务；首次发送前需要完成隐私告知与授权确认。
 - 支持上下文精简开关和授权重置，用户可随时撤回 AI 数据授权。
-- Windows 凭证使用 DPAPI，安全存储失败时 fail-closed，不会静默回退明文；Android V3 暂缓期间保留现有 Keystore 实现。
+- Windows 凭证使用 DPAPI，安全存储失败时 fail-closed，不会静默回退明文；Android 侧使用 AndroidKeyStore AES-256-GCM 凭证保护（生产环境同样 fail-closed），并配合 P1-19 受限后台分享复制与 PDF 渲染预算防护。
 
 ## 测试与 CI
 

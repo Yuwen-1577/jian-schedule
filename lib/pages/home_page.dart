@@ -445,8 +445,9 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
             child: Focus(
               autofocus: true,
               child: Scaffold(
-                body: Stack(
-                  children: [
+                body: SafeArea(
+                  child: Stack(
+                    children: [
                     Row(
                       children: [
                         _DesktopSidebar(
@@ -605,6 +606,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                       },
                     ),
                   ],
+                ),
                 ),
               ),
             ),

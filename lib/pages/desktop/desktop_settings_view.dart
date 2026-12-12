@@ -450,7 +450,7 @@ class _GeneralPane extends StatelessWidget {
         ),
         const SizedBox(height: 20),
         _PrefGroup(
-          title: '视图与桌面提醒',
+          title: NotificationService.isWindowsDesktop ? '视图与桌面提醒' : '视图与本地提醒',
           children: [
             _PrefRow(
               title: '在周课表中显示周末',
@@ -460,26 +460,28 @@ class _GeneralPane extends StatelessWidget {
                 onChanged: settings.setShowWeekends,
               ),
             ),
-            _PrefRow(
-              title: 'Windows 桌面本地提醒',
-              subtitle: settings.desktopRemindersEnabled
-                  ? '已启用：到点通过系统通知提醒课前安排与 DDL / 考试（可在课程或待办中分别设置提前分钟数）'
-                  : '已暂停：桌面端将不再弹出课前与 DDL 提醒',
-              trailing: _DesktopToggleSwitch(
-                value: settings.desktopRemindersEnabled,
-                onChanged: settings.setDesktopRemindersEnabled,
+            if (NotificationService.isWindowsDesktop) ...[
+              _PrefRow(
+                title: 'Windows 桌面本地提醒',
+                subtitle: settings.desktopRemindersEnabled
+                    ? '已启用：到点通过系统通知提醒课前安排与 DDL / 考试（可在课程或待办中分别设置提前分钟数）'
+                    : '已暂停：桌面端将不再弹出课前与 DDL 提醒',
+                trailing: _DesktopToggleSwitch(
+                  value: settings.desktopRemindersEnabled,
+                  onChanged: settings.setDesktopRemindersEnabled,
+                ),
               ),
-            ),
-            _PrefRow(
-              title: '关闭窗口时最小化到系统托盘',
-              subtitle: settings.minimizeToTray
-                  ? '点击右上角关闭会隐藏到右下角托盘继续保持提醒，右键托盘图标可彻底退出'
-                  : '点击右上角关闭将直接退出应用',
-              trailing: _DesktopToggleSwitch(
-                value: settings.minimizeToTray,
-                onChanged: settings.setMinimizeToTray,
+              _PrefRow(
+                title: '关闭窗口时最小化到系统托盘',
+                subtitle: settings.minimizeToTray
+                    ? '点击右上角关闭会隐藏到右下角托盘继续保持提醒，右键托盘图标可彻底退出'
+                    : '点击右上角关闭将直接退出应用',
+                trailing: _DesktopToggleSwitch(
+                  value: settings.minimizeToTray,
+                  onChanged: settings.setMinimizeToTray,
+                ),
               ),
-            ),
+            ],
             ValueListenableBuilder<List<ScheduledReminderItem>>(
               valueListenable:
                   NotificationService().upcomingRemindersListenable,
@@ -493,23 +495,33 @@ class _GeneralPane extends StatelessWidget {
                 return _PrefRow(
                   title: '即将触发的提醒',
                   subtitle: nextSummary,
-                  trailing: OutlinedButton.icon(
-                    onPressed: () async {
-                      final ok =
-                          await NotificationService().sendTestNotification();
-                      if (!context.mounted) return;
-                      AppToast.show(
-                        context,
-                        ok ? '已发送 Windows 测试提醒，请留意右下角通知' : '当前环境不支持原生桌面通知',
-                        isError: !ok,
-                      );
-                    },
-                    icon: const Icon(
-                      Icons.notifications_active_outlined,
-                      size: 14,
-                    ),
-                    label: const Text('测试提醒'),
-                  ),
+                  trailing: NotificationService.isWindowsDesktop
+                      ? OutlinedButton.icon(
+                          onPressed: () async {
+                            final ok = await NotificationService()
+                                .sendTestNotification();
+                            if (!context.mounted) return;
+                            AppToast.show(
+                              context,
+                              ok
+                                  ? '已发送 Windows 测试提醒，请留意右下角通知'
+                                  : '当前环境不支持原生桌面通知',
+                              isError: !ok,
+                            );
+                          },
+                          icon: const Icon(
+                            Icons.notifications_active_outlined,
+                            size: 14,
+                          ),
+                          label: const Text('测试提醒'),
+                        )
+                      : Text(
+                          '系统通知调度',
+                          style: TextStyle(
+                            fontSize: 12,
+                            color: cs.onSurfaceVariant,
+                          ),
+                        ),
                 );
               },
             ),
@@ -1833,7 +1845,7 @@ class _AiAndSyncPaneState extends State<_AiAndSyncPane> {
               _PrefRow(
                 title: '本地离线模式',
                 subtitle:
-                    '所有数据默认保存在本地 SQLite v5；登录后自动合并离线数据并支持 Android / Windows 双向同步',
+                    '所有数据默认保存在本地 SQLite v7；登录后自动合并离线数据并支持 Android / Windows 双向同步',
                 trailing: FilledButton.icon(
                   onPressed: () => AccountAuthDialog.show(
                     context,
@@ -2200,7 +2212,7 @@ class _AboutPane extends StatelessWidget {
           children: [
             _PrefRow(
               title: '应用版本',
-              subtitle: 'Flutter 3.41+ · Local-First SQLite v5',
+              subtitle: 'Flutter 3.41+ · Local-First SQLite v7',
               trailing: FutureBuilder<PackageInfo>(
                 future: PackageInfo.fromPlatform(),
                 builder: (context, snapshot) => Text(

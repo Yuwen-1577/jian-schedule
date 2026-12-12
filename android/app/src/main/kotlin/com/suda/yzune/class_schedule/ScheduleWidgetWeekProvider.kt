@@ -7,14 +7,25 @@ import android.content.Intent
 
 class ScheduleWidgetWeekProvider : AppWidgetProvider() {
 
+    override fun onReceive(context: Context, intent: Intent) {
+        super.onReceive(context, intent)
+        if (intent.action != AppWidgetManager.ACTION_APPWIDGET_UPDATE) {
+            WidgetHelper.handleOnReceive(context, intent, ScheduleWidgetWeekProvider::class.java)
+        }
+    }
+
     override fun onUpdate(
         context: Context,
         appWidgetManager: AppWidgetManager,
         appWidgetIds: IntArray
     ) {
-        val courses = WidgetHelper.getAllCoursesForCurrentWeek(context)
-        for (appWidgetId in appWidgetIds) {
-            WidgetHelper.updateWeekView(context, appWidgetManager, appWidgetId, courses)
+        runCatching {
+            val courses = WidgetHelper.getAllCoursesForCurrentWeek(context)
+            for (appWidgetId in appWidgetIds) {
+                WidgetHelper.updateWeekView(context, appWidgetManager, appWidgetId, courses)
+            }
+        }.onFailure { e ->
+            android.util.Log.w("ScheduleWidgetWeek", "onUpdate failed", e)
         }
     }
 }

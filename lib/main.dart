@@ -13,6 +13,7 @@ import 'providers/settings_provider.dart';
 import 'providers/workspace_provider.dart';
 import 'services/database_service.dart';
 import 'services/notification_service.dart';
+import 'services/platform_share_service.dart';
 import 'services/widget_service.dart';
 import 'theme/app_theme.dart';
 import 'utils/constants.dart';
@@ -27,8 +28,9 @@ Future<void> main() async {
     databaseFactory = databaseFactoryFfi;
   }
 
-  // HomeWidget 仅在 Android 有后台回调实现。
+  // HomeWidget 与原生分享通道在 Android 启动期提前注册，防止早到 onSharedPayload 落空。
   if (!kIsWeb && Platform.isAndroid) {
+    PlatformShareService.instance;
     try {
       await HomeWidget.registerInteractivityCallback(backgroundCallback);
     } catch (e) {

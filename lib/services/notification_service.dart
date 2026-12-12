@@ -191,9 +191,9 @@ class NotificationService {
   factory NotificationService() => _instance;
   NotificationService._();
 
-  // Samsung devices reject apps with 500 or more alarms. Leave headroom for
-  // other app/plugin alarms while still covering a typical full semester.
-  static const int androidPendingLimit = 450;
+  // Samsung devices reject apps with 500 or more alarms. Reserve headroom for
+  // task reminders (up to 64) and plugin alarms so total pending stays < 500.
+  static const int androidPendingLimit = 400;
   // Apple platforms retain at most 64 pending local notifications per app.
   static const int darwinPendingLimit = 64;
   // Windows in-process desktop reminder scheduler has no OS alarm cap.
@@ -373,47 +373,55 @@ class NotificationService {
 
     await _cancelCourseRemindersOnly();
 
+    String? firstError;
+    int scheduledCount = 0;
     for (final plan in plans) {
       final course = plan.course;
       final body = course.room.isNotEmpty
           ? '${course.room}${course.teacher.isNotEmpty ? " · ${course.teacher}" : ""}'
-          : (course.teacher.isNotEmpty ? course.teacher : '');
+          : (course.teacher.isNotEmpty ? course.teacher : '准备上课');
 
-      await _plugin.zonedSchedule(
-        plan.id,
-        '${course.name} - ${course.reminderMinutesBefore}分钟后上课',
-        body,
-        tz.TZDateTime.from(plan.reminderTime, tz.local),
-        const NotificationDetails(
-          android: AndroidNotificationDetails(
-            'course_reminder',
-            '课程提醒',
-            channelDescription: '上课前自动提醒',
-            importance: Importance.high,
-            priority: Priority.high,
-            icon: '@mipmap/ic_launcher',
+      try {
+        await _plugin.zonedSchedule(
+          plan.id,
+          '${course.name} - ${course.reminderMinutesBefore}分钟后上课',
+          body,
+          tz.TZDateTime.from(plan.reminderTime, tz.local),
+          const NotificationDetails(
+            android: AndroidNotificationDetails(
+              'course_reminder',
+              '课程提醒',
+              channelDescription: '上课前自动提醒',
+              importance: Importance.high,
+              priority: Priority.high,
+              icon: '@mipmap/ic_launcher',
+            ),
+            iOS: DarwinNotificationDetails(
+              presentAlert: true,
+              presentBadge: true,
+              presentSound: true,
+            ),
+            macOS: DarwinNotificationDetails(
+              presentAlert: true,
+              presentBadge: true,
+              presentSound: true,
+            ),
           ),
-          iOS: DarwinNotificationDetails(
-            presentAlert: true,
-            presentBadge: true,
-            presentSound: true,
-          ),
-          macOS: DarwinNotificationDetails(
-            presentAlert: true,
-            presentBadge: true,
-            presentSound: true,
-          ),
-        ),
-        androidScheduleMode: AndroidScheduleMode.inexactAllowWhileIdle,
-        uiLocalNotificationDateInterpretation:
-            UILocalNotificationDateInterpretation.absoluteTime,
-        payload: course.id,
-      );
+          androidScheduleMode: AndroidScheduleMode.inexactAllowWhileIdle,
+          uiLocalNotificationDateInterpretation:
+              UILocalNotificationDateInterpretation.absoluteTime,
+          payload: course.id,
+        );
+        scheduledCount++;
+      } catch (e) {
+        firstError ??= '部分课程提醒排程失败：$e';
+        debugPrint('Course reminder schedule error (id=${plan.id}): $e');
+      }
     }
 
-    _lastScheduleError = null;
+    _lastScheduleError = firstError;
     debugPrint(
-      'Scheduled ${plans.length} future course reminders '
+      'Scheduled $scheduledCount/${plans.length} future course reminders '
       '(limit: $maxPendingNotifications)',
     );
   }
@@ -465,6 +473,8 @@ class NotificationService {
 
     await _cancelTaskRemindersOnly();
 
+    String? firstError;
+    int scheduledCount = 0;
     for (final plan in plans) {
       final task = plan.task;
       final prefix = task.kind == TaskEventKind.exam ? '考试提醒' : 'DDL 提醒';
@@ -475,41 +485,50 @@ class NotificationService {
         if (task.location.trim().isNotEmpty) '地点：${task.location.trim()}',
         if (task.note.trim().isNotEmpty) task.note.trim(),
       ];
+      final body = bodyParts.isEmpty ? '请及时处理该项日程' : bodyParts.join(' · ');
 
-      await _plugin.zonedSchedule(
-        plan.id,
-        '$prefix · ${task.title}（$leadLabel）',
-        bodyParts.join(' · '),
-        tz.TZDateTime.from(plan.reminderTime, tz.local),
-        const NotificationDetails(
-          android: AndroidNotificationDetails(
-            'task_ddl_reminder',
-            'DDL 与考试提醒',
-            channelDescription: '作业截止与考试前自动提醒',
-            importance: Importance.high,
-            priority: Priority.high,
-            icon: '@mipmap/ic_launcher',
+      try {
+        await _plugin.zonedSchedule(
+          plan.id,
+          '$prefix · ${task.title}（$leadLabel）',
+          body,
+          tz.TZDateTime.from(plan.reminderTime, tz.local),
+          const NotificationDetails(
+            android: AndroidNotificationDetails(
+              'task_ddl_reminder',
+              'DDL 与考试提醒',
+              channelDescription: '作业截止与考试前自动提醒',
+              importance: Importance.high,
+              priority: Priority.high,
+              icon: '@mipmap/ic_launcher',
+            ),
+            iOS: DarwinNotificationDetails(
+              presentAlert: true,
+              presentBadge: true,
+              presentSound: true,
+            ),
+            macOS: DarwinNotificationDetails(
+              presentAlert: true,
+              presentBadge: true,
+              presentSound: true,
+            ),
           ),
-          iOS: DarwinNotificationDetails(
-            presentAlert: true,
-            presentBadge: true,
-            presentSound: true,
-          ),
-          macOS: DarwinNotificationDetails(
-            presentAlert: true,
-            presentBadge: true,
-            presentSound: true,
-          ),
-        ),
-        androidScheduleMode: AndroidScheduleMode.inexactAllowWhileIdle,
-        uiLocalNotificationDateInterpretation:
-            UILocalNotificationDateInterpretation.absoluteTime,
-        payload: 'task:${task.id}',
-      );
+          androidScheduleMode: AndroidScheduleMode.inexactAllowWhileIdle,
+          uiLocalNotificationDateInterpretation:
+              UILocalNotificationDateInterpretation.absoluteTime,
+          payload: 'task:${task.id}',
+        );
+        scheduledCount++;
+      } catch (e) {
+        firstError ??= '部分任务提醒排程失败：$e';
+        debugPrint('Task reminder schedule error (id=${plan.id}): $e');
+      }
     }
 
-    _lastScheduleError = null;
-    debugPrint('Scheduled ${plans.length} future task/exam reminders');
+    _lastScheduleError = firstError;
+    debugPrint(
+      'Scheduled $scheduledCount/${plans.length} future task/exam reminders',
+    );
   }
 
   Future<void> _cancelCourseRemindersOnly() async {

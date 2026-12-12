@@ -7,14 +7,25 @@ import android.content.Intent
 
 class ScheduleWidgetListProvider : AppWidgetProvider() {
 
+    override fun onReceive(context: Context, intent: Intent) {
+        super.onReceive(context, intent)
+        if (intent.action != AppWidgetManager.ACTION_APPWIDGET_UPDATE) {
+            WidgetHelper.handleOnReceive(context, intent, ScheduleWidgetListProvider::class.java)
+        }
+    }
+
     override fun onUpdate(
         context: Context,
         appWidgetManager: AppWidgetManager,
         appWidgetIds: IntArray
     ) {
-        val courses = WidgetHelper.getTodayCourses(context)
-        for (appWidgetId in appWidgetIds) {
-            WidgetHelper.updateListView(context, appWidgetManager, appWidgetId, courses)
+        runCatching {
+            val courses = WidgetHelper.getTodayCourses(context)
+            for (appWidgetId in appWidgetIds) {
+                WidgetHelper.updateListView(context, appWidgetManager, appWidgetId, courses)
+            }
+        }.onFailure { e ->
+            android.util.Log.w("ScheduleWidgetList", "onUpdate failed", e)
         }
     }
 }

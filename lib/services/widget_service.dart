@@ -126,8 +126,12 @@ class WidgetService {
       jsonEncode(progressData),
     );
 
-    // 更新紧凑模式小部件
-    await HomeWidget.updateWidget(name: 'ScheduleWidgetCompactProvider');
+    // 更新紧凑模式小部件（使用全限定类名以兼容 .debug 包名后缀）
+    await HomeWidget.updateWidget(
+      name: 'ScheduleWidgetCompactProvider',
+      qualifiedAndroidName:
+          'com.suda.yzune.class_schedule.ScheduleWidgetCompactProvider',
+    );
   }
 
   /// 同步周课表网格到桌面小部件
@@ -175,11 +179,23 @@ class WidgetService {
     await HomeWidget.saveWidgetData<String>('weekGrid', jsonEncode(weekGrid));
   }
 
-  /// 更新所有小部件 provider
+  /// 更新所有小部件 provider（使用全限定类名以兼容 Debug 与 Release 包名）
   static Future<void> _updateAllProviders() async {
-    await HomeWidget.updateWidget(name: 'ScheduleWidgetListProvider');
-    await HomeWidget.updateWidget(name: 'ScheduleWidgetCompactProvider');
-    await HomeWidget.updateWidget(name: 'ScheduleWidgetWeekProvider');
+    await HomeWidget.updateWidget(
+      name: 'ScheduleWidgetListProvider',
+      qualifiedAndroidName:
+          'com.suda.yzune.class_schedule.ScheduleWidgetListProvider',
+    );
+    await HomeWidget.updateWidget(
+      name: 'ScheduleWidgetCompactProvider',
+      qualifiedAndroidName:
+          'com.suda.yzune.class_schedule.ScheduleWidgetCompactProvider',
+    );
+    await HomeWidget.updateWidget(
+      name: 'ScheduleWidgetWeekProvider',
+      qualifiedAndroidName:
+          'com.suda.yzune.class_schedule.ScheduleWidgetWeekProvider',
+    );
   }
 
   /// 触发所有小部件更新
