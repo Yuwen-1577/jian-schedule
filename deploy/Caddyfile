@@ -36,6 +36,16 @@
 		}
 	}
 
+	# 密码重置静态落地页（承接 GoTrue /auth/v1/recover 邮件回调，仅暴露单页）
+	handle /reset-password {
+		root * /srv/public
+		rewrite * /reset-password.html
+		header Content-Security-Policy "default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'"
+		header Referrer-Policy "no-referrer"
+		header Cache-Control "no-store"
+		file_server
+	}
+
 	# 其余未匹配路径直接返回 404（不对外暴露主页或管理面板）
 	handle {
 		respond "Not Found" 404

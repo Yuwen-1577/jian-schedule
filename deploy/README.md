@@ -9,7 +9,8 @@
 ## 前置准备
 
 1. 一台香港/海外云服务器（推荐 Ubuntu 24.04，2 核 2G 起，安全组放行 `22 / 80 / 443`）。
-2. 一个域名，将子域名（例如 `api.yourdomain.com`）添加 **A 记录** 指向服务器公网 IP。
+2. 一个域名，将子域名（例如 `api.yourdomain.com`）添加 **A 记录** 指向服务器公网 IP（Android Release 与客户端 AI 网关强制 HTTPS，不可使用裸 IP 明文 HTTP）。
+3. **发信（SMTP，可选）**：默认 `MAILER_AUTOCONFIRM=true`，不配 SMTP 即可注册、登录、云同步与使用托管 AI；如需启用「忘记密码」邮件重置，在 `deploy/.env` 填入 SMTP（阿里云封禁 25 端口，请使用 `465` 隐式 TLS 或 `587` STARTTLS，邮件链接会自动跳转至内置的 `/reset-password` 静态重置页）。
 
 ## 5 分钟上线步骤
 
