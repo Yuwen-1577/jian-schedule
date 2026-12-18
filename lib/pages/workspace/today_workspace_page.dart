@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
 import 'package:provider/provider.dart';
@@ -11,8 +13,8 @@ import '../../theme/app_theme.dart';
 import '../../theme/responsive.dart';
 import '../../utils/constants.dart';
 import '../../utils/time_utils.dart';
-import '../../widgets/ai_assistant_sheet.dart';
 import '../../widgets/app_toast.dart';
+import '../../widgets/desktop_command_palette.dart';
 import '../../widgets/desktop_window_bar.dart';
 import '../../widgets/motion_widgets.dart';
 import '../course_detail_sheet.dart';
@@ -41,14 +43,42 @@ class TodayWorkspacePage extends StatefulWidget {
   State<TodayWorkspacePage> createState() => _TodayWorkspacePageState();
 }
 
-class _TodayWorkspacePageState extends State<TodayWorkspacePage> {
+class _TodayWorkspacePageState extends State<TodayWorkspacePage>
+    with WidgetsBindingObserver {
   final TextEditingController _quickAddCtrl = TextEditingController();
   TaskEventKind _quickKind = TaskEventKind.ddl;
   bool _showCompleted = true;
   bool _submittingQuickTask = false;
+  DateTime _now = DateTime.now();
+  Timer? _clockTimer;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    // 每 30 秒刷新正在上课进度条、倒计时与跨天状态
+    _clockTimer = Timer.periodic(const Duration(seconds: 30), (_) {
+      if (!mounted) return;
+      final next = DateTime.now();
+      if (next.minute != _now.minute ||
+          next.hour != _now.hour ||
+          next.day != _now.day) {
+        setState(() => _now = next);
+      }
+    });
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed && mounted) {
+      setState(() => _now = DateTime.now());
+    }
+  }
 
   @override
   void dispose() {
+    _clockTimer?.cancel();
+    WidgetsBinding.instance.removeObserver(this);
     _quickAddCtrl.dispose();
     super.dispose();
   }
@@ -193,7 +223,7 @@ class _TodayWorkspacePageState extends State<TodayWorkspacePage> {
       return const Center(child: CircularProgressIndicator());
     }
 
-    final now = DateTime.now();
+    final now = _now;
     final today = DateTime(now.year, now.month, now.day);
     final selectedDate = schedule.selectedDate;
     final isToday = selectedDate == today;
@@ -202,7 +232,7 @@ class _TodayWorkspacePageState extends State<TodayWorkspacePage> {
     final todayCourses = schedule.getTodayCourses();
     final weekDay = '周${weekdayShortNames[selectedDate.weekday - 1]}';
 
-    final desktop = isDesktopLayout(MediaQuery.sizeOf(context).width);
+    final desktop = isDesktopSize(MediaQuery.sizeOf(context));
     if (desktop) {
       return _buildDesktopToday(
         context,
@@ -254,111 +284,133 @@ class _TodayWorkspacePageState extends State<TodayWorkspacePage> {
     final doneTasks = ws.tasks.where((t) => t.isDone).toList();
     final subjectMap = {for (final s in ws.subjects) s.subject.id: s.subject};
 
-    return Column(
-      children: [
-        // 统一 44px 融合式桌面顶栏（日期标题 + 内联一周条 + 窗口控制键）
-        DesktopHeaderBar(
-          leading: [
-            Text(
-              '${DateFormat('M月d日').format(selectedDate)} $weekDay',
-              style: AppTypography.displayStyle(
-                fontSize: 15.5,
-                fontWeight: FontWeight.w700,
-                letterSpacing: -0.2,
-                fontFeatures: tabularFigureFeatures,
-              ),
-            ),
-            const SizedBox(width: Gap.sm),
-            Container(
-              padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
-              decoration: BoxDecoration(
-                color: cs.onSurface.withValues(alpha: 0.05),
-                borderRadius: BorderRadius.circular(5),
-              ),
-              child: Text(
-                teachingWeek == null ? '假期 / 学期外' : '第 $teachingWeek 周',
-                style: TextStyle(
-                  fontSize: 11.5,
-                  color: cs.onSurfaceVariant,
-                  fontFeatures: tabularFigureFeatures,
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final showFullWeekStrip = constraints.maxWidth >= 780;
+        return Column(
+          children: [
+            // 统一 44px 融合式桌面顶栏（宽屏内联 7 日切换条，窄桌面自动收敛为上一天/今天/下一天避免溢出）
+            DesktopHeaderBar(
+              leading: [
+                Text(
+                  '${DateFormat('M月d日').format(selectedDate)} $weekDay',
+                  style: AppTypography.displayStyle(
+                    fontSize: 15.5,
+                    fontWeight: FontWeight.w700,
+                    letterSpacing: -0.2,
+                    fontFeatures: tabularFigureFeatures,
+                  ),
                 ),
-              ),
-            ),
-          ],
-          trailing: [
-            // 紧凑内联 7 日切换条
-            IconButton(
-              tooltip: '上一周',
-              visualDensity: VisualDensity.compact,
-              iconSize: 16,
-              icon: const Icon(Icons.chevron_left),
-              onPressed: () => schedule.setSelectedDate(
-                selectedDate.subtract(const Duration(days: 7)),
-              ),
-            ),
-            for (int i = 0; i < 7; i++)
-              Builder(
-                builder: (context) {
-                  final d = monday.add(Duration(days: i));
-                  final sel = d == selectedDate;
-                  final isT = d == today;
-                  return SpringTapScale(
-                    pressedScale: 0.94,
-                    child: InkWell(
-                      borderRadius: BorderRadius.circular(6),
-                      onTap: () => schedule.setSelectedDate(d),
-                      child: AnimatedContainer(
-                        duration: AppMotion.duration(
-                          context,
-                          AppMotion.fastEffectsDuration,
-                        ),
-                        curve: AppMotion.fastEffectsCurve,
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 6,
-                          vertical: 4,
-                        ),
-                        decoration: BoxDecoration(
-                          color: sel ? cs.primary : Colors.transparent,
-                          borderRadius: BorderRadius.circular(6),
-                        ),
-                        child: Text(
-                          '${weekdayShortNames[i]} ${d.day}',
-                          style: TextStyle(
-                            fontSize: 12,
-                            fontWeight: sel || isT
-                                ? FontWeight.w600
-                                : FontWeight.w400,
-                            color: sel
-                                ? cs.onPrimary
-                                : (isT ? cs.primary : cs.onSurfaceVariant),
-                            fontFeatures: tabularFigureFeatures,
-                          ),
-                        ),
-                      ),
+                const SizedBox(width: Gap.sm),
+                Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 7,
+                    vertical: 2,
+                  ),
+                  decoration: BoxDecoration(
+                    color: cs.onSurface.withValues(alpha: 0.05),
+                    borderRadius: BorderRadius.circular(5),
+                  ),
+                  child: Text(
+                    teachingWeek == null ? '假期 / 学期外' : '第 $teachingWeek 周',
+                    style: TextStyle(
+                      fontSize: 11.5,
+                      color: cs.onSurfaceVariant,
+                      fontFeatures: tabularFigureFeatures,
                     ),
-                  );
-                },
-              ),
-            IconButton(
-              tooltip: '下一周',
-              visualDensity: VisualDensity.compact,
-              iconSize: 16,
-              icon: const Icon(Icons.chevron_right),
-              onPressed: () => schedule.setSelectedDate(
-                selectedDate.add(const Duration(days: 7)),
-              ),
+                  ),
+                ),
+              ],
+              trailing: [
+                IconButton(
+                  tooltip: showFullWeekStrip ? '上一周' : '前一天',
+                  visualDensity: VisualDensity.compact,
+                  iconSize: 16,
+                  icon: const Icon(Icons.chevron_left),
+                  onPressed: () => schedule.setSelectedDate(
+                    selectedDate.subtract(
+                      Duration(days: showFullWeekStrip ? 7 : 1),
+                    ),
+                  ),
+                ),
+                if (showFullWeekStrip)
+                  for (int i = 0; i < 7; i++)
+                    Builder(
+                      builder: (context) {
+                        final d = monday.add(Duration(days: i));
+                        final sel = d == selectedDate;
+                        final isT = d == today;
+                        return Semantics(
+                          button: true,
+                          selected: sel,
+                          label:
+                              '${d.month}月${d.day}日，${weekdayNames[i]}${isT ? '，今天' : ''}',
+                          child: ExcludeSemantics(
+                            child: SpringTapScale(
+                              pressedScale: 0.94,
+                              child: InkWell(
+                                borderRadius: BorderRadius.circular(6),
+                                onTap: () => schedule.setSelectedDate(d),
+                                child: AnimatedContainer(
+                                  duration: AppMotion.duration(
+                                    context,
+                                    AppMotion.fastEffectsDuration,
+                                  ),
+                                  curve: AppMotion.fastEffectsCurve,
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 6,
+                                    vertical: 4,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    color: sel
+                                        ? cs.primary
+                                        : Colors.transparent,
+                                    borderRadius: BorderRadius.circular(6),
+                                  ),
+                                  child: Text(
+                                    '${weekdayShortNames[i]} ${d.day}',
+                                    style: TextStyle(
+                                      fontSize: 12,
+                                      fontWeight: sel || isT
+                                          ? FontWeight.w600
+                                          : FontWeight.w400,
+                                      color: sel
+                                          ? cs.onPrimary
+                                          : (isT
+                                                ? cs.primary
+                                                : cs.onSurfaceVariant),
+                                      fontFeatures: tabularFigureFeatures,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+                        );
+                      },
+                    ),
+                IconButton(
+                  tooltip: showFullWeekStrip ? '下一周' : '后一天',
+                  visualDensity: VisualDensity.compact,
+                  iconSize: 16,
+                  icon: const Icon(Icons.chevron_right),
+                  onPressed: () => schedule.setSelectedDate(
+                    selectedDate.add(Duration(days: showFullWeekStrip ? 7 : 1)),
+                  ),
+                ),
+                const SizedBox(width: 4),
+                OutlinedButton(
+                  onPressed: isToday
+                      ? null
+                      : () => schedule.setSelectedDate(today),
+                  style: OutlinedButton.styleFrom(
+                    minimumSize: const Size(52, 26),
+                    padding: const EdgeInsets.symmetric(horizontal: 9),
+                  ),
+                  child: const Text('今天', style: TextStyle(fontSize: 11.5)),
+                ),
+              ],
             ),
-            const SizedBox(width: 4),
-            OutlinedButton(
-              onPressed: isToday ? null : () => schedule.setSelectedDate(today),
-              style: OutlinedButton.styleFrom(
-                minimumSize: const Size(52, 26),
-                padding: const EdgeInsets.symmetric(horizontal: 9),
-              ),
-              child: const Text('今天', style: TextStyle(fontSize: 11.5)),
-            ),
-          ],
-        ),
 
         // 水平真两栏：左 54% 今日日程时间线 | 右 46% DDL 与考试工作台
         Expanded(
@@ -376,8 +428,8 @@ class _TodayWorkspacePageState extends State<TodayWorkspacePage> {
                       _NowNextBanner(
                         courses: todayCourses,
                         timeSlots: schedule.timeSlots,
+                        now: _now,
                         onOpenSubject: (id) => _openSubjectSpace(context, id),
-                        hideWhenIdle: true,
                       ),
                       const SizedBox(height: 18),
                     ],
@@ -720,6 +772,8 @@ class _TodayWorkspacePageState extends State<TodayWorkspacePage> {
         ),
       ],
     );
+      },
+    );
   }
 
   /// Android 手机竖屏流式单栏。
@@ -773,29 +827,30 @@ class _TodayWorkspacePageState extends State<TodayWorkspacePage> {
                   TextButton(
                     onPressed: () => schedule.setSelectedDate(today),
                     style: TextButton.styleFrom(
-                      visualDensity: VisualDensity.compact,
-                      padding: const EdgeInsets.symmetric(horizontal: 6),
+                      padding: const EdgeInsets.symmetric(horizontal: 8),
                     ),
-                    child: const Text('今天', style: TextStyle(fontSize: 12.5)),
+                    child: const Text('今天', style: TextStyle(fontSize: 13)),
                   ),
                 IconButton(
-                  tooltip: 'AI 助手',
-                  visualDensity: VisualDensity.compact,
-                  icon: Icon(Icons.auto_awesome_outlined, color: cs.primary),
-                  onPressed: widget.onOpenAiAssistant ??
-                      () => AiAssistantSheet.show(
-                        context,
-                        onOpenAiSettings: () => Navigator.of(context).push(
-                          MaterialPageRoute(
-                            builder: (_) => const SettingsPage(),
-                          ),
-                        ),
+                  tooltip: '全局搜索',
+                  icon: const Icon(Icons.search_rounded),
+                  onPressed: () => DesktopCommandPalette.show(
+                    context,
+                    onSelectTab: (idx) {
+                      if (idx == 1) widget.onOpenSchedule?.call();
+                    },
+                    onSelectSubject: (id) => _openSubjectSpace(context, id),
+                    onOpenSettingsTab: (tab) => Navigator.of(context).push(
+                      MaterialPageRoute(
+                        builder: (_) => SettingsPage(initialTab: tab),
                       ),
+                    ),
+                    onOpenAiAssistant: (_) => widget.onOpenAiAssistant?.call(),
+                  ),
                 ),
                 FilledButton.tonalIcon(
                   onPressed: () => _createTask(context),
                   style: FilledButton.styleFrom(
-                    visualDensity: VisualDensity.compact,
                     padding: const EdgeInsets.symmetric(horizontal: 10),
                   ),
                   icon: const Icon(Icons.add_task_outlined, size: 17),
@@ -803,7 +858,6 @@ class _TodayWorkspacePageState extends State<TodayWorkspacePage> {
                 ),
                 IconButton(
                   tooltip: '设置',
-                  visualDensity: VisualDensity.compact,
                   icon: const Icon(Icons.settings_outlined),
                   onPressed: () => Navigator.of(context).push(
                     MaterialPageRoute(builder: (_) => const SettingsPage()),
@@ -820,8 +874,8 @@ class _TodayWorkspacePageState extends State<TodayWorkspacePage> {
                   _NowNextBanner(
                     courses: todayCourses,
                     timeSlots: schedule.timeSlots,
+                    now: _now,
                     onOpenSubject: (id) => _openSubjectSpace(context, id),
-                    hideWhenIdle: true,
                   ),
                   const SizedBox(height: Gap.md),
                 ],
@@ -876,14 +930,16 @@ class _DesktopTimelineCourseRow extends StatelessWidget {
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
     final ws = WorkspaceColors.of(context);
-    final accent = intToColor(course.colorValue);
-    final start =
-        course.startPeriod >= 1 && course.startPeriod <= timeSlots.length
-        ? timeSlots[course.startPeriod - 1].startTime
-        : '--:--';
-    final end = course.endPeriod >= 1 && course.endPeriod <= timeSlots.length
-        ? timeSlots[course.endPeriod - 1].endTime
-        : '--:--';
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final accent = ensureAccessibleAccent(
+      intToColor(course.colorValue),
+      ws.cardBg,
+      isDark: isDark,
+      minContrast: 3.5,
+    );
+    final slotsByPeriod = {for (final s in timeSlots) s.period: s};
+    final start = slotsByPeriod[course.startPeriod]?.startTime ?? '--:--';
+    final end = slotsByPeriod[course.endPeriod]?.endTime ?? '--:--';
 
     return Material(
       color: ws.cardBg,
@@ -981,20 +1037,20 @@ class _NowNextBanner extends StatelessWidget {
   const _NowNextBanner({
     required this.courses,
     required this.timeSlots,
+    required this.now,
     required this.onOpenSubject,
-    this.hideWhenIdle = false,
   });
 
   final List<Course> courses;
   final List<TimeSlot> timeSlots;
+  final DateTime now;
   final ValueChanged<String?> onOpenSubject;
-  final bool hideWhenIdle;
 
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
     final ws = WorkspaceColors.of(context);
-    final now = DateTime.now();
+    final isDark = Theme.of(context).brightness == Brightness.dark;
     final nowMin = now.hour * 60 + now.minute;
 
     Course? ongoing;
@@ -1025,12 +1081,21 @@ class _NowNextBanner extends StatelessWidget {
 
     final active = ongoing ?? upcoming;
     if (active == null) {
-      if (hideWhenIdle) return const SizedBox.shrink();
       return const SizedBox.shrink();
     }
 
     final isOngoing = ongoing != null;
-    final accent = intToColor(active.colorValue);
+    final rawAccent = intToColor(active.colorValue);
+    final badgeBg = Color.alphaBlend(
+      (isOngoing ? rawAccent : cs.primary).withValues(alpha: 0.14),
+      ws.cardBg,
+    );
+    final accent = ensureAccessibleAccent(
+      rawAccent,
+      badgeBg,
+      isDark: isDark,
+      minContrast: 4.5,
+    );
     final badgeText = isOngoing
         ? '正在上课 · 还剩 $remainingMin 分钟'
         : untilStartMin < 60
@@ -1042,7 +1107,9 @@ class _NowNextBanner extends StatelessWidget {
       borderRadius: BorderRadius.circular(10),
       child: InkWell(
         borderRadius: BorderRadius.circular(10),
-        onTap: () => onOpenSubject(active.subjectId),
+        onTap: active.subjectId != null
+            ? () => onOpenSubject(active.subjectId)
+            : null,
         child: Container(
           padding: const EdgeInsets.all(Gap.md),
           decoration: BoxDecoration(
@@ -1065,9 +1132,7 @@ class _NowNextBanner extends StatelessWidget {
                       vertical: 2.5,
                     ),
                     decoration: BoxDecoration(
-                      color: isOngoing
-                          ? accent.withValues(alpha: 0.16)
-                          : cs.primary.withValues(alpha: 0.1),
+                      color: badgeBg,
                       borderRadius: BorderRadius.circular(5),
                     ),
                     child: Text(
@@ -1122,6 +1187,7 @@ class _NowNextBanner extends StatelessWidget {
                     minHeight: 4,
                     color: accent,
                     backgroundColor: accent.withValues(alpha: 0.14),
+                    semanticsLabel: '${active.name}上课进度',
                   ),
                 ),
               ],
@@ -1170,8 +1236,7 @@ class _WeekDateStrip extends StatelessWidget {
         children: [
           IconButton(
             tooltip: '上一周',
-            icon: const Icon(Icons.chevron_left, size: 18),
-            visualDensity: VisualDensity.compact,
+            icon: const Icon(Icons.chevron_left, size: 20),
             onPressed: () =>
                 onSelect(selectedDate.subtract(const Duration(days: 7))),
           ),
@@ -1182,41 +1247,53 @@ class _WeekDateStrip extends StatelessWidget {
                   final date = monday.add(Duration(days: i));
                   final selected = date == selectedDate;
                   final isToday = date == today;
-                  return InkWell(
-                    borderRadius: BorderRadius.circular(AppRadius.sm),
-                    onTap: () => onSelect(date),
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(vertical: 6),
-                      decoration: BoxDecoration(
-                        color: selected ? cs.primary : Colors.transparent,
+                  return Semantics(
+                    button: true,
+                    selected: selected,
+                    label:
+                        '${date.month}月${date.day}日，${weekdayNames[i]}${isToday ? '，今天' : ''}',
+                    child: ExcludeSemantics(
+                      child: InkWell(
                         borderRadius: BorderRadius.circular(AppRadius.sm),
-                      ),
-                      child: Column(
-                        children: [
-                          Text(
-                            weekdayShortNames[i],
-                            style: TextStyle(
-                              fontSize: 11,
-                              color: selected
-                                  ? cs.onPrimary.withValues(alpha: 0.85)
-                                  : cs.onSurfaceVariant,
+                        onTap: () => onSelect(date),
+                        child: ConstrainedBox(
+                          constraints: const BoxConstraints(minHeight: 48),
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(vertical: 6),
+                            decoration: BoxDecoration(
+                              color: selected ? cs.primary : Colors.transparent,
+                              borderRadius: BorderRadius.circular(AppRadius.sm),
+                            ),
+                            child: Column(
+                              mainAxisAlignment: MainAxisAlignment.center,
+                              children: [
+                                Text(
+                                  weekdayShortNames[i],
+                                  style: TextStyle(
+                                    fontSize: 11,
+                                    color: selected
+                                        ? cs.onPrimary
+                                        : cs.onSurfaceVariant,
+                                  ),
+                                ),
+                                const SizedBox(height: 3),
+                                Text(
+                                  '${date.day}',
+                                  style: TextStyle(
+                                    fontSize: 14,
+                                    fontWeight: selected || isToday
+                                        ? FontWeight.w700
+                                        : FontWeight.w500,
+                                    color: selected
+                                        ? cs.onPrimary
+                                        : (isToday ? cs.primary : cs.onSurface),
+                                    fontFeatures: tabularFigureFeatures,
+                                  ),
+                                ),
+                              ],
                             ),
                           ),
-                          const SizedBox(height: 3),
-                          Text(
-                            '${date.day}',
-                            style: TextStyle(
-                              fontSize: 14,
-                              fontWeight: selected || isToday
-                                  ? FontWeight.w700
-                                  : FontWeight.w500,
-                              color: selected
-                                  ? cs.onPrimary
-                                  : (isToday ? cs.primary : cs.onSurface),
-                              fontFeatures: tabularFigureFeatures,
-                            ),
-                          ),
-                        ],
+                        ),
                       ),
                     ),
                   );
@@ -1225,8 +1302,7 @@ class _WeekDateStrip extends StatelessWidget {
             ),
           IconButton(
             tooltip: '下一周',
-            icon: const Icon(Icons.chevron_right, size: 18),
-            visualDensity: VisualDensity.compact,
+            icon: const Icon(Icons.chevron_right, size: 20),
             onPressed: () => onSelect(selectedDate.add(const Duration(days: 7))),
           ),
         ],
@@ -1349,12 +1425,9 @@ class _DayScheduleList extends StatelessWidget {
   }
 
   String _formatSlotRange(Course c) {
-    final start = c.startPeriod >= 1 && c.startPeriod <= timeSlots.length
-        ? timeSlots[c.startPeriod - 1].startTime
-        : null;
-    final end = c.endPeriod >= 1 && c.endPeriod <= timeSlots.length
-        ? timeSlots[c.endPeriod - 1].endTime
-        : null;
+    final slotsByPeriod = {for (final s in timeSlots) s.period: s};
+    final start = slotsByPeriod[c.startPeriod]?.startTime;
+    final end = slotsByPeriod[c.endPeriod]?.endTime;
     if (start != null && end != null) {
       return '$start–$end (第${c.startPeriod}–${c.endPeriod}节)';
     }
@@ -1391,16 +1464,19 @@ class _UpcomingTasksPanel extends StatelessWidget {
       children: [
         Row(
           children: [
-            Text(
-              'DDL 与考试倒计时 (${pending.length} 待办)',
-              style: TextStyle(
-                fontSize: 13,
-                fontWeight: FontWeight.w600,
-                color: cs.onSurfaceVariant,
-                fontFeatures: tabularFigureFeatures,
+            Expanded(
+              child: Text(
+                'DDL 与考试倒计时 (${pending.length} 待办)',
+                style: TextStyle(
+                  fontSize: 13,
+                  fontWeight: FontWeight.w600,
+                  color: cs.onSurfaceVariant,
+                  fontFeatures: tabularFigureFeatures,
+                ),
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
               ),
             ),
-            const Spacer(),
             TextButton.icon(
               onPressed: onCreate,
               icon: const Icon(Icons.add, size: 16),

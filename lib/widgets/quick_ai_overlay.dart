@@ -33,6 +33,7 @@ class QuickAiCommandOverlay extends StatefulWidget {
     required this.onClose,
     required this.onJumpToFullAi,
     this.onOpenAiSettings,
+    this.onOpenSubject,
     this.gatewayOverride,
     this.dbOverride,
   });
@@ -41,6 +42,7 @@ class QuickAiCommandOverlay extends StatefulWidget {
   final VoidCallback onClose;
   final VoidCallback onJumpToFullAi;
   final VoidCallback? onOpenAiSettings;
+  final ValueChanged<String>? onOpenSubject;
   final AiGateway? gatewayOverride;
   final DatabaseService? dbOverride;
 
@@ -787,7 +789,11 @@ class _QuickAiCommandOverlayState extends State<QuickAiCommandOverlay> {
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           if (replyText.isNotEmpty)
-            AiMarkdownBody(markdown: replyText, fontSize: 13),
+            AiMarkdownBody(
+              markdown: replyText,
+              fontSize: 13,
+              onOpenSubject: widget.onOpenSubject,
+            ),
           const SizedBox(height: 6),
           Align(
             alignment: Alignment.centerRight,
@@ -809,7 +815,11 @@ class _QuickAiCommandOverlayState extends State<QuickAiCommandOverlay> {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         if (replyText.isNotEmpty) ...[
-          AiMarkdownBody(markdown: replyText, fontSize: 13),
+          AiMarkdownBody(
+            markdown: replyText,
+            fontSize: 13,
+            onOpenSubject: widget.onOpenSubject,
+          ),
           const SizedBox(height: 8),
         ],
         Container(

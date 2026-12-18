@@ -38,39 +38,44 @@ class TimeColumn extends StatelessWidget {
                 ),
               ),
             ),
-            child: Column(
-              mainAxisAlignment: MainAxisAlignment.center,
-              children: [
-                Text(
-                  '${slot.period}',
-                  style: TextStyle(
-                    fontSize: 11.5,
-                    fontWeight: FontWeight.w600,
-                    color: cs.onSurface,
-                    height: 1.15,
-                    fontFeatures: tabularFigureFeatures,
+            child: FittedBox(
+              fit: BoxFit.scaleDown,
+              alignment: Alignment.center,
+              child: Column(
+                mainAxisAlignment: MainAxisAlignment.center,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(
+                    '${slot.period}',
+                    style: TextStyle(
+                      fontSize: 11.5,
+                      fontWeight: FontWeight.w600,
+                      color: cs.onSurface,
+                      height: 1.15,
+                      fontFeatures: tabularFigureFeatures,
+                    ),
                   ),
-                ),
-                const SizedBox(height: 2),
-                Text(
-                  slot.startTime,
-                  style: TextStyle(
-                    fontSize: 9.5,
-                    color: cs.onSurfaceVariant,
-                    height: 1.15,
-                    fontFeatures: tabularFigureFeatures,
+                  const SizedBox(height: 2),
+                  Text(
+                    slot.startTime,
+                    style: TextStyle(
+                      fontSize: 10,
+                      color: cs.onSurfaceVariant,
+                      height: 1.15,
+                      fontFeatures: tabularFigureFeatures,
+                    ),
                   ),
-                ),
-                Text(
-                  slot.endTime,
-                  style: TextStyle(
-                    fontSize: 9,
-                    color: cs.onSurfaceVariant.withValues(alpha: 0.6),
-                    height: 1.15,
-                    fontFeatures: tabularFigureFeatures,
+                  Text(
+                    slot.endTime,
+                    style: TextStyle(
+                      fontSize: 9.5,
+                      color: cs.onSurfaceVariant,
+                      height: 1.15,
+                      fontFeatures: tabularFigureFeatures,
+                    ),
                   ),
-                ),
-              ],
+                ],
+              ),
             ),
           );
         }).toList(),

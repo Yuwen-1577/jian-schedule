@@ -13,10 +13,8 @@ import '../services/wakeup_bin_import_helper.dart';
 import '../theme/app_theme.dart';
 import '../theme/responsive.dart';
 import '../utils/constants.dart';
-import '../widgets/ai_assistant_sheet.dart';
 import '../widgets/app_toast.dart';
 import '../widgets/desktop_window_bar.dart';
-import '../widgets/today_courses.dart';
 import '../widgets/week_grid.dart';
 import 'course_edit_page.dart';
 import 'desktop/desktop_settings_view.dart';
@@ -44,12 +42,13 @@ class SchedulePage extends StatefulWidget {
 }
 
 class _SchedulePageState extends State<SchedulePage> {
-  final GlobalKey<ScaffoldState> _scaffoldKey = GlobalKey<ScaffoldState>();
   late final PageController _pageController;
   late final ScrollController _weekScrollController;
   String? _scheduleContextSignature;
+  int? _lastSyncedWeek;
+  bool? _lastScreenWide;
 
-  static const double _weekChipExtent = 42.0;
+  static const double _weekChipExtent = 48.0;
 
   // 桌面端右侧检查器（Inspector）：选中课程显示详情与快捷入口，未选中时展示近期 DDL
   String? _selectedCourseId;
@@ -120,7 +119,8 @@ class _SchedulePageState extends State<SchedulePage> {
     final viewedMonday = provider.semesterStart.add(
       Duration(days: (viewedWeek - 1) * 7),
     );
-    final screenWide = isDesktopLayout(MediaQuery.sizeOf(context).width);
+    final screenWide = isDesktopSize(MediaQuery.sizeOf(context));
+    _syncExternalWeekOrLayoutChange(provider, viewedWeek, screenWide);
 
     if (screenWide) {
       return _buildDesktopSchedule(
@@ -225,13 +225,19 @@ class _SchedulePageState extends State<SchedulePage> {
       case 'edit':
         await CourseEditBottomSheet.show(context, course: course);
       case 'copy':
-        final cloned = course.copyWith(
-          id: const Uuid().v4(),
-          name: '${course.name}（副本）',
-        );
-        await provider.addCourse(cloned);
-        if (context.mounted) {
-          AppToast.show(context, '已复制排课「${course.name}」');
+        try {
+          final cloned = course.copyWith(
+            id: const Uuid().v4(),
+            name: '${course.name}（副本）',
+          );
+          await provider.addCourse(cloned);
+          if (context.mounted) {
+            AppToast.show(context, '已复制排课「${course.name}」');
+          }
+        } catch (e) {
+          if (context.mounted) {
+            AppToast.show(context, '复制失败：$e', isError: true);
+          }
         }
       case 'delete':
         final ok = await showDialog<bool>(
@@ -253,14 +259,20 @@ class _SchedulePageState extends State<SchedulePage> {
           ),
         );
         if (ok == true) {
-          await provider.deleteCourse(course.id);
-          if (mounted) {
-            setState(() {
-              if (_selectedCourseId == course.id) _selectedCourseId = null;
-            });
-          }
-          if (context.mounted) {
-            AppToast.show(context, '已删除排课「${course.name}」');
+          try {
+            await provider.deleteCourse(course.id);
+            if (mounted) {
+              setState(() {
+                if (_selectedCourseId == course.id) _selectedCourseId = null;
+              });
+            }
+            if (context.mounted) {
+              AppToast.show(context, '已删除排课「${course.name}」');
+            }
+          } catch (e) {
+            if (context.mounted) {
+              AppToast.show(context, '删除失败：$e', isError: true);
+            }
           }
         }
     }
@@ -289,6 +301,8 @@ class _SchedulePageState extends State<SchedulePage> {
     return LayoutBuilder(
       builder: (context, constraints) {
         final canFitInspector = constraints.maxWidth >= 780;
+        final showInlineSecondaryTools = constraints.maxWidth >= 820;
+        final showDateRange = constraints.maxWidth >= 680;
         final inspectorVisible = _showInspector && canFitInspector;
 
         return CallbackShortcuts(
@@ -313,143 +327,63 @@ class _SchedulePageState extends State<SchedulePage> {
             },
           },
           child: Column(
-          children: [
-            // 44px 融合式桌面工具栏（含窗口拖拽区与 Windows 11 控制键）
-            DesktopHeaderBar(
-              leading: [
-                Text(
-                  '第 $viewedWeek 周',
-                  style: const TextStyle(
-                    fontSize: 15,
-                    fontWeight: FontWeight.w700,
-                    letterSpacing: -0.2,
-                    fontFeatures: tabularFigureFeatures,
-                  ),
-                ),
-                const SizedBox(width: Gap.sm),
-                Text(
-                  _formatWeekRange(viewedMonday),
-                  style: TextStyle(
-                    fontSize: 12.5,
-                    color: cs.onSurfaceVariant,
-                    fontFeatures: tabularFigureFeatures,
-                  ),
-                ),
-                const SizedBox(width: Gap.md),
-
-                // 紧凑周切换簇：[ < | 今天 | > ]
-                Container(
-                  height: 28,
-                  decoration: BoxDecoration(
-                    color: wsColors.cardBg,
+            children: [
+              // 44px 融合式桌面工具栏（窄桌面自动收纳次要工具进溢出菜单，杜绝 RenderFlex 溢出）
+              DesktopHeaderBar(
+                leading: [
+                  InkWell(
                     borderRadius: BorderRadius.circular(6),
-                    border: Border.all(
-                      color: wsColors.subtleBorder,
-                      width: 0.75,
+                    onTap: () => _showWeekMatrixPicker(
+                      context,
+                      provider,
+                      viewedWeek: viewedWeek,
+                      actualTeachingWeek: actualTeachingWeek,
+                    ),
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 4,
+                        vertical: 2,
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Text(
+                            '第 $viewedWeek 周',
+                            style: const TextStyle(
+                              fontSize: 15,
+                              fontWeight: FontWeight.w700,
+                              letterSpacing: -0.2,
+                              fontFeatures: tabularFigureFeatures,
+                            ),
+                          ),
+                          const SizedBox(width: 2),
+                          Icon(
+                            Icons.grid_view_rounded,
+                            size: 13,
+                            color: cs.onSurfaceVariant,
+                          ),
+                        ],
+                      ),
                     ),
                   ),
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      _ToolbarSegmentBtn(
-                        tooltip: '上一周',
-                        onTap: viewedWeek > 1
-                            ? () => _goToWeek(provider, viewedWeek - 1)
-                            : null,
-                        child: const Icon(Icons.chevron_left, size: 16),
+                  if (showDateRange) ...[
+                    const SizedBox(width: Gap.sm),
+                    Text(
+                      _formatWeekRange(viewedMonday),
+                      style: TextStyle(
+                        fontSize: 12.5,
+                        color: cs.onSurfaceVariant,
+                        fontFeatures: tabularFigureFeatures,
                       ),
-                      Container(
-                        width: 0.75,
-                        height: 16,
-                        color: wsColors.subtleBorder,
-                      ),
-                      _ToolbarSegmentBtn(
-                        tooltip: actualTeachingWeek == viewedWeek
-                            ? '当前已是本周'
-                            : '回到当前教学周',
-                        onTap: (actualTeachingWeek != null &&
-                                actualTeachingWeek != viewedWeek)
-                            ? () => _goToWeek(provider, actualTeachingWeek)
-                            : null,
-                        padding: const EdgeInsets.symmetric(horizontal: 10),
-                        child: Text(
-                          actualTeachingWeek == viewedWeek ? '本周' : '回本周',
-                          style: TextStyle(
-                            fontSize: 12,
-                            fontWeight: FontWeight.w500,
-                            color: actualTeachingWeek == viewedWeek
-                                ? cs.onSurfaceVariant
-                                : cs.primary,
-                          ),
-                        ),
-                      ),
-                      Container(
-                        width: 0.75,
-                        height: 16,
-                        color: wsColors.subtleBorder,
-                      ),
-                      _ToolbarSegmentBtn(
-                        tooltip: '下一周',
-                        onTap: viewedWeek < maxWeekCount
-                            ? () => _goToWeek(provider, viewedWeek + 1)
-                            : null,
-                        child: const Icon(Icons.chevron_right, size: 16),
-                      ),
-                    ],
-                  ),
-                ),
-                const SizedBox(width: Gap.xs),
-
-                // 快速跳周下拉
-                PopupMenuButton<int>(
-                  tooltip: '跳转至指定周',
-                  onSelected: (w) => _goToWeek(provider, w),
-                  itemBuilder: (_) => [
-                    for (int w = 1; w <= maxWeekCount; w++)
-                      PopupMenuItem<int>(
-                        value: w,
-                        height: 34,
-                        child: Row(
-                          children: [
-                            SizedBox(
-                              width: 18,
-                              child: w == viewedWeek
-                                  ? Icon(
-                                      Icons.check,
-                                      size: 15,
-                                      color: cs.primary,
-                                    )
-                                  : null,
-                            ),
-                            Text(
-                              '第 $w 周',
-                              style: TextStyle(
-                                fontSize: 13,
-                                fontWeight: w == viewedWeek
-                                    ? FontWeight.w600
-                                    : FontWeight.w400,
-                                fontFeatures: tabularFigureFeatures,
-                              ),
-                            ),
-                            if (w == actualTeachingWeek) ...[
-                              const SizedBox(width: 8),
-                              Text(
-                                '本周',
-                                style: TextStyle(
-                                  fontSize: 11,
-                                  color: cs.primary,
-                                  fontWeight: FontWeight.w600,
-                                ),
-                              ),
-                            ],
-                          ],
-                        ),
-                      ),
+                    ),
                   ],
-                  child: Container(
+                  const SizedBox(width: Gap.md),
+
+                  // 紧凑周切换簇：[ < | 今天 | > ]
+                  Container(
                     height: 28,
-                    padding: const EdgeInsets.symmetric(horizontal: 8),
                     decoration: BoxDecoration(
+                      color: wsColors.cardBg,
                       borderRadius: BorderRadius.circular(6),
                       border: Border.all(
                         color: wsColors.subtleBorder,
@@ -459,97 +393,174 @@ class _SchedulePageState extends State<SchedulePage> {
                     child: Row(
                       mainAxisSize: MainAxisSize.min,
                       children: [
-                        Text(
-                          '选周',
-                          style: TextStyle(
-                            fontSize: 12,
-                            color: cs.onSurfaceVariant,
+                        _ToolbarSegmentBtn(
+                          tooltip: '上一周',
+                          onTap: viewedWeek > 1
+                              ? () => _goToWeek(provider, viewedWeek - 1)
+                              : null,
+                          child: const Icon(Icons.chevron_left, size: 16),
+                        ),
+                        Container(
+                          width: 0.75,
+                          height: 16,
+                          color: wsColors.subtleBorder,
+                        ),
+                        _ToolbarSegmentBtn(
+                          tooltip: actualTeachingWeek == viewedWeek
+                              ? '当前已是本周'
+                              : '回到当前教学周',
+                          onTap: (actualTeachingWeek != null &&
+                                  actualTeachingWeek != viewedWeek)
+                              ? () => _goToWeek(provider, actualTeachingWeek)
+                              : null,
+                          padding: const EdgeInsets.symmetric(horizontal: 10),
+                          child: Text(
+                            actualTeachingWeek == viewedWeek ? '本周' : '回本周',
+                            style: TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w500,
+                              color: actualTeachingWeek == viewedWeek
+                                  ? cs.onSurfaceVariant
+                                  : cs.primary,
+                            ),
                           ),
                         ),
-                        const SizedBox(width: 2),
-                        Icon(
-                          Icons.keyboard_arrow_down,
-                          size: 15,
-                          color: cs.onSurfaceVariant,
+                        Container(
+                          width: 0.75,
+                          height: 16,
+                          color: wsColors.subtleBorder,
+                        ),
+                        _ToolbarSegmentBtn(
+                          tooltip: '下一周',
+                          onTap: viewedWeek < maxWeekCount
+                              ? () => _goToWeek(provider, viewedWeek + 1)
+                              : null,
+                          child: const Icon(Icons.chevron_right, size: 16),
                         ),
                       ],
                     ),
                   ),
-                ),
-              ],
-              trailing: [
-                _DesktopGhostButton(
-                  icon: Icons.schedule_outlined,
-                  label: '时间表',
-                  onTap: () {
-                    if (widget.onOpenSettingsTab != null) {
-                      widget.onOpenSettingsTab!(DesktopSettingsTab.timetable);
-                    } else {
-                      Navigator.push(
-                        context,
-                        MaterialPageRoute(
-                          builder: (_) => const TimeSettingPage(),
-                        ),
-                      );
-                    }
-                  },
-                ),
-                const SizedBox(width: 2),
-                _DesktopGhostButton(
-                  icon: Icons.document_scanner_outlined,
-                  label: 'AI 识图',
-                  onTap: () {
-                    final settings = context.read<SettingsProvider>();
-                    OcrImportHelper.importFromOcr(context, provider, settings);
-                  },
-                ),
-                const SizedBox(width: 2),
-                _DesktopGhostButton(
-                  icon: Icons.layers_outlined,
-                  label: '学期管理',
-                  onTap: () {
-                    if (widget.onOpenSettingsTab != null) {
-                      widget.onOpenSettingsTab!(DesktopSettingsTab.semesters);
-                    } else {
-                      Navigator.push(
-                        context,
-                        MaterialPageRoute(
-                          builder: (_) => const ScheduleSetManagePage(),
-                        ),
-                      );
-                    }
-                  },
-                ),
-                const SizedBox(width: 6),
-                SizedBox(
-                  height: 28,
-                  child: FilledButton.icon(
-                    onPressed: () => CourseEditBottomSheet.show(context),
-                    style: FilledButton.styleFrom(
-                      padding: const EdgeInsets.symmetric(horizontal: 10),
-                      textStyle: AppTypography.uiStyle(
-                        fontSize: 12,
-                        fontWeight: FontWeight.w500,
-                      ),
-                    ),
-                    icon: const Icon(Icons.add, size: 14),
-                    label: const Text('新建课程'),
-                  ),
-                ),
-                if (canFitInspector) ...[
-                  const SizedBox(width: 2),
-                  IconButton(
-                    tooltip: _showInspector ? '收起右侧边栏' : '展开右侧边栏',
-                    visualDensity: VisualDensity.compact,
-                    iconSize: 17,
-                    color: _showInspector ? cs.primary : cs.onSurfaceVariant,
-                    icon: const Icon(Icons.view_sidebar_outlined),
-                    onPressed: () =>
-                        setState(() => _showInspector = !_showInspector),
-                  ),
                 ],
-              ],
-            ),
+                trailing: [
+                  if (showInlineSecondaryTools) ...[
+                    _DesktopGhostButton(
+                      icon: Icons.schedule_outlined,
+                      label: '时间表',
+                      onTap: () {
+                        if (widget.onOpenSettingsTab != null) {
+                          widget.onOpenSettingsTab!(
+                            DesktopSettingsTab.timetable,
+                          );
+                        } else {
+                          Navigator.push(
+                            context,
+                            MaterialPageRoute(
+                              builder: (_) => const TimeSettingPage(),
+                            ),
+                          );
+                        }
+                      },
+                    ),
+                    const SizedBox(width: 2),
+                    _DesktopGhostButton(
+                      icon: Icons.document_scanner_outlined,
+                      label: 'AI 识图',
+                      onTap: () {
+                        final settings = context.read<SettingsProvider>();
+                        OcrImportHelper.importFromOcr(
+                          context,
+                          provider,
+                          settings,
+                        );
+                      },
+                    ),
+                    const SizedBox(width: 2),
+                    _DesktopGhostButton(
+                      icon: Icons.layers_outlined,
+                      label: '学期管理',
+                      onTap: () {
+                        if (widget.onOpenSettingsTab != null) {
+                          widget.onOpenSettingsTab!(
+                            DesktopSettingsTab.semesters,
+                          );
+                        } else {
+                          Navigator.push(
+                            context,
+                            MaterialPageRoute(
+                              builder: (_) => const ScheduleSetManagePage(),
+                            ),
+                          );
+                        }
+                      },
+                    ),
+                    const SizedBox(width: 2),
+                  ],
+                  PopupMenuButton<String>(
+                    tooltip: '更多课表操作',
+                    iconSize: 18,
+                    icon: const Icon(Icons.more_horiz_rounded),
+                    onSelected: (value) =>
+                        _handleDesktopMenuSelection(value, provider, viewedWeek),
+                    itemBuilder: (_) => [
+                      if (!showInlineSecondaryTools) ...[
+                        const PopupMenuItem(
+                          value: 'time',
+                          child: Text('上课时间表'),
+                        ),
+                        const PopupMenuItem(
+                          value: 'import_ocr',
+                          child: Text('AI 识图导入课表'),
+                        ),
+                        const PopupMenuItem(
+                          value: 'manage_sets',
+                          child: Text('学期管理'),
+                        ),
+                        const PopupMenuDivider(),
+                      ],
+                      const PopupMenuItem(
+                        value: 'week_matrix',
+                        child: Text('全学期周次总览 (5×5)'),
+                      ),
+                      const PopupMenuItem(
+                        value: 'copy_week_text',
+                        child: Text('复制本周课表文本'),
+                      ),
+                      const PopupMenuItem(
+                        value: 'import_wakeup_bin',
+                        child: Text('导入 WakeUp (.bin)'),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(width: 4),
+                  SizedBox(
+                    height: 28,
+                    child: FilledButton.icon(
+                      onPressed: () => CourseEditBottomSheet.show(context),
+                      style: FilledButton.styleFrom(
+                        padding: const EdgeInsets.symmetric(horizontal: 10),
+                        textStyle: AppTypography.uiStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w500,
+                        ),
+                      ),
+                      icon: const Icon(Icons.add, size: 14),
+                      label: const Text('新建课程'),
+                    ),
+                  ),
+                  if (canFitInspector) ...[
+                    const SizedBox(width: 2),
+                    IconButton(
+                      tooltip: _showInspector ? '收起右侧边栏' : '展开右侧边栏',
+                      visualDensity: VisualDensity.compact,
+                      iconSize: 17,
+                      color: _showInspector ? cs.primary : cs.onSurfaceVariant,
+                      icon: const Icon(Icons.view_sidebar_outlined),
+                      onPressed: () =>
+                          setState(() => _showInspector = !_showInspector),
+                    ),
+                  ],
+                ],
+              ),
 
             // 课表主体 + 可折叠右侧 Inspector
             Expanded(
@@ -605,7 +616,7 @@ class _SchedulePageState extends State<SchedulePage> {
     );
   }
 
-  /// Android 手机端：简洁 AppBar + 周次滑条 + 全屏横滑课表
+  /// Android 手机端：简洁 AppBar + 周次滑条 + 全屏横滑课表 + 浮动回本周药丸
   Widget _buildMobileSchedule(
     BuildContext context, {
     required ScheduleProvider provider,
@@ -613,8 +624,11 @@ class _SchedulePageState extends State<SchedulePage> {
     required int? actualTeachingWeek,
     required DateTime viewedMonday,
   }) {
+    final cs = Theme.of(context).colorScheme;
+    final showReturnPill =
+        actualTeachingWeek != null && actualTeachingWeek != viewedWeek;
+
     return Scaffold(
-      key: _scaffoldKey,
       appBar: AppBar(
         centerTitle: false,
         titleSpacing: 16,
@@ -624,40 +638,31 @@ class _SchedulePageState extends State<SchedulePage> {
         ),
         actions: [
           IconButton(
-            icon: Icon(
-              Icons.auto_awesome_outlined,
-              color: Theme.of(context).colorScheme.primary,
+            icon: const Icon(Icons.grid_view_rounded, size: 20),
+            tooltip: '全学期周次总览',
+            onPressed: () => _showWeekMatrixPicker(
+              context,
+              provider,
+              viewedWeek: viewedWeek,
+              actualTeachingWeek: actualTeachingWeek,
             ),
-            tooltip: 'AI 助手',
-            onPressed: widget.onOpenAiAssistant ??
-                () => AiAssistantSheet.show(
-                  context,
-                  onOpenAiSettings: () => Navigator.of(context).push(
-                    MaterialPageRoute(builder: (_) => const SettingsPage()),
-                  ),
-                ),
           ),
           IconButton(
             icon: const Icon(Icons.add),
             tooltip: '添加课程',
             onPressed: () => CourseEditBottomSheet.show(context),
           ),
-          if (actualTeachingWeek != null && actualTeachingWeek != viewedWeek)
-            IconButton(
-              icon: const Icon(Icons.today_outlined),
-              tooltip: '回到当前教学周',
-              onPressed: () => _goToWeek(provider, actualTeachingWeek),
-            ),
           PopupMenuButton<String>(
             tooltip: '更多操作',
-            onSelected: (value) => _handleMenuSelection(value, provider),
+            onSelected: (value) =>
+                _handleMenuSelection(value, provider, viewedWeek),
             itemBuilder: (context) => const [
               PopupMenuItem(
-                value: 'today_courses',
+                value: 'copy_week_text',
                 child: ListTile(
                   contentPadding: EdgeInsets.zero,
-                  leading: Icon(Icons.today_outlined),
-                  title: Text('今日课程'),
+                  leading: Icon(Icons.copy_all_outlined),
+                  title: Text('复制本周课表文本'),
                 ),
               ),
               PopupMenuDivider(),
@@ -706,72 +711,325 @@ class _SchedulePageState extends State<SchedulePage> {
           ),
         ],
       ),
-      endDrawer: Drawer(
-        child: SafeArea(
-          child: Column(
+      body: Stack(
+        children: [
+          Column(
             children: [
-              Container(
-                height: 52,
-                padding: const EdgeInsets.symmetric(horizontal: 16),
-                decoration: BoxDecoration(
-                  border: Border(
-                    bottom: BorderSide(color: Theme.of(context).dividerColor),
+              _WeekSelector(
+                viewedWeek: viewedWeek,
+                actualTeachingWeek: actualTeachingWeek,
+                controller: _weekScrollController,
+                onSelected: (week) => _goToWeek(provider, week),
+              ),
+              Expanded(
+                child: PageView.builder(
+                  controller: _pageController,
+                  itemCount: maxWeekCount,
+                  onPageChanged: (index) {
+                    provider.setWeek(index + 1);
+                    _syncWeekScroll(index + 1);
+                  },
+                  itemBuilder: (context, index) => WeekGrid(
+                    week: index + 1,
+                    onOpenSubject: widget.onOpenSubject,
                   ),
                 ),
-                child: Row(
-                  children: [
-                    const Text(
-                      '今日课程',
-                      style: TextStyle(
-                        fontSize: 16,
-                        fontWeight: FontWeight.w600,
-                      ),
-                    ),
-                    const Spacer(),
-                    IconButton(
-                      icon: const Icon(Icons.close, size: 20),
-                      tooltip: '关闭',
-                      onPressed: () => Navigator.pop(context),
-                    ),
-                  ],
-                ),
               ),
-              const Expanded(child: TodayCourses()),
             ],
           ),
-        ),
-      ),
-      body: Column(
-        children: [
-          _WeekSelector(
-            viewedWeek: viewedWeek,
-            actualTeachingWeek: actualTeachingWeek,
-            controller: _weekScrollController,
-            onSelected: (week) => _goToWeek(provider, week),
-          ),
-          Expanded(
-            child: PageView.builder(
-              controller: _pageController,
-              itemCount: maxWeekCount,
-              onPageChanged: (index) {
-                provider.setWeek(index + 1);
-                _syncWeekScroll(index + 1);
-              },
-              itemBuilder: (context, index) => WeekGrid(week: index + 1),
+          if (showReturnPill)
+            Positioned(
+              left: 0,
+              right: 0,
+              bottom: 18,
+              child: Center(
+                child: Semantics(
+                  button: true,
+                  label: '回到当前第$actualTeachingWeek周',
+                  child: Material(
+                    elevation: 3,
+                    shadowColor: Colors.black.withValues(alpha: 0.16),
+                    color: cs.primary,
+                    borderRadius: BorderRadius.circular(999),
+                    child: InkWell(
+                      borderRadius: BorderRadius.circular(999),
+                      onTap: () => _goToWeek(provider, actualTeachingWeek),
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 16,
+                          vertical: 10,
+                        ),
+                        child: Text(
+                          actualTeachingWeek < viewedWeek
+                              ? '← 回第 $actualTeachingWeek 周'
+                              : '回第 $actualTeachingWeek 周 →',
+                          style: TextStyle(
+                            fontSize: 13,
+                            fontWeight: FontWeight.w600,
+                            color: cs.onPrimary,
+                            fontFeatures: tabularFigureFeatures,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
             ),
-          ),
         ],
       ),
     );
   }
 
+  Future<void> _copyWeekScheduleText(
+    ScheduleProvider provider,
+    int week,
+  ) async {
+    final buf = StringBuffer();
+    final setName = provider.activeSet?.name ?? '简课表';
+    buf.writeln('$setName · 第$week周课表');
+    final slotsByPeriod = {for (final s in provider.timeSlots) s.period: s};
+    var count = 0;
+    for (int day = 1; day <= 7; day++) {
+      final dayCourses = provider.getCoursesForDay(week, day);
+      if (dayCourses.isEmpty) continue;
+      buf.writeln('\n【${weekdayNames[day - 1]}】');
+      for (final c in dayCourses) {
+        count++;
+        final start = slotsByPeriod[c.startPeriod]?.startTime;
+        final end = slotsByPeriod[c.endPeriod]?.endTime;
+        final timePart = (start != null && end != null)
+            ? ' ($start-$end)'
+            : '';
+        final roomPart = c.room.isNotEmpty ? ' @${c.room}' : '';
+        final teacherPart = c.teacher.isNotEmpty ? ' · ${c.teacher}' : '';
+        buf.writeln(
+          '- 第${c.startPeriod}-${c.endPeriod}节$timePart ${c.name}$roomPart$teacherPart',
+        );
+      }
+    }
+    if (count == 0) {
+      AppToast.show(context, '第 $week 周暂无课程可复制');
+      return;
+    }
+    await Clipboard.setData(ClipboardData(text: buf.toString().trim()));
+    if (mounted) {
+      AppToast.show(context, '已复制第 $week 周课表（共 $count 节）');
+    }
+  }
+
+  Future<void> _showWeekMatrixPicker(
+    BuildContext context,
+    ScheduleProvider provider, {
+    required int viewedWeek,
+    required int? actualTeachingWeek,
+  }) async {
+    final cs = Theme.of(context).colorScheme;
+    final wsColors = WorkspaceColors.of(context);
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => Dialog(
+        insetPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 24),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 400),
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(18, 16, 18, 16),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Row(
+                  children: [
+                    Icon(Icons.grid_view_rounded, size: 18, color: cs.primary),
+                    const SizedBox(width: 8),
+                    const Expanded(
+                      child: Text(
+                        '选择教学周（含周课量密度）',
+                        style: TextStyle(
+                          fontSize: 15,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                    ),
+                    if (actualTeachingWeek != null &&
+                        actualTeachingWeek != viewedWeek)
+                      TextButton(
+                        onPressed: () {
+                          Navigator.pop(ctx);
+                          _goToWeek(provider, actualTeachingWeek);
+                        },
+                        child: Text('回第$actualTeachingWeek周'),
+                      ),
+                  ],
+                ),
+                const SizedBox(height: 12),
+                GridView.builder(
+                  shrinkWrap: true,
+                  physics: const NeverScrollableScrollPhysics(),
+                  gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+                    crossAxisCount: 5,
+                    mainAxisSpacing: 8,
+                    crossAxisSpacing: 8,
+                    childAspectRatio: 1.05,
+                  ),
+                  itemCount: maxWeekCount,
+                  itemBuilder: (_, idx) {
+                    final week = idx + 1;
+                    final selected = week == viewedWeek;
+                    final isActual = week == actualTeachingWeek;
+                    var courseCount = 0;
+                    for (final c in provider.courses) {
+                      if (c.isActiveInWeek(week)) courseCount++;
+                    }
+                    final dotCount = courseCount == 0
+                        ? 0
+                        : (courseCount <= 4 ? 1 : (courseCount <= 9 ? 2 : 3));
+                    return Semantics(
+                      button: true,
+                      selected: selected,
+                      label:
+                          '第$week周，共$courseCount节课${isActual ? '，当前教学周' : ''}',
+                      child: Material(
+                        color: selected
+                            ? cs.primary
+                            : (isActual
+                                  ? cs.primary.withValues(alpha: 0.10)
+                                  : wsColors.cardBg),
+                        borderRadius: BorderRadius.circular(8),
+                        child: InkWell(
+                          borderRadius: BorderRadius.circular(8),
+                          onTap: () {
+                            Navigator.pop(ctx);
+                            _goToWeek(provider, week);
+                          },
+                          child: Container(
+                            decoration: BoxDecoration(
+                              borderRadius: BorderRadius.circular(8),
+                              border: Border.all(
+                                color: selected
+                                    ? cs.primary
+                                    : (isActual
+                                          ? cs.primary.withValues(alpha: 0.45)
+                                          : wsColors.subtleBorder),
+                                width: isActual || selected ? 1.2 : 0.75,
+                              ),
+                            ),
+                            child: Column(
+                              mainAxisAlignment: MainAxisAlignment.center,
+                              children: [
+                                Text(
+                                  '$week',
+                                  style: TextStyle(
+                                    fontSize: 14,
+                                    fontWeight: FontWeight.w700,
+                                    color: selected
+                                        ? cs.onPrimary
+                                        : (isActual
+                                              ? cs.primary
+                                              : cs.onSurface),
+                                    fontFeatures: tabularFigureFeatures,
+                                  ),
+                                ),
+                                const SizedBox(height: 3),
+                                Row(
+                                  mainAxisAlignment: MainAxisAlignment.center,
+                                  children: [
+                                    if (dotCount == 0)
+                                      Text(
+                                        '空',
+                                        style: TextStyle(
+                                          fontSize: 9.5,
+                                          color: selected
+                                              ? cs.onPrimary.withValues(
+                                                  alpha: 0.8,
+                                                )
+                                              : cs.onSurfaceVariant,
+                                        ),
+                                      )
+                                    else
+                                      for (int d = 0; d < dotCount; d++)
+                                        Container(
+                                          width: 4,
+                                          height: 4,
+                                          margin: const EdgeInsets.symmetric(
+                                            horizontal: 1.5,
+                                          ),
+                                          decoration: BoxDecoration(
+                                            color: selected
+                                                ? cs.onPrimary
+                                                : cs.primary,
+                                            shape: BoxShape.circle,
+                                          ),
+                                        ),
+                                  ],
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ),
+                    );
+                  },
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Future<void> _handleDesktopMenuSelection(
+    String value,
+    ScheduleProvider provider,
+    int viewedWeek,
+  ) async {
+    switch (value) {
+      case 'week_matrix':
+        await _showWeekMatrixPicker(
+          context,
+          provider,
+          viewedWeek: viewedWeek,
+          actualTeachingWeek: provider.actualTeachingWeek,
+        );
+      case 'copy_week_text':
+        await _copyWeekScheduleText(provider, viewedWeek);
+      case 'import_wakeup_bin':
+        await WakeupBinImportHelper.importFromWakeupBin(context, provider);
+      case 'import_ocr':
+        if (!mounted) return;
+        final settings = context.read<SettingsProvider>();
+        await OcrImportHelper.importFromOcr(context, provider, settings);
+      case 'time':
+        if (widget.onOpenSettingsTab != null) {
+          widget.onOpenSettingsTab!(DesktopSettingsTab.timetable);
+        } else {
+          await Navigator.push(
+            context,
+            MaterialPageRoute(builder: (_) => const TimeSettingPage()),
+          );
+        }
+      case 'manage_sets':
+        if (widget.onOpenSettingsTab != null) {
+          widget.onOpenSettingsTab!(DesktopSettingsTab.semesters);
+        } else {
+          await Navigator.push(
+            context,
+            MaterialPageRoute(builder: (_) => const ScheduleSetManagePage()),
+          );
+        }
+    }
+  }
+
   Future<void> _handleMenuSelection(
     String value,
     ScheduleProvider provider,
+    int viewedWeek,
   ) async {
     switch (value) {
-      case 'today_courses':
-        _scaffoldKey.currentState?.openEndDrawer();
+      case 'copy_week_text':
+        await _copyWeekScheduleText(provider, viewedWeek);
         return;
       case 'import_wakeup_bin':
         await WakeupBinImportHelper.importFromWakeupBin(context, provider);
@@ -821,11 +1079,11 @@ class _SchedulePageState extends State<SchedulePage> {
 
   void _syncWeekScroll(int week) {
     if (!_weekScrollController.hasClients) return;
-    final maxOffset = _weekScrollController.position.maxScrollExtent;
-    final target = ((week - 1) * _weekChipExtent - _weekChipExtent * 2).clamp(
-      0.0,
-      maxOffset,
-    );
+    final pos = _weekScrollController.position;
+    final centerOffset =
+        (week - 1) * _weekChipExtent -
+        (pos.viewportDimension - _weekChipExtent) / 2;
+    final target = centerOffset.clamp(0.0, pos.maxScrollExtent);
     if (MediaQuery.disableAnimationsOf(context)) {
       _weekScrollController.jumpTo(target);
     } else {
@@ -835,6 +1093,26 @@ class _SchedulePageState extends State<SchedulePage> {
         curve: Curves.easeOutCubic,
       );
     }
+  }
+
+  void _syncExternalWeekOrLayoutChange(
+    ScheduleProvider provider,
+    int viewedWeek,
+    bool screenWide,
+  ) {
+    final weekChanged = _lastSyncedWeek != null && _lastSyncedWeek != viewedWeek;
+    final layoutChanged = _lastScreenWide != null && _lastScreenWide != screenWide;
+    _lastSyncedWeek = viewedWeek;
+    _lastScreenWide = screenWide;
+    if (!weekChanged && !layoutChanged) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      if (_pageController.hasClients &&
+          _pageController.page?.round() != viewedWeek - 1) {
+        _pageController.jumpToPage(viewedWeek - 1);
+      }
+      _syncWeekScroll(viewedWeek);
+    });
   }
 
   void _syncPageWithScheduleContext(ScheduleProvider provider) {
@@ -1052,13 +1330,19 @@ class _DesktopScheduleInspector extends StatelessWidget {
                   iconSize: 16,
                   icon: const Icon(Icons.copy_outlined),
                   onPressed: () async {
-                    final copy = c.copyWith(
-                      id: const Uuid().v4(),
-                      name: '${c.name}（副本）',
-                    );
-                    await provider.addCourse(copy);
-                    if (context.mounted) {
-                      AppToast.show(context, '已复制排课「${c.name}」');
+                    try {
+                      final copy = c.copyWith(
+                        id: const Uuid().v4(),
+                        name: '${c.name}（副本）',
+                      );
+                      await provider.addCourse(copy);
+                      if (context.mounted) {
+                        AppToast.show(context, '已复制排课「${c.name}」');
+                      }
+                    } catch (e) {
+                      if (context.mounted) {
+                        AppToast.show(context, '复制失败：$e', isError: true);
+                      }
                     }
                   },
                 ),
@@ -1090,10 +1374,16 @@ class _DesktopScheduleInspector extends StatelessWidget {
                       ),
                     );
                     if (ok == true) {
-                      onClearSelection();
-                      await provider.deleteCourse(c.id);
-                      if (context.mounted) {
-                        AppToast.show(context, '已删除排课「${c.name}」');
+                      try {
+                        await provider.deleteCourse(c.id);
+                        onClearSelection();
+                        if (context.mounted) {
+                          AppToast.show(context, '已删除排课「${c.name}」');
+                        }
+                      } catch (e) {
+                        if (context.mounted) {
+                          AppToast.show(context, '删除失败：$e', isError: true);
+                        }
                       }
                     }
                   },
@@ -1564,7 +1854,7 @@ class _ScheduleTitle extends StatelessWidget {
       child: Semantics(
         button: true,
         label: '当前课表集：$title，点击切换',
-        child: titleContent,
+        child: ExcludeSemantics(child: titleContent),
       ),
     );
   }
@@ -1588,7 +1878,8 @@ class _WeekSelector extends StatelessWidget {
     final cs = Theme.of(context).colorScheme;
     final ws = WorkspaceColors.of(context);
     return Container(
-      height: 44,
+      constraints: const BoxConstraints(minHeight: 48),
+      height: 48,
       decoration: BoxDecoration(
         color: cs.surface,
         border: Border(bottom: BorderSide(color: ws.subtleBorder, width: 0.75)),
@@ -1604,7 +1895,7 @@ class _WeekSelector extends StatelessWidget {
             child: ListView.builder(
               controller: controller,
               scrollDirection: Axis.horizontal,
-              itemExtent: 42.0,
+              itemExtent: 48.0,
               itemCount: maxWeekCount,
               itemBuilder: (context, index) {
                 final week = index + 1;
@@ -1617,43 +1908,47 @@ class _WeekSelector extends StatelessWidget {
                   child: Padding(
                     padding: const EdgeInsets.symmetric(
                       horizontal: 2,
-                      vertical: 5,
+                      vertical: 4,
                     ),
                     child: Material(
                       color: selected ? cs.primary : Colors.transparent,
-                      borderRadius: BorderRadius.circular(6),
+                      borderRadius: BorderRadius.circular(8),
                       child: InkWell(
                         onTap: () => onSelected(week),
-                        borderRadius: BorderRadius.circular(6),
-                        child: SizedBox(
-                          width: 38,
-                          child: Stack(
-                            alignment: Alignment.center,
-                            children: [
-                              Text(
-                                '$week',
-                                style: TextStyle(
-                                  fontSize: 13,
-                                  fontWeight: selected
-                                      ? FontWeight.w700
-                                      : FontWeight.w500,
-                                  color: selected ? cs.onPrimary : cs.onSurface,
-                                  fontFeatures: tabularFigureFeatures,
-                                ),
-                              ),
-                              if (isActual && !selected)
-                                Positioned(
-                                  bottom: 3,
-                                  child: Container(
-                                    width: 4,
-                                    height: 4,
-                                    decoration: BoxDecoration(
-                                      color: cs.primary,
-                                      shape: BoxShape.circle,
-                                    ),
+                        borderRadius: BorderRadius.circular(8),
+                        child: ExcludeSemantics(
+                          child: SizedBox(
+                            width: 44,
+                            child: Stack(
+                              alignment: Alignment.center,
+                              children: [
+                                Text(
+                                  '$week',
+                                  style: TextStyle(
+                                    fontSize: 13.5,
+                                    fontWeight: selected
+                                        ? FontWeight.w700
+                                        : FontWeight.w500,
+                                    color: selected
+                                        ? cs.onPrimary
+                                        : cs.onSurface,
+                                    fontFeatures: tabularFigureFeatures,
                                   ),
                                 ),
-                            ],
+                                if (isActual && !selected)
+                                  Positioned(
+                                    bottom: 4,
+                                    child: Container(
+                                      width: 4,
+                                      height: 4,
+                                      decoration: BoxDecoration(
+                                        color: cs.primary,
+                                        shape: BoxShape.circle,
+                                      ),
+                                    ),
+                                  ),
+                              ],
+                            ),
                           ),
                         ),
                       ),

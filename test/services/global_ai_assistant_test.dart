@@ -1116,7 +1116,7 @@ void main() {
       await tester.pump(const Duration(milliseconds: 300));
     });
 
-    testWidgets('Android phone width (<840px) exposes top AI trigger cleanly', (
+    testWidgets('Android phone width (<840px) exposes AI tab and quick overlay cleanly', (
       tester,
     ) async {
       tester.view.physicalSize = const Size(390, 844);
@@ -1129,8 +1129,13 @@ void main() {
       await tester.pumpWidget(app.widget);
       await tester.pumpAndSettle();
 
-      expect(find.byTooltip('AI 助手'), findsAtLeastNWidgets(1));
-      await tester.tap(find.byTooltip('AI 助手').first);
+      expect(find.byKey(const Key('quick_ai_fab')), findsOneWidget);
+      final aiNavItem = find.descendant(
+        of: find.byType(NavigationBar),
+        matching: find.text('AI'),
+      );
+      expect(aiNavItem, findsOneWidget);
+      await tester.tap(aiNavItem);
       await tester.pumpAndSettle();
       expect(find.text('你好，有什么我能帮你的吗？'), findsOneWidget);
     });

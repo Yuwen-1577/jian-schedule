@@ -77,18 +77,54 @@ abstract final class AppMotion {
     return MediaQuery.disableAnimationsOf(context);
   }
 
-  /// 全平台顺滑页面路由转场主题（桌面端采用 Google Material SharedAxis 水平共享轴过渡）。
+  /// 全平台顺滑页面路由转场主题（桌面端采用尊重「减少动画」的水平共享轴过渡）。
   static const PageTransitionsTheme pageTransitionsTheme = PageTransitionsTheme(
     builders: {
-      TargetPlatform.windows: SharedAxisPageTransitionsBuilder(
-        transitionType: SharedAxisTransitionType.horizontal,
+      TargetPlatform.windows: _ReduceMotionPageTransitionsBuilder(
+        SharedAxisPageTransitionsBuilder(
+          transitionType: SharedAxisTransitionType.horizontal,
+        ),
       ),
-      TargetPlatform.linux: SharedAxisPageTransitionsBuilder(
-        transitionType: SharedAxisTransitionType.horizontal,
+      TargetPlatform.linux: _ReduceMotionPageTransitionsBuilder(
+        SharedAxisPageTransitionsBuilder(
+          transitionType: SharedAxisTransitionType.horizontal,
+        ),
       ),
-      TargetPlatform.macOS: CupertinoPageTransitionsBuilder(),
-      TargetPlatform.iOS: CupertinoPageTransitionsBuilder(),
-      TargetPlatform.android: PredictiveBackPageTransitionsBuilder(),
+      TargetPlatform.macOS: _ReduceMotionPageTransitionsBuilder(
+        CupertinoPageTransitionsBuilder(),
+      ),
+      TargetPlatform.iOS: _ReduceMotionPageTransitionsBuilder(
+        CupertinoPageTransitionsBuilder(),
+      ),
+      TargetPlatform.android: _ReduceMotionPageTransitionsBuilder(
+        PredictiveBackPageTransitionsBuilder(),
+      ),
     },
   );
+}
+
+class _ReduceMotionPageTransitionsBuilder extends PageTransitionsBuilder {
+  const _ReduceMotionPageTransitionsBuilder(this.delegate);
+
+  final PageTransitionsBuilder delegate;
+
+  @override
+  Widget buildTransitions<T>(
+    PageRoute<T> route,
+    BuildContext context,
+    Animation<double> animation,
+    Animation<double> secondaryAnimation,
+    Widget child,
+  ) {
+    if (MediaQuery.disableAnimationsOf(context)) {
+      return child;
+    }
+    return delegate.buildTransitions(
+      route,
+      context,
+      animation,
+      secondaryAnimation,
+      child,
+    );
+  }
 }

@@ -21,6 +21,7 @@ import '../theme/app_theme.dart';
 import '../theme/responsive.dart';
 import '../utils/constants.dart';
 import '../widgets/app_toast.dart';
+import '../widgets/create_subject_dialog.dart';
 import '../widgets/desktop_command_palette.dart';
 import '../widgets/desktop_window_bar.dart';
 import '../widgets/motion_widgets.dart';
@@ -65,6 +66,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   WorkspaceProvider? _boundWorkspace;
   CloudSyncProvider? _boundCloud;
   bool _suppressAutoSyncHook = false;
+  bool? _lastAppliedDarkMode;
 
   AiChatProvider _resolveAiChatProvider(BuildContext context) {
     try {
@@ -309,13 +311,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     }
     if (!mounted) return;
 
-    final hasErrorTail =
-        chat.activeMessages.isNotEmpty && chat.activeMessages.last.hasError;
-    if (chat.isStreaming || hasErrorTail) {
-      await chat.startNewConversation();
-      if (!mounted) return;
-    }
-
+    // 绝不静默中止正在流式生成的 AI 回复或丢弃可重试的对话线程
     if (initialWorkflow != null) {
       chat.setSelectedWorkflow(initialWorkflow);
     }
@@ -385,89 +381,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   }
 
   Future<void> _showQuickCreateSubject(BuildContext context) async {
-    final nameCtrl = TextEditingController();
-    final teacherCtrl = TextEditingController();
-    var selectedColor = presetColors.first;
-
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setDialogState) => AlertDialog(
-          title: const Text('新建课程空间'),
-          content: SizedBox(
-            width: 360,
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                TextField(
-                  controller: nameCtrl,
-                  autofocus: true,
-                  decoration: const InputDecoration(
-                    labelText: '课程名称 *',
-                    hintText: '例如：中国近现代史纲要',
-                  ),
-                ),
-                const SizedBox(height: Gap.md),
-                TextField(
-                  controller: teacherCtrl,
-                  decoration: const InputDecoration(labelText: '授课教师（可选）'),
-                ),
-                const SizedBox(height: Gap.md),
-                Wrap(
-                  spacing: 8,
-                  runSpacing: 8,
-                  children: [
-                    for (final c in presetColors.take(8))
-                      InkWell(
-                        onTap: () => setDialogState(() => selectedColor = c),
-                        customBorder: const CircleBorder(),
-                        child: Container(
-                          width: 24,
-                          height: 24,
-                          decoration: BoxDecoration(
-                            color: intToColor(c),
-                            shape: BoxShape.circle,
-                            border: selectedColor == c
-                                ? Border.all(
-                                    color: Theme.of(ctx).colorScheme.onSurface,
-                                    width: 2,
-                                  )
-                                : null,
-                          ),
-                        ),
-                      ),
-                  ],
-                ),
-              ],
-            ),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(ctx, false),
-              child: const Text('取消'),
-            ),
-            FilledButton(
-              onPressed: () => Navigator.pop(ctx, true),
-              child: const Text('创建'),
-            ),
-          ],
-        ),
-      ),
-    );
-
-    final name = nameCtrl.text.trim();
-    final teacher = teacherCtrl.text.trim();
-    nameCtrl.dispose();
-    teacherCtrl.dispose();
-
-    if (confirmed != true || name.isEmpty || !context.mounted) return;
-    final created = await context.read<WorkspaceProvider>().createSubject(
-      name: name,
-      teacher: teacher,
-      colorValue: selectedColor,
-    );
-    if (context.mounted) {
+    final created = await CreateSubjectDialog.show(context);
+    if (created != null && context.mounted) {
       _openSubjectFromAnywhere(created.id, isDesktop: true);
     }
   }
@@ -490,18 +405,26 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     final ws = context.watch<WorkspaceProvider>();
     final pendingTasks = ws.pendingTaskCount;
     final isDark = Theme.of(context).brightness == Brightness.dark;
-    DesktopWindowService.instance.setDarkMode(isDark);
+    if (_lastAppliedDarkMode != isDark) {
+      _lastAppliedDarkMode = isDark;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) {
+          DesktopWindowService.instance.setDarkMode(isDark);
+        }
+      });
+    }
 
+    // 仅检测祖先是否已注入 AiChatProvider，绝不 listen（否则 AI 每吐一个 token 都会触发整个根壳重绘！）
     var hasAncestorChat = true;
     try {
-      context.watch<AiChatProvider>();
+      Provider.of<AiChatProvider>(context, listen: false);
     } on ProviderNotFoundException {
       hasAncestorChat = false;
     }
 
     final shell = LayoutBuilder(
       builder: (context, constraints) {
-        final wide = isDesktopLayout(constraints.maxWidth);
+        final wide = isDesktopSize(constraints.biggest);
         final mobileIndex = _currentIndex > 3 ? _lastWorkspaceIndex : _currentIndex;
         final activeTabIndex = wide ? _currentIndex : mobileIndex;
         final showQuickAiFab = activeTabIndex < 3;
@@ -526,6 +449,37 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                   () => _openAiAssistant(isDesktop: true),
               const SingleActivator(LogicalKeyboardKey.keyN, control: true):
                   () => CourseEditBottomSheet.show(context),
+              const SingleActivator(
+                LogicalKeyboardKey.bracketLeft,
+                control: true,
+              ): () {
+                if (_currentIndex == 1 && _boundSchedule != null) {
+                  final w = _boundSchedule!.viewedWeek;
+                  if (w > 1) _boundSchedule!.setWeek(w - 1);
+                }
+              },
+              const SingleActivator(
+                LogicalKeyboardKey.bracketRight,
+                control: true,
+              ): () {
+                if (_currentIndex == 1 && _boundSchedule != null) {
+                  final w = _boundSchedule!.viewedWeek;
+                  if (w < maxWeekCount) _boundSchedule!.setWeek(w + 1);
+                }
+              },
+              const SingleActivator(LogicalKeyboardKey.keyT, control: true): () {
+                if (_currentIndex == 1 && _boundSchedule != null) {
+                  final actual = _boundSchedule!.actualTeachingWeek;
+                  if (actual != null) _boundSchedule!.setWeek(actual);
+                }
+              },
+              const SingleActivator(LogicalKeyboardKey.escape): () {
+                if (_showQuickAiOverlay) {
+                  setState(() => _showQuickAiOverlay = false);
+                } else if (_currentIndex == 4) {
+                  _selectDesktopTab(_lastWorkspaceIndex);
+                }
+              },
             },
             child: Focus(
               autofocus: true,
@@ -533,108 +487,127 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                 body: SafeArea(
                   child: Stack(
                     children: [
-                    Row(
-                      children: [
-                        _DesktopSidebar(
-                          currentIndex: _currentIndex,
-                          pendingTaskCount: pendingTasks,
-                          onSelectTab: (index) {
-                            if (index == 2 && _currentIndex == 2) {
-                              ws.selectSubject(null);
-                            }
-                            _selectDesktopTab(index);
-                          },
-                          onSelectSubject: (id) =>
-                              _openSubjectFromAnywhere(id, isDesktop: true),
-                          onCreateSubject: () =>
-                              _showQuickCreateSubject(context),
-                          onOpenCommandPalette: _openCommandPalette,
-                          onOpenSettings: () => _openDesktopSettings(),
-                          onOpenSettingsTab: (tab) => _openDesktopSettings(tab),
-                        ),
-                        VerticalDivider(
-                          width: 1,
-                          color: WorkspaceColors.of(context).subtleBorder,
-                        ),
-                        Expanded(
-                          child: FadeThroughIndexedStack(
-                            index: _currentIndex,
+                      ExcludeFocus(
+                        excluding: showQuickAiFab && _showQuickAiOverlay,
+                        child: ExcludeSemantics(
+                          excluding: showQuickAiFab && _showQuickAiOverlay,
+                          child: Row(
                             children: [
-                              TodayWorkspacePage(
-                                onOpenSubject: (id) =>
+                              _DesktopSidebar(
+                                currentIndex: _currentIndex,
+                                pendingTaskCount: pendingTasks,
+                                onSelectTab: (index) {
+                                  if (index == 2 && _currentIndex == 2) {
+                                    ws.selectSubject(null);
+                                  }
+                                  _selectDesktopTab(index);
+                                },
+                                onSelectSubject: (id) =>
                                     _openSubjectFromAnywhere(
                                       id,
                                       isDesktop: true,
                                     ),
-                                onOpenSchedule: () => _selectDesktopTab(1),
-                                onOpenAiAssistant: () =>
-                                    _openAiAssistant(isDesktop: true),
-                              ),
-                              SchedulePage(
-                                onOpenSubject: (id) =>
-                                    _openSubjectFromAnywhere(
-                                      id,
-                                      isDesktop: true,
-                                    ),
+                                onCreateSubject: () =>
+                                    _showQuickCreateSubject(context),
+                                onOpenCommandPalette: _openCommandPalette,
+                                onOpenSettings: () => _openDesktopSettings(),
                                 onOpenSettingsTab: (tab) =>
                                     _openDesktopSettings(tab),
-                                onOpenAiAssistant: () =>
-                                    _openAiAssistant(isDesktop: true),
                               ),
-                              SubjectsHubPage(
-                                onOpenAiAssistant: () =>
-                                    _openAiAssistant(isDesktop: true),
+                              VerticalDivider(
+                                width: 1,
+                                color: WorkspaceColors.of(context).subtleBorder,
                               ),
-                              AiChatPage(
-                                gatewayOverride: widget.gatewayOverride,
-                                dbOverride: widget.dbOverride,
-                                onOpenAiSettings: () =>
-                                    _openDesktopSettings(DesktopSettingsTab.ai),
-                                onOpenSubject: (id) =>
-                                    _openSubjectFromAnywhere(
-                                      id,
-                                      isDesktop: true,
+                              Expanded(
+                                child: FadeThroughIndexedStack(
+                                  index: _currentIndex,
+                                  children: [
+                                    TodayWorkspacePage(
+                                      onOpenSubject: (id) =>
+                                          _openSubjectFromAnywhere(
+                                            id,
+                                            isDesktop: true,
+                                          ),
+                                      onOpenSchedule: () =>
+                                          _selectDesktopTab(1),
+                                      onOpenAiAssistant: () =>
+                                          _openAiAssistant(isDesktop: true),
                                     ),
-                              ),
-                              DesktopSettingsView(
-                                initialTab: _settingsTab,
-                                onClose: () =>
-                                    _selectDesktopTab(_lastWorkspaceIndex),
+                                    SchedulePage(
+                                      onOpenSubject: (id) =>
+                                          _openSubjectFromAnywhere(
+                                            id,
+                                            isDesktop: true,
+                                          ),
+                                      onOpenSettingsTab: (tab) =>
+                                          _openDesktopSettings(tab),
+                                      onOpenAiAssistant: () =>
+                                          _openAiAssistant(isDesktop: true),
+                                    ),
+                                    SubjectsHubPage(
+                                      onOpenAiAssistant: () =>
+                                          _openAiAssistant(isDesktop: true),
+                                    ),
+                                    AiChatPage(
+                                      gatewayOverride: widget.gatewayOverride,
+                                      dbOverride: widget.dbOverride,
+                                      onOpenAiSettings: () =>
+                                          _openDesktopSettings(
+                                            DesktopSettingsTab.ai,
+                                          ),
+                                      onOpenSubject: (id) =>
+                                          _openSubjectFromAnywhere(
+                                            id,
+                                            isDesktop: true,
+                                          ),
+                                    ),
+                                    DesktopSettingsView(
+                                      initialTab: _settingsTab,
+                                      onClose: () => _selectDesktopTab(
+                                        _lastWorkspaceIndex,
+                                      ),
+                                    ),
+                                  ],
+                                ),
                               ),
                             ],
                           ),
                         ),
-                      ],
-                    ),
-                    if (showQuickAiFab && !_showQuickAiOverlay)
-                      Positioned(
-                        right: 20,
-                        bottom: 20,
-                        child: _QuickAiCornerButton(
-                          onTap: () =>
-                              setState(() => _showQuickAiOverlay = true),
-                        ),
                       ),
-                    Positioned.fill(
-                      child: IgnorePointer(
-                        ignoring: !(showQuickAiFab && _showQuickAiOverlay),
-                        child: ExpressiveOverlayTransition(
-                          visible: showQuickAiFab && _showQuickAiOverlay,
-                          alignment: Alignment.bottomRight,
-                          child: QuickAiCommandOverlay(
-                            key: const ValueKey('desktop_quick_ai_overlay'),
-                            contextLabel: overlayContextLabel,
-                            gatewayOverride: widget.gatewayOverride,
-                            dbOverride: widget.dbOverride,
-                            onClose: () =>
-                                setState(() => _showQuickAiOverlay = false),
-                            onJumpToFullAi: () => _selectDesktopTab(3),
-                            onOpenAiSettings: () =>
-                                _openDesktopSettings(DesktopSettingsTab.ai),
+                      if (showQuickAiFab && !_showQuickAiOverlay)
+                        Positioned(
+                          right: 20,
+                          bottom: 20,
+                          child: _QuickAiCornerButton(
+                            compactMobile: false,
+                            onTap: () =>
+                                setState(() => _showQuickAiOverlay = true),
+                          ),
+                        ),
+                      Positioned.fill(
+                        child: IgnorePointer(
+                          ignoring: !(showQuickAiFab && _showQuickAiOverlay),
+                          child: ExpressiveOverlayTransition(
+                            visible: showQuickAiFab && _showQuickAiOverlay,
+                            alignment: Alignment.bottomRight,
+                            child: QuickAiCommandOverlay(
+                              key: const ValueKey('desktop_quick_ai_overlay'),
+                              contextLabel: overlayContextLabel,
+                              gatewayOverride: widget.gatewayOverride,
+                              dbOverride: widget.dbOverride,
+                              onClose: () =>
+                                  setState(() => _showQuickAiOverlay = false),
+                              onJumpToFullAi: () => _selectDesktopTab(3),
+                              onOpenAiSettings: () =>
+                                  _openDesktopSettings(DesktopSettingsTab.ai),
+                              onOpenSubject: (id) {
+                                setState(() => _showQuickAiOverlay = false);
+                                _openSubjectFromAnywhere(id, isDesktop: true);
+                              },
+                            ),
                           ),
                         ),
                       ),
-                    ),
                     // Windows 全局文件拖放虚线遮罩（松手即切到 AI 助手并导入）
                     ValueListenableBuilder<bool>(
                       valueListenable: DesktopWindowService.instance.isFileDragging,
@@ -699,141 +672,171 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         }
 
         // Android 手机端（或 Windows 窗口拉窄预览手机态时自动补齐 32px 可拖拽标题栏）
-        return Scaffold(
-          body: Column(
-            children: [
-              const CompactWindowsFallbackTitleBar(),
-              Expanded(
-                child: Stack(
-                  children: [
-                    FadeThroughIndexedStack(
-                      index: mobileIndex,
-                      children: [
-                        TodayWorkspacePage(
-                          onOpenSubject: (id) =>
-                              _openSubjectFromAnywhere(id, isDesktop: false),
-                          onOpenSchedule: () => setState(() {
-                            _showQuickAiOverlay = false;
-                            _lastWorkspaceIndex = 1;
-                            _currentIndex = 1;
-                          }),
-                          onOpenAiAssistant: () =>
-                              _openAiAssistant(isDesktop: false),
-                        ),
-                        SchedulePage(
-                          onOpenSubject: (id) =>
-                              _openSubjectFromAnywhere(id, isDesktop: false),
-                          onOpenAiAssistant: () =>
-                              _openAiAssistant(isDesktop: false),
-                        ),
-                        SubjectsHubPage(
-                          onOpenAiAssistant: () =>
-                              _openAiAssistant(isDesktop: false),
-                        ),
-                        AiChatPage(
-                          gatewayOverride: widget.gatewayOverride,
-                          dbOverride: widget.dbOverride,
-                          onOpenAiSettings: () => Navigator.of(context).push(
-                            MaterialPageRoute(
-                              builder: (_) => const SettingsPage(
-                                initialTab: DesktopSettingsTab.ai,
+        return PopScope(
+          canPop: !(showQuickAiFab && _showQuickAiOverlay),
+          onPopInvokedWithResult: (didPop, _) {
+            if (!didPop && _showQuickAiOverlay) {
+              setState(() => _showQuickAiOverlay = false);
+            }
+          },
+          child: Scaffold(
+            body: Column(
+              children: [
+                const CompactWindowsFallbackTitleBar(),
+                Expanded(
+                  child: Stack(
+                    children: [
+                      ExcludeFocus(
+                        excluding: showQuickAiFab && _showQuickAiOverlay,
+                        child: ExcludeSemantics(
+                          excluding: showQuickAiFab && _showQuickAiOverlay,
+                          child: FadeThroughIndexedStack(
+                            index: mobileIndex,
+                            children: [
+                              TodayWorkspacePage(
+                                onOpenSubject: (id) =>
+                                    _openSubjectFromAnywhere(
+                                      id,
+                                      isDesktop: false,
+                                    ),
+                                onOpenSchedule: () => setState(() {
+                                  _showQuickAiOverlay = false;
+                                  _lastWorkspaceIndex = 1;
+                                  _currentIndex = 1;
+                                }),
+                                onOpenAiAssistant: () =>
+                                    _openAiAssistant(isDesktop: false),
                               ),
-                            ),
-                          ),
-                          onOpenSubject: (id) =>
-                              _openSubjectFromAnywhere(id, isDesktop: false),
-                        ),
-                      ],
-                    ),
-                    if (showQuickAiFab && !_showQuickAiOverlay)
-                      Positioned(
-                        right: 14,
-                        bottom: 14,
-                        child: _QuickAiCornerButton(
-                          onTap: () =>
-                              setState(() => _showQuickAiOverlay = true),
-                        ),
-                      ),
-                    Positioned.fill(
-                      child: IgnorePointer(
-                        ignoring: !(showQuickAiFab && _showQuickAiOverlay),
-                        child: ExpressiveOverlayTransition(
-                          visible: showQuickAiFab && _showQuickAiOverlay,
-                          alignment: Alignment.bottomRight,
-                          child: QuickAiCommandOverlay(
-                            key: const ValueKey('mobile_quick_ai_overlay'),
-                            contextLabel: overlayContextLabel,
-                            gatewayOverride: widget.gatewayOverride,
-                            dbOverride: widget.dbOverride,
-                            onClose: () =>
-                                setState(() => _showQuickAiOverlay = false),
-                            onJumpToFullAi: () => setState(() {
-                              _showQuickAiOverlay = false;
-                              _lastWorkspaceIndex = 3;
-                              _currentIndex = 3;
-                            }),
-                            onOpenAiSettings: () => Navigator.of(context).push(
-                              MaterialPageRoute(
-                                builder: (_) => const SettingsPage(
-                                  initialTab: DesktopSettingsTab.ai,
-                                ),
+                              SchedulePage(
+                                onOpenSubject: (id) =>
+                                    _openSubjectFromAnywhere(
+                                      id,
+                                      isDesktop: false,
+                                    ),
+                                onOpenAiAssistant: () =>
+                                    _openAiAssistant(isDesktop: false),
                               ),
-                            ),
+                              SubjectsHubPage(
+                                onOpenAiAssistant: () =>
+                                    _openAiAssistant(isDesktop: false),
+                              ),
+                              AiChatPage(
+                                gatewayOverride: widget.gatewayOverride,
+                                dbOverride: widget.dbOverride,
+                                onOpenAiSettings: () =>
+                                    Navigator.of(context).push(
+                                      MaterialPageRoute(
+                                        builder: (_) => const SettingsPage(
+                                          initialTab: DesktopSettingsTab.ai,
+                                        ),
+                                      ),
+                                    ),
+                                onOpenSubject: (id) =>
+                                    _openSubjectFromAnywhere(
+                                      id,
+                                      isDesktop: false,
+                                    ),
+                              ),
+                            ],
                           ),
                         ),
                       ),
-                    ),
-                  ],
-                ),
-              ),
-            ],
-          ),
-          bottomNavigationBar: DecoratedBox(
-            decoration: BoxDecoration(
-              border: Border(
-                top: BorderSide(
-                  color: WorkspaceColors.of(context).subtleBorder,
-                  width: 0.75,
-                ),
-              ),
-            ),
-            child: NavigationBar(
-              selectedIndex: mobileIndex,
-              onDestinationSelected: (index) => setState(() {
-                _showQuickAiOverlay = false;
-                _lastWorkspaceIndex = index;
-                _currentIndex = index;
-              }),
-              destinations: [
-                NavigationDestination(
-                  icon: Badge(
-                    isLabelVisible: pendingTasks > 0,
-                    label: Text('$pendingTasks'),
-                    child: const Icon(Icons.wb_sunny_outlined),
+                      if (showQuickAiFab && !_showQuickAiOverlay)
+                        Positioned(
+                          right: 14,
+                          bottom: 14,
+                          child: _QuickAiCornerButton(
+                            compactMobile: true,
+                            onTap: () =>
+                                setState(() => _showQuickAiOverlay = true),
+                          ),
+                        ),
+                      Positioned.fill(
+                        child: IgnorePointer(
+                          ignoring: !(showQuickAiFab && _showQuickAiOverlay),
+                          child: ExpressiveOverlayTransition(
+                            visible: showQuickAiFab && _showQuickAiOverlay,
+                            alignment: Alignment.bottomRight,
+                            child: QuickAiCommandOverlay(
+                              key: const ValueKey('mobile_quick_ai_overlay'),
+                              contextLabel: overlayContextLabel,
+                              gatewayOverride: widget.gatewayOverride,
+                              dbOverride: widget.dbOverride,
+                              onClose: () =>
+                                  setState(() => _showQuickAiOverlay = false),
+                              onJumpToFullAi: () => setState(() {
+                                _showQuickAiOverlay = false;
+                                _lastWorkspaceIndex = 3;
+                                _currentIndex = 3;
+                              }),
+                              onOpenAiSettings: () =>
+                                  Navigator.of(context).push(
+                                    MaterialPageRoute(
+                                      builder: (_) => const SettingsPage(
+                                        initialTab: DesktopSettingsTab.ai,
+                                      ),
+                                    ),
+                                  ),
+                              onOpenSubject: (id) {
+                                setState(() => _showQuickAiOverlay = false);
+                                _openSubjectFromAnywhere(id, isDesktop: false);
+                              },
+                            ),
+                          ),
+                        ),
+                      ),
+                    ],
                   ),
-                  selectedIcon: Badge(
-                    isLabelVisible: pendingTasks > 0,
-                    label: Text('$pendingTasks'),
-                    child: const Icon(Icons.wb_sunny),
-                  ),
-                  label: '今日',
-                ),
-                const NavigationDestination(
-                  icon: Icon(Icons.calendar_view_week_outlined),
-                  selectedIcon: Icon(Icons.calendar_view_week),
-                  label: '课表',
-                ),
-                const NavigationDestination(
-                  icon: Icon(Icons.auto_stories_outlined),
-                  selectedIcon: Icon(Icons.auto_stories),
-                  label: '课程',
-                ),
-                const NavigationDestination(
-                  icon: Icon(Icons.auto_awesome_outlined),
-                  selectedIcon: Icon(Icons.auto_awesome),
-                  label: 'AI',
                 ),
               ],
+            ),
+            bottomNavigationBar: DecoratedBox(
+              decoration: BoxDecoration(
+                border: Border(
+                  top: BorderSide(
+                    color: WorkspaceColors.of(context).subtleBorder,
+                    width: 0.75,
+                  ),
+                ),
+              ),
+              child: NavigationBar(
+                selectedIndex: mobileIndex,
+                onDestinationSelected: (index) => setState(() {
+                  _showQuickAiOverlay = false;
+                  _lastWorkspaceIndex = index;
+                  _currentIndex = index;
+                }),
+                destinations: [
+                  NavigationDestination(
+                    icon: Badge(
+                      isLabelVisible: pendingTasks > 0,
+                      label: Text('$pendingTasks'),
+                      child: const Icon(Icons.wb_sunny_outlined),
+                    ),
+                    selectedIcon: Badge(
+                      isLabelVisible: pendingTasks > 0,
+                      label: Text('$pendingTasks'),
+                      child: const Icon(Icons.wb_sunny),
+                    ),
+                    label: '今日',
+                  ),
+                  const NavigationDestination(
+                    icon: Icon(Icons.calendar_view_week_outlined),
+                    selectedIcon: Icon(Icons.calendar_view_week),
+                    label: '课表',
+                  ),
+                  const NavigationDestination(
+                    icon: Icon(Icons.auto_stories_outlined),
+                    selectedIcon: Icon(Icons.auto_stories),
+                    label: '课程',
+                  ),
+                  const NavigationDestination(
+                    icon: Icon(Icons.auto_awesome_outlined),
+                    selectedIcon: Icon(Icons.auto_awesome),
+                    label: 'AI',
+                  ),
+                ],
+              ),
             ),
           ),
         );
@@ -856,9 +859,13 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
 }
 
 class _QuickAiCornerButton extends StatelessWidget {
-  const _QuickAiCornerButton({required this.onTap});
+  const _QuickAiCornerButton({
+    required this.onTap,
+    this.compactMobile = false,
+  });
 
   final VoidCallback onTap;
+  final bool compactMobile;
 
   @override
   Widget build(BuildContext context) {
@@ -867,41 +874,55 @@ class _QuickAiCornerButton extends StatelessWidget {
     return SpringTapScale(
       pressedScale: 0.94,
       hoverScale: 1.03,
-      child: Tooltip(
-        message: '快捷 AI 指令',
-        child: Material(
-          key: const Key('quick_ai_fab'),
-          color: wsColors.cardBg,
-          elevation: 3,
-          shadowColor: Colors.black.withValues(alpha: 0.16),
-          borderRadius: BorderRadius.circular(999),
-          child: InkWell(
-            onTap: onTap,
+      child: Semantics(
+        button: true,
+        label: '打开快捷 AI 助手',
+        child: Tooltip(
+          message: '快捷 AI 指令',
+          child: Material(
+            key: const Key('quick_ai_fab'),
+            color: wsColors.cardBg,
+            elevation: 3,
+            shadowColor: Colors.black.withValues(alpha: 0.16),
             borderRadius: BorderRadius.circular(999),
-            child: Container(
-              height: 40,
-              padding: const EdgeInsets.symmetric(horizontal: 13),
-              decoration: BoxDecoration(
-                borderRadius: BorderRadius.circular(999),
-                border: Border.all(
-                  color: cs.primary.withValues(alpha: 0.35),
-                  width: 0.85,
+            child: InkWell(
+              onTap: onTap,
+              borderRadius: BorderRadius.circular(999),
+              child: ConstrainedBox(
+                constraints: BoxConstraints(
+                  minWidth: compactMobile ? 56 : 52,
+                  minHeight: compactMobile ? 48 : 40,
                 ),
-              ),
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Icon(Icons.auto_awesome, size: 17, color: cs.primary),
-                  const SizedBox(width: 6),
-                  Text(
-                    'AI',
-                    style: AppTypography.uiStyle(
-                      fontSize: 12.5,
-                      fontWeight: FontWeight.w700,
-                      color: cs.primary,
+                child: Container(
+                  padding: EdgeInsets.symmetric(
+                    horizontal: compactMobile ? 16 : 13,
+                    vertical: compactMobile ? 10 : 8,
+                  ),
+                  decoration: BoxDecoration(
+                    borderRadius: BorderRadius.circular(999),
+                    border: Border.all(
+                      color: cs.primary.withValues(alpha: 0.35),
+                      width: 0.85,
                     ),
                   ),
-                ],
+                  child: ExcludeSemantics(
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(Icons.auto_awesome, size: 17, color: cs.primary),
+                        const SizedBox(width: 6),
+                        Text(
+                          'AI',
+                          style: AppTypography.uiStyle(
+                            fontSize: 12.5,
+                            fontWeight: FontWeight.w700,
+                            color: cs.primary,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
               ),
             ),
           ),
@@ -1056,54 +1077,124 @@ class _DesktopSidebar extends StatelessWidget {
             ],
           ),
 
-          // 快捷搜索 / 命令面板触发条（Linear / Claude Desktop 风格）
-          Padding(
-            padding: const EdgeInsets.fromLTRB(8, 2, 8, 6),
-            child: Material(
-              color: cs.onSurface.withValues(alpha: 0.04),
-              borderRadius: BorderRadius.circular(6),
-              child: InkWell(
-                borderRadius: BorderRadius.circular(6),
-                onTap: onOpenCommandPalette,
-                child: Container(
-                  height: 30,
-                  padding: const EdgeInsets.symmetric(horizontal: 8),
-                  decoration: BoxDecoration(
-                    borderRadius: BorderRadius.circular(6),
-                    border: Border.all(
-                      color: wsColors.subtleBorder.withValues(alpha: 0.85),
-                      width: 0.75,
-                    ),
-                  ),
-                  child: Row(
+          // 学期进度细轨（一目了然掌握当前学期进度）
+          if (teachingWeek != null) ...[
+            Builder(
+              builder: (_) {
+                final maxCourseWeek = schedule.courses.fold<int>(
+                  16,
+                  (prev, c) {
+                    if (c.activeWeeks.isEmpty) return prev;
+                    final m = c.activeWeeks.reduce((a, b) => a > b ? a : b);
+                    return m > prev ? m : prev;
+                  },
+                );
+                final totalWeeks = maxCourseWeek.clamp(16, maxWeekCount);
+                final progress = (teachingWeek / totalWeeks).clamp(0.0, 1.0);
+                final pct = (progress * 100).round();
+                return Padding(
+                  padding: const EdgeInsets.fromLTRB(12, 0, 12, 6),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
-                      Icon(
-                        Icons.search,
-                        size: 14,
-                        color: cs.onSurfaceVariant.withValues(alpha: 0.8),
-                      ),
-                      const SizedBox(width: 6),
-                      Expanded(
-                        child: Text(
-                          '搜索或跳转…',
-                          style: TextStyle(
-                            fontSize: 12,
-                            color: cs.onSurfaceVariant.withValues(alpha: 0.85),
+                      Row(
+                        children: [
+                          Text(
+                            '第 $teachingWeek / $totalWeeks 周',
+                            style: TextStyle(
+                              fontSize: 10.5,
+                              fontWeight: FontWeight.w500,
+                              color: cs.onSurfaceVariant,
+                              fontFeatures: tabularFigureFeatures,
+                            ),
                           ),
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                        ),
+                          const Spacer(),
+                          Text(
+                            '$pct%',
+                            style: TextStyle(
+                              fontSize: 10.5,
+                              fontWeight: FontWeight.w600,
+                              color: cs.primary,
+                              fontFeatures: tabularFigureFeatures,
+                            ),
+                          ),
+                        ],
                       ),
-                      Text(
-                        'Ctrl K',
-                        style: TextStyle(
-                          fontSize: 10,
-                          fontWeight: FontWeight.w600,
-                          color: cs.onSurfaceVariant.withValues(alpha: 0.65),
-                          fontFeatures: tabularFigureFeatures,
+                      const SizedBox(height: 3),
+                      ClipRRect(
+                        borderRadius: BorderRadius.circular(99),
+                        child: LinearProgressIndicator(
+                          value: progress,
+                          minHeight: 3,
+                          backgroundColor: cs.onSurface.withValues(alpha: 0.08),
+                          valueColor: AlwaysStoppedAnimation<Color>(cs.primary),
+                          semanticsLabel: '学期进度',
                         ),
                       ),
                     ],
+                  ),
+                );
+              },
+            ),
+          ],
+
+          // 快捷搜索 / 命令面板触发条（Linear / Claude Desktop 风格）
+          Padding(
+            padding: const EdgeInsets.fromLTRB(8, 2, 8, 6),
+            child: Semantics(
+              button: true,
+              label: '搜索或跳转命令面板',
+              child: Material(
+                color: cs.onSurface.withValues(alpha: 0.04),
+                borderRadius: BorderRadius.circular(6),
+                child: InkWell(
+                  borderRadius: BorderRadius.circular(6),
+                  onTap: onOpenCommandPalette,
+                  child: ConstrainedBox(
+                    constraints: const BoxConstraints(minHeight: 30),
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 8,
+                        vertical: 5,
+                      ),
+                      decoration: BoxDecoration(
+                        borderRadius: BorderRadius.circular(6),
+                        border: Border.all(
+                          color: wsColors.subtleBorder.withValues(alpha: 0.85),
+                          width: 0.75,
+                        ),
+                      ),
+                      child: Row(
+                        children: [
+                          Icon(
+                            Icons.search,
+                            size: 14,
+                            color: cs.onSurfaceVariant,
+                          ),
+                          const SizedBox(width: 6),
+                          Expanded(
+                            child: Text(
+                              '搜索或跳转…',
+                              style: TextStyle(
+                                fontSize: 12,
+                                color: cs.onSurfaceVariant,
+                              ),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ),
+                          Text(
+                            'Ctrl K',
+                            style: TextStyle(
+                              fontSize: 10,
+                              fontWeight: FontWeight.w600,
+                              color: cs.onSurfaceVariant,
+                              fontFeatures: tabularFigureFeatures,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
                   ),
                 ),
               ),
@@ -1162,7 +1253,7 @@ class _DesktopSidebar extends StatelessWidget {
 
           // 课程区标题 + 行内「+」新建按钮
           Padding(
-            padding: const EdgeInsets.fromLTRB(14, 0, 8, 4),
+            padding: const EdgeInsets.fromLTRB(14, 0, 6, 4),
             child: Row(
               children: [
                 Text(
@@ -1170,22 +1261,25 @@ class _DesktopSidebar extends StatelessWidget {
                   style: TextStyle(
                     fontSize: 11,
                     fontWeight: FontWeight.w600,
-                    color: cs.onSurfaceVariant.withValues(alpha: 0.85),
+                    color: cs.onSurfaceVariant,
                     letterSpacing: 0.2,
                   ),
                 ),
                 const Spacer(),
-                Tooltip(
-                  message: '新建课程空间',
-                  child: InkWell(
-                    onTap: onCreateSubject,
-                    borderRadius: BorderRadius.circular(4),
-                    child: Padding(
-                      padding: const EdgeInsets.all(3),
-                      child: Icon(
-                        Icons.add,
-                        size: 15,
-                        color: cs.onSurfaceVariant,
+                Semantics(
+                  button: true,
+                  label: '新建课程空间',
+                  child: Tooltip(
+                    message: '新建课程空间',
+                    child: InkWell(
+                      onTap: onCreateSubject,
+                      borderRadius: BorderRadius.circular(6),
+                      child: const SizedBox(
+                        width: 28,
+                        height: 28,
+                        child: Center(
+                          child: Icon(Icons.add, size: 15),
+                        ),
                       ),
                     ),
                   ),
@@ -1206,7 +1300,7 @@ class _DesktopSidebar extends StatelessWidget {
                       '暂无课程，可导入 .bin 或点 + 新建',
                       style: TextStyle(
                         fontSize: 12,
-                        color: cs.onSurfaceVariant.withValues(alpha: 0.75),
+                        color: cs.onSurfaceVariant,
                       ),
                     ),
                   )
@@ -1220,64 +1314,79 @@ class _DesktopSidebar extends StatelessWidget {
                           workspace.selectedSubjectId == item.subject.id;
                       return Padding(
                         padding: const EdgeInsets.only(bottom: 1),
-                        child: Material(
-                          color: active
-                              ? cs.onSurface.withValues(alpha: 0.07)
-                              : Colors.transparent,
-                          borderRadius: BorderRadius.circular(6),
-                          child: InkWell(
+                        child: Semantics(
+                          button: true,
+                          selected: active,
+                          label: item.pendingTaskCount > 0
+                              ? '${item.subject.name}，${item.pendingTaskCount} 项待办'
+                              : item.subject.name,
+                          child: Material(
+                            color: active
+                                ? cs.onSurface.withValues(alpha: 0.07)
+                                : Colors.transparent,
                             borderRadius: BorderRadius.circular(6),
-                            onTap: () => onSelectSubject(item.subject.id),
-                            child: SizedBox(
-                              height: 30,
-                              child: Padding(
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 8,
+                            child: InkWell(
+                              borderRadius: BorderRadius.circular(6),
+                              onTap: () => onSelectSubject(item.subject.id),
+                              child: ConstrainedBox(
+                                constraints: const BoxConstraints(
+                                  minHeight: 30,
                                 ),
-                                child: Row(
-                                  children: [
-                                    Container(
-                                      width: 7,
-                                      height: 7,
-                                      decoration: BoxDecoration(
-                                        color: _sidebarDotColor(
-                                          intToColor(item.subject.colorValue),
-                                          Theme.of(context).brightness ==
-                                              Brightness.dark,
+                                child: Padding(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 8,
+                                    vertical: 5,
+                                  ),
+                                  child: ExcludeSemantics(
+                                    child: Row(
+                                      children: [
+                                        Container(
+                                          width: 7,
+                                          height: 7,
+                                          decoration: BoxDecoration(
+                                            color: _sidebarDotColor(
+                                              intToColor(
+                                                item.subject.colorValue,
+                                              ),
+                                              Theme.of(context).brightness ==
+                                                  Brightness.dark,
+                                            ),
+                                            shape: BoxShape.circle,
+                                          ),
                                         ),
-                                        shape: BoxShape.circle,
-                                      ),
+                                        const SizedBox(width: 8),
+                                        Expanded(
+                                          child: Text(
+                                            item.subject.name,
+                                            style: TextStyle(
+                                              fontSize: 13,
+                                              fontWeight: active
+                                                  ? FontWeight.w600
+                                                  : FontWeight.w400,
+                                              color: active
+                                                  ? cs.onSurface
+                                                  : cs.onSurface.withValues(
+                                                      alpha: 0.90,
+                                                    ),
+                                            ),
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                          ),
+                                        ),
+                                        if (item.pendingTaskCount > 0)
+                                          Text(
+                                            '${item.pendingTaskCount}',
+                                            style: TextStyle(
+                                              fontSize: 11,
+                                              fontWeight: FontWeight.w600,
+                                              color: wsColors.urgent,
+                                              fontFeatures:
+                                                  tabularFigureFeatures,
+                                            ),
+                                          ),
+                                      ],
                                     ),
-                                    const SizedBox(width: 8),
-                                    Expanded(
-                                      child: Text(
-                                        item.subject.name,
-                                        style: TextStyle(
-                                          fontSize: 13,
-                                          fontWeight: active
-                                              ? FontWeight.w600
-                                              : FontWeight.w400,
-                                          color: active
-                                              ? cs.onSurface
-                                              : cs.onSurface.withValues(
-                                                  alpha: 0.86,
-                                                ),
-                                        ),
-                                        maxLines: 1,
-                                        overflow: TextOverflow.ellipsis,
-                                      ),
-                                    ),
-                                    if (item.pendingTaskCount > 0)
-                                      Text(
-                                        '${item.pendingTaskCount}',
-                                        style: TextStyle(
-                                          fontSize: 11,
-                                          fontWeight: FontWeight.w600,
-                                          color: wsColors.urgent,
-                                          fontFeatures: tabularFigureFeatures,
-                                        ),
-                                      ),
-                                  ],
+                                  ),
                                 ),
                               ),
                             ),
@@ -1405,7 +1514,7 @@ class _SidebarSyncCapsule extends StatelessWidget {
                     '本地模式 · 登录云同步',
                     style: TextStyle(
                       fontSize: 11,
-                      color: cs.onSurfaceVariant.withValues(alpha: 0.85),
+                      color: cs.onSurfaceVariant,
                     ),
                     overflow: TextOverflow.ellipsis,
                   ),
@@ -1424,6 +1533,7 @@ class _SidebarSyncCapsule extends StatelessWidget {
 
     final status = cloud!.status;
     final hasConflicts = cloud!.hasConflicts;
+    final sessionExpired = cloud!.isSessionExpired;
     final dotColor = switch (status) {
       CloudSyncStatus.syncing => cs.primary,
       CloudSyncStatus.error => ws.urgent,
@@ -1431,92 +1541,108 @@ class _SidebarSyncCapsule extends StatelessWidget {
       CloudSyncStatus.synced => ws.done,
       _ => ws.done.withValues(alpha: 0.7),
     };
-    final subtitle = switch (status) {
-      CloudSyncStatus.syncing => '同步中…',
-      CloudSyncStatus.error => '同步失败 · 点击重试',
-      _ when hasConflicts => '发现 ${cloud!.conflictCount} 条冲突 · 点击查看',
-      _ =>
-        cloud!.pendingDirtyCount > 0
-            ? '待同步 ${cloud!.pendingDirtyCount} 条'
-            : '云端已同步',
-    };
+    final subtitle = sessionExpired
+        ? '凭证已过期 · 点击重新登录'
+        : switch (status) {
+            CloudSyncStatus.syncing => '同步中…',
+            CloudSyncStatus.error => '同步失败 · 点击重试',
+            _ when hasConflicts => '发现 ${cloud!.conflictCount} 条冲突 · 点击查看',
+            _ =>
+              cloud!.pendingDirtyCount > 0
+                  ? '待同步 ${cloud!.pendingDirtyCount} 条'
+                  : '云端已同步',
+          };
 
-    return Material(
-      color: cs.onSurface.withValues(alpha: 0.04),
-      borderRadius: BorderRadius.circular(6),
-      child: InkWell(
+    return Semantics(
+      button: true,
+      label: '${cloud!.session?.email ?? '已登录'}，$subtitle',
+      child: Material(
+        color: cs.onSurface.withValues(alpha: 0.04),
         borderRadius: BorderRadius.circular(6),
-        onTap: onTapAccount,
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(8, 5, 4, 5),
-          child: Row(
-            children: [
-              Container(
-                width: 6,
-                height: 6,
-                decoration: BoxDecoration(
-                  color: dotColor,
-                  shape: BoxShape.circle,
-                ),
-              ),
-              const SizedBox(width: 7),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      cloud!.session?.email ?? '已登录',
-                      style: TextStyle(
-                        fontSize: 11,
-                        fontWeight: FontWeight.w600,
-                        color: cs.onSurface.withValues(alpha: 0.88),
-                      ),
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                    Text(
-                      subtitle,
-                      style: TextStyle(
-                        fontSize: 10,
-                        color: status == CloudSyncStatus.error
-                            ? ws.urgent
-                            : hasConflicts
-                            ? ws.exam
-                            : cs.onSurfaceVariant,
-                      ),
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                  ],
-                ),
-              ),
-              Tooltip(
-                message: '立即同步',
-                child: InkWell(
-                  borderRadius: BorderRadius.circular(4),
-                  onTap: status == CloudSyncStatus.syncing
-                      ? null
-                      : onTapSyncNow,
-                  child: Padding(
-                    padding: const EdgeInsets.all(4),
-                    child: status == CloudSyncStatus.syncing
-                        ? SizedBox(
-                            width: 12,
-                            height: 12,
-                            child: CircularProgressIndicator(
-                              strokeWidth: 1.6,
-                              color: cs.primary,
-                            ),
-                          )
-                        : Icon(
-                            Icons.sync_rounded,
-                            size: 14,
-                            color: cs.onSurfaceVariant,
-                          ),
+        child: InkWell(
+          borderRadius: BorderRadius.circular(6),
+          onTap: sessionExpired
+              ? onTapLogin
+              : (status == CloudSyncStatus.error ? onTapSyncNow : onTapAccount),
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(8, 5, 4, 5),
+            child: Row(
+              children: [
+                Container(
+                  width: 6,
+                  height: 6,
+                  decoration: BoxDecoration(
+                    color: dotColor,
+                    shape: BoxShape.circle,
                   ),
                 ),
-              ),
-            ],
+                const SizedBox(width: 7),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        cloud!.session?.email ?? '已登录',
+                        style: TextStyle(
+                          fontSize: 11,
+                          fontWeight: FontWeight.w600,
+                          color: cs.onSurface,
+                        ),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                      Text(
+                        subtitle,
+                        style: TextStyle(
+                          fontSize: 10.5,
+                          color: (status == CloudSyncStatus.error ||
+                                  sessionExpired)
+                              ? ws.urgent
+                              : hasConflicts
+                              ? ws.exam
+                              : cs.onSurfaceVariant,
+                        ),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ],
+                  ),
+                ),
+                Semantics(
+                  button: true,
+                  label: '立即同步',
+                  child: Tooltip(
+                    message: '立即同步',
+                    child: InkWell(
+                      borderRadius: BorderRadius.circular(6),
+                      onTap: status == CloudSyncStatus.syncing
+                          ? null
+                          : (sessionExpired ? onTapLogin : onTapSyncNow),
+                      child: SizedBox(
+                        width: 28,
+                        height: 28,
+                        child: Center(
+                          child: status == CloudSyncStatus.syncing
+                              ? SizedBox(
+                                  width: 13,
+                                  height: 13,
+                                  child: CircularProgressIndicator(
+                                    strokeWidth: 1.6,
+                                    color: cs.primary,
+                                  ),
+                                )
+                              : Icon(
+                                  Icons.sync_rounded,
+                                  size: 15,
+                                  color: cs.onSurfaceVariant,
+                                ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ),
           ),
         ),
       ),
@@ -1558,76 +1684,88 @@ class _SidebarNavItem extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
-    return SpringTapScale(
-      pressedScale: 0.984,
-      child: AnimatedContainer(
-        duration: AppMotion.duration(context, AppMotion.fastEffectsDuration),
-        curve: AppMotion.fastEffectsCurve,
-        decoration: BoxDecoration(
-          color: selected
-              ? cs.onSurface.withValues(alpha: 0.08)
-              : Colors.transparent,
-          borderRadius: BorderRadius.circular(7),
-        ),
-        child: Material(
-          color: Colors.transparent,
-          borderRadius: BorderRadius.circular(7),
-          child: InkWell(
-            onTap: onTap,
+    return Semantics(
+      button: true,
+      selected: selected,
+      label: badge != null ? '$label，$badge' : label,
+      child: SpringTapScale(
+        pressedScale: 0.984,
+        child: AnimatedContainer(
+          duration: AppMotion.duration(context, AppMotion.fastEffectsDuration),
+          curve: AppMotion.fastEffectsCurve,
+          decoration: BoxDecoration(
+            color: selected
+                ? cs.onSurface.withValues(alpha: 0.08)
+                : Colors.transparent,
             borderRadius: BorderRadius.circular(7),
-            child: SizedBox(
-              height: 31,
-              child: Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 8),
-                child: Row(
-                  children: [
-                    AnimatedContainer(
-                      duration: AppMotion.duration(
-                        context,
-                        AppMotion.fastEffectsDuration,
-                      ),
-                      curve: AppMotion.spatialEnterCurve,
-                      width: selected ? 2.5 : 0,
-                      height: selected ? 14 : 0,
-                      margin: EdgeInsets.only(right: selected ? 6 : 0),
-                      decoration: BoxDecoration(
-                        color: cs.primary,
-                        borderRadius: BorderRadius.circular(99),
-                      ),
-                    ),
-                    Icon(
-                      selected ? selectedIcon : icon,
-                      size: 16,
-                      color: selected ? cs.primary : cs.onSurfaceVariant,
-                    ),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: Text(
-                        label,
-                        style: TextStyle(
-                          fontSize: 13,
-                          fontWeight: selected
-                              ? FontWeight.w600
-                              : FontWeight.w500,
-                          color: selected
-                              ? cs.onSurface
-                              : cs.onSurface.withValues(alpha: 0.86),
+          ),
+          child: Material(
+            color: Colors.transparent,
+            borderRadius: BorderRadius.circular(7),
+            child: InkWell(
+              onTap: onTap,
+              borderRadius: BorderRadius.circular(7),
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(minHeight: 31),
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 8,
+                    vertical: 5,
+                  ),
+                  child: ExcludeSemantics(
+                    child: Row(
+                      children: [
+                        AnimatedContainer(
+                          duration: AppMotion.duration(
+                            context,
+                            AppMotion.fastEffectsDuration,
+                          ),
+                          curve: AppMotion.spatialEnterCurve,
+                          width: selected ? 2.5 : 0,
+                          height: selected ? 14 : 0,
+                          margin: EdgeInsets.only(right: selected ? 6 : 0),
+                          decoration: BoxDecoration(
+                            color: cs.primary,
+                            borderRadius: BorderRadius.circular(99),
+                          ),
                         ),
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                      ),
-                    ),
-                    if (badge != null)
-                      Text(
-                        badge!,
-                        style: TextStyle(
-                          fontSize: 11.5,
-                          fontWeight: FontWeight.w600,
+                        Icon(
+                          selected ? selectedIcon : icon,
+                          size: 16,
                           color: selected ? cs.primary : cs.onSurfaceVariant,
-                          fontFeatures: tabularFigureFeatures,
                         ),
-                      ),
-                  ],
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Text(
+                            label,
+                            style: TextStyle(
+                              fontSize: 13,
+                              fontWeight: selected
+                                  ? FontWeight.w600
+                                  : FontWeight.w500,
+                              color: selected
+                                  ? cs.onSurface
+                                  : cs.onSurface.withValues(alpha: 0.90),
+                            ),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                        ),
+                        if (badge != null)
+                          Text(
+                            badge!,
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              fontWeight: FontWeight.w600,
+                              color: selected
+                                  ? cs.primary
+                                  : cs.onSurfaceVariant,
+                              fontFeatures: tabularFigureFeatures,
+                            ),
+                          ),
+                      ],
+                    ),
+                  ),
                 ),
               ),
             ),

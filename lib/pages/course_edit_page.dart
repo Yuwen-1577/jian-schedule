@@ -33,7 +33,7 @@ class CourseEditBottomSheet extends StatefulWidget {
     int? startPeriod,
     int? duration,
   }) {
-    final wide = isDesktopLayout(MediaQuery.sizeOf(context).width);
+    final wide = isDesktopSize(MediaQuery.sizeOf(context));
     final editor = CourseEditBottomSheet(
       initialCourse: course,
       initialDay: day,
@@ -47,7 +47,7 @@ class CourseEditBottomSheet extends StatefulWidget {
         builder: (_) => Dialog(
           clipBehavior: Clip.antiAlias,
           child: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 540, maxHeight: 700),
+            constraints: const BoxConstraints(maxWidth: 540, maxHeight: 720),
             child: editor,
           ),
         ),
@@ -59,9 +59,9 @@ class CourseEditBottomSheet extends StatefulWidget {
       isDismissible: false,
       enableDrag: false,
       backgroundColor: Colors.transparent,
-      builder: (_) => Padding(
+      builder: (sheetCtx) => Padding(
         padding: EdgeInsets.only(
-          bottom: MediaQuery.of(context).viewInsets.bottom,
+          bottom: MediaQuery.viewInsetsOf(sheetCtx).bottom,
         ),
         child: editor,
       ),
@@ -81,6 +81,7 @@ class _CourseEditBottomSheetState extends State<CourseEditBottomSheet> {
   late TextEditingController _nameCtrl;
   late TextEditingController _roomCtrl;
   late TextEditingController _teacherCtrl;
+  late TextEditingController _noteCtrl;
   late int _day;
   late int _startPeriod;
   late int _duration;
@@ -101,6 +102,7 @@ class _CourseEditBottomSheetState extends State<CourseEditBottomSheet> {
     _nameCtrl = TextEditingController(text: course?.name ?? '');
     _roomCtrl = TextEditingController(text: course?.room ?? '');
     _teacherCtrl = TextEditingController(text: course?.teacher ?? '');
+    _noteCtrl = TextEditingController(text: course?.note ?? '');
 
     _day = course?.day ?? widget.initialDay ?? 1;
     _startPeriod = course?.startPeriod ?? widget.initialStartPeriod ?? 1;
@@ -138,6 +140,7 @@ class _CourseEditBottomSheetState extends State<CourseEditBottomSheet> {
     _nameCtrl.dispose();
     _roomCtrl.dispose();
     _teacherCtrl.dispose();
+    _noteCtrl.dispose();
     super.dispose();
   }
 
@@ -461,7 +464,7 @@ class _CourseEditBottomSheetState extends State<CourseEditBottomSheet> {
       duration: safeDur,
       activeWeeks: _activeWeeks,
       colorValue: _colorValue,
-      note: widget.initialCourse?.note ?? '',
+      note: _noteCtrl.text.trim(),
       scheduleSetId:
           widget.initialCourse?.scheduleSetId ?? provider.activeSetId,
       reminderMinutesBefore: _reminderMinutesBefore,
@@ -497,7 +500,9 @@ class _CourseEditBottomSheetState extends State<CourseEditBottomSheet> {
           ),
           TextButton(
             onPressed: () => Navigator.pop(ctx, true),
-            style: TextButton.styleFrom(foregroundColor: Colors.red),
+            style: TextButton.styleFrom(
+              foregroundColor: Theme.of(ctx).colorScheme.error,
+            ),
             child: const Text('删除'),
           ),
         ],
@@ -526,6 +531,7 @@ class _CourseEditBottomSheetState extends State<CourseEditBottomSheet> {
       _nameCtrl.text,
       _roomCtrl.text,
       _teacherCtrl.text,
+      _noteCtrl.text,
       _day,
       _startPeriod,
       _duration,
@@ -619,7 +625,7 @@ class _CourseEditBottomSheetState extends State<CourseEditBottomSheet> {
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
     final isEditing = widget.initialCourse != null;
-    final wide = isDesktopLayout(MediaQuery.sizeOf(context).width);
+    final wide = isDesktopSize(MediaQuery.sizeOf(context));
     final wsColors = WorkspaceColors.of(context);
 
     return PopScope(
@@ -665,8 +671,13 @@ class _CourseEditBottomSheetState extends State<CourseEditBottomSheet> {
         const SingleActivator(LogicalKeyboardKey.escape): () {
           if (!_submitting) _attemptClose();
         },
+        const SingleActivator(LogicalKeyboardKey.enter, control: true): () {
+          if (!_submitting) _save();
+        },
       },
-      child: Container(
+      child: Focus(
+        autofocus: isEditing,
+        child: Container(
         color: wsColors.cardBg,
         child: Form(
           key: _formKey,
@@ -1051,6 +1062,64 @@ class _CourseEditBottomSheetState extends State<CourseEditBottomSheet> {
                           ),
                         ],
                       ),
+                      const SizedBox(height: Gap.md),
+                      // 课前提醒与课程备注（与移动端双向对齐）
+                      Row(
+                        children: [
+                          Text(
+                            '课前提醒',
+                            style: TextStyle(
+                              fontSize: 12.5,
+                              color: cs.onSurfaceVariant,
+                            ),
+                          ),
+                          const SizedBox(width: Gap.md),
+                          Expanded(
+                            child: DropdownButtonFormField<int>(
+                              initialValue: _reminderDropdownValue,
+                              isDense: true,
+                              decoration: const InputDecoration(
+                                contentPadding: EdgeInsets.symmetric(
+                                  horizontal: 10,
+                                  vertical: 8,
+                                ),
+                              ),
+                              hint: Text(
+                                '保留 ${_formatReminder(_reminderMinutesBefore)}',
+                              ),
+                              items: _reminderOptions
+                                  .map(
+                                    (minutes) => DropdownMenuItem<int>(
+                                      value: minutes,
+                                      child: Text(_formatReminder(minutes)),
+                                    ),
+                                  )
+                                  .toList(),
+                              onChanged: _submitting
+                                  ? null
+                                  : (value) {
+                                      if (value == null) return;
+                                      setState(() {
+                                        _reminderDropdownValue = value;
+                                        _reminderMinutesBefore = value;
+                                      });
+                                    },
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: Gap.md),
+                      TextFormField(
+                        controller: _noteCtrl,
+                        minLines: 1,
+                        maxLines: 3,
+                        style: const TextStyle(fontSize: 13.5),
+                        decoration: const InputDecoration(
+                          labelText: '课程备注（可选）',
+                          hintText: '例如：带实验报告、考核方式、参考教材…',
+                          isDense: true,
+                        ),
+                      ),
                     ],
                   ),
                 ),
@@ -1067,7 +1136,7 @@ class _CourseEditBottomSheetState extends State<CourseEditBottomSheet> {
                   children: [
                     Expanded(
                       child: Text(
-                        '提示：也可在课表空白格双击新建或拖拽卡片调课',
+                        '提示：Ctrl+Enter 快速保存 · 单击空白格或拖拽调课',
                         style: TextStyle(
                           fontSize: 11.5,
                           color: cs.onSurfaceVariant,
@@ -1084,12 +1153,12 @@ class _CourseEditBottomSheetState extends State<CourseEditBottomSheet> {
                     FilledButton(
                       onPressed: _submitting ? null : _save,
                       child: _submitting
-                          ? const SizedBox(
+                          ? SizedBox(
                               width: 15,
                               height: 15,
                               child: CircularProgressIndicator(
                                 strokeWidth: 2,
-                                color: Colors.white,
+                                color: cs.onPrimary,
                               ),
                             )
                           : const Text('保存'),
@@ -1100,6 +1169,7 @@ class _CourseEditBottomSheetState extends State<CourseEditBottomSheet> {
             ],
           ),
         ),
+      ),
       ),
     );
   }
@@ -1313,6 +1383,17 @@ class _CourseEditBottomSheetState extends State<CourseEditBottomSheet> {
                 ),
               ),
 
+              const SizedBox(height: Gap.md),
+              TextFormField(
+                controller: _noteCtrl,
+                minLines: 1,
+                maxLines: 3,
+                decoration: const InputDecoration(
+                  labelText: '课程备注（可选）',
+                  hintText: '考核方式、实验安排或教材提醒…',
+                ),
+              ),
+
               const SizedBox(height: Gap.lg),
               Semantics(
                 button: true,
@@ -1353,29 +1434,33 @@ class _CourseEditBottomSheetState extends State<CourseEditBottomSheet> {
               ],
 
               const SizedBox(height: Gap.xl),
-              ElevatedButton(
-                onPressed: _submitting ? null : _save,
-                style: ElevatedButton.styleFrom(
-                  backgroundColor: cs.primary,
-                  foregroundColor: cs.onPrimary,
-                  padding: const EdgeInsets.symmetric(vertical: 16),
-                  shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(AppRadius.md),
+              SafeArea(
+                top: false,
+                child: FilledButton(
+                  onPressed: _submitting ? null : _save,
+                  style: FilledButton.styleFrom(
+                    minimumSize: const Size(double.infinity, 50),
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(AppRadius.md),
+                    ),
                   ),
-                ),
-                child: _submitting
-                    ? const SizedBox(
-                        width: 22,
-                        height: 22,
-                        child: CircularProgressIndicator(strokeWidth: 2),
-                      )
-                    : const Text(
-                        '保存',
-                        style: TextStyle(
-                          fontSize: 16,
-                          fontWeight: FontWeight.bold,
+                  child: _submitting
+                      ? SizedBox(
+                          width: 22,
+                          height: 22,
+                          child: CircularProgressIndicator(
+                            strokeWidth: 2,
+                            color: cs.onPrimary,
+                          ),
+                        )
+                      : const Text(
+                          '保存',
+                          style: TextStyle(
+                            fontSize: 16,
+                            fontWeight: FontWeight.bold,
+                          ),
                         ),
-                      ),
+                ),
               ),
             ],
           ),

@@ -6,7 +6,7 @@ import '../../providers/workspace_provider.dart';
 import '../../theme/app_theme.dart';
 import '../../theme/responsive.dart';
 import '../../utils/constants.dart';
-import '../../widgets/ai_assistant_sheet.dart';
+import '../../widgets/create_subject_dialog.dart';
 import '../../widgets/desktop_window_bar.dart';
 import '../../widgets/motion_widgets.dart';
 import 'subject_edit_dialog.dart';
@@ -37,88 +37,7 @@ class _SubjectsHubPageState extends State<SubjectsHubPage> {
   }
 
   Future<void> _showCreateSubjectDialog() async {
-    final nameCtrl = TextEditingController();
-    final teacherCtrl = TextEditingController();
-    var selectedColor = presetColors.first;
-
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setDialogState) => AlertDialog(
-          title: const Text('新建课程空间'),
-          content: SizedBox(
-            width: 360,
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                TextField(
-                  controller: nameCtrl,
-                  autofocus: true,
-                  decoration: const InputDecoration(
-                    labelText: '课程名称 *',
-                    hintText: '例如：中国近现代史纲要',
-                  ),
-                ),
-                const SizedBox(height: Gap.md),
-                TextField(
-                  controller: teacherCtrl,
-                  decoration: const InputDecoration(labelText: '授课教师（可选）'),
-                ),
-                const SizedBox(height: Gap.md),
-                Wrap(
-                  spacing: 8,
-                  runSpacing: 8,
-                  children: [
-                    for (final c in presetColors.take(8))
-                      InkWell(
-                        onTap: () => setDialogState(() => selectedColor = c),
-                        customBorder: const CircleBorder(),
-                        child: Container(
-                          width: 26,
-                          height: 26,
-                          decoration: BoxDecoration(
-                            color: intToColor(c),
-                            shape: BoxShape.circle,
-                            border: selectedColor == c
-                                ? Border.all(
-                                    color: Theme.of(ctx).colorScheme.onSurface,
-                                    width: 2,
-                                  )
-                                : null,
-                          ),
-                        ),
-                      ),
-                  ],
-                ),
-              ],
-            ),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(ctx, false),
-              child: const Text('取消'),
-            ),
-            FilledButton(
-              onPressed: () => Navigator.pop(ctx, true),
-              child: const Text('创建'),
-            ),
-          ],
-        ),
-      ),
-    );
-
-    final name = nameCtrl.text.trim();
-    final teacher = teacherCtrl.text.trim();
-    nameCtrl.dispose();
-    teacherCtrl.dispose();
-
-    if (confirmed != true || name.isEmpty || !mounted) return;
-    await context.read<WorkspaceProvider>().createSubject(
-      name: name,
-      teacher: teacher,
-      colorValue: selectedColor,
-    );
+    await CreateSubjectDialog.show(context);
   }
 
   @override
@@ -137,7 +56,7 @@ class _SubjectsHubPageState extends State<SubjectsHubPage> {
               )
               .toList();
 
-    final desktop = isDesktopLayout(MediaQuery.sizeOf(context).width);
+    final desktop = isDesktopSize(MediaQuery.sizeOf(context));
 
     // Windows 桌面端：选中课程时直接全宽展开，带面包屑返回网格总览（拒绝双侧栏拥挤）
     if (desktop && ws.selectedSubjectId != null) {
@@ -294,13 +213,6 @@ class _SubjectsHubPageState extends State<SubjectsHubPage> {
                     ],
                   ),
                 ),
-                IconButton(
-                  tooltip: 'AI 助手',
-                  icon: Icon(Icons.auto_awesome_outlined, color: cs.primary),
-                  onPressed: widget.onOpenAiAssistant ??
-                      () => AiAssistantSheet.show(context),
-                ),
-                const SizedBox(width: 2),
                 FilledButton.tonalIcon(
                   onPressed: _showCreateSubjectDialog,
                   icon: const Icon(Icons.add, size: 18),
@@ -323,6 +235,7 @@ class _SubjectsHubPageState extends State<SubjectsHubPage> {
                 prefixIcon: const Icon(Icons.search, size: 19),
                 suffixIcon: _query.isNotEmpty
                     ? IconButton(
+                        tooltip: '清空搜索',
                         icon: const Icon(Icons.close, size: 18),
                         onPressed: () {
                           _searchController.clear();
@@ -406,7 +319,7 @@ class _SubjectSummaryCardState extends State<_SubjectSummaryCard> {
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
     final ws = WorkspaceColors.of(context);
-    final desktop = isDesktopLayout(MediaQuery.sizeOf(context).width);
+    final desktop = isDesktopSize(MediaQuery.sizeOf(context));
     final summary = widget.summary;
     final accent = intToColor(summary.subject.colorValue);
 

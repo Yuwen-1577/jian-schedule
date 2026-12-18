@@ -180,7 +180,13 @@ class _ScheduleAppState extends State<ScheduleApp> {
             settings.seedColor,
             fontPreset: settings.fontPreset,
           ),
-          themeAnimationDuration: fontChanged
+          themeAnimationDuration:
+              (fontChanged ||
+                  WidgetsBinding
+                      .instance
+                      .platformDispatcher
+                      .accessibilityFeatures
+                      .disableAnimations)
               ? Duration.zero
               : AppMotion.themeSwitchDuration,
           themeAnimationCurve: AppMotion.defaultEffectsCurve,

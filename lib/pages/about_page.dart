@@ -102,7 +102,7 @@ class AboutPage extends StatelessWidget {
                     const ListTile(
                       leading: Icon(Icons.storage),
                       title: Text('数据存储'),
-                      subtitle: Text('本地优先 SQLite v5（云端同步就绪）'),
+                      subtitle: Text('本地优先 SQLite v7（支持多端云端增量同步）'),
                     ),
                   ],
                 ),

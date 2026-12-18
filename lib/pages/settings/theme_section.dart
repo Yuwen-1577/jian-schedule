@@ -133,88 +133,103 @@ class ThemeSection extends StatelessWidget {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Wrap(
-                  spacing: 10,
-                  runSpacing: 10,
-                  children: [
-                    for (final color in seedColors)
-                      Semantics(
-                        button: true,
-                        selected:
-                            settings.seedColor.toARGB32() == color.toARGB32(),
-                        label: '主题色 ${seedColors.indexOf(color) + 1}',
-                        child: InkResponse(
-                          onTap: () => settings.setSeedColor(color),
-                          radius: 24,
-                          child: Container(
-                            width: 48,
-                            height: 48,
-                            decoration: BoxDecoration(
-                              color: color,
-                              shape: BoxShape.circle,
-                              border:
+                Builder(
+                  builder: (context) {
+                    const defaultTerracotta = Color(0xFFC6613F);
+                    final allSeeds = <Color>[
+                      defaultTerracotta,
+                      ...seedColors.where(
+                        (c) => c.toARGB32() != defaultTerracotta.toARGB32(),
+                      ),
+                    ];
+                    return Wrap(
+                      spacing: 10,
+                      runSpacing: 10,
+                      children: [
+                        for (int i = 0; i < allSeeds.length; i++)
+                          Builder(
+                            builder: (_) {
+                              final color = allSeeds[i];
+                              final selected =
                                   settings.seedColor.toARGB32() ==
-                                      color.toARGB32()
-                                  ? Border.all(
-                                      color: Theme.of(
-                                        context,
-                                      ).colorScheme.onSurface,
-                                      width: 3,
-                                    )
-                                  : null,
-                              boxShadow: [
-                                if (settings.seedColor.toARGB32() ==
-                                    color.toARGB32())
-                                  BoxShadow(
-                                    color: color.withValues(alpha: 0.4),
-                                    blurRadius: 8,
+                                  color.toARGB32();
+                              return Semantics(
+                                button: true,
+                                selected: selected,
+                                label: i == 0 ? '默认赤陶暖棕' : '主题色 ${i + 1}',
+                                child: InkResponse(
+                                  onTap: () => settings.setSeedColor(color),
+                                  radius: 24,
+                                  child: Container(
+                                    width: 48,
+                                    height: 48,
+                                    decoration: BoxDecoration(
+                                      color: color,
+                                      shape: BoxShape.circle,
+                                      border: selected
+                                          ? Border.all(
+                                              color: Theme.of(
+                                                context,
+                                              ).colorScheme.onSurface,
+                                              width: 3,
+                                            )
+                                          : null,
+                                      boxShadow: [
+                                        if (selected)
+                                          BoxShadow(
+                                            color: color.withValues(alpha: 0.4),
+                                            blurRadius: 8,
+                                          ),
+                                      ],
+                                    ),
+                                    child: selected
+                                        ? Icon(
+                                            Icons.check,
+                                            color: isDarkColor(color.toARGB32())
+                                                ? Colors.white
+                                                : Colors.black,
+                                            size: 20,
+                                          )
+                                        : null,
                                   ),
-                              ],
-                            ),
-                            child:
-                                settings.seedColor.toARGB32() ==
-                                    color.toARGB32()
-                                ? Icon(
-                                    Icons.check,
-                                    color: isDarkColor(color.toARGB32())
-                                        ? Colors.white
-                                        : Colors.black,
-                                    size: 20,
-                                  )
-                                : null,
+                                ),
+                              );
+                            },
                           ),
-                        ),
-                      ),
-                    // 自定义颜色按钮
-                    Semantics(
-                      button: true,
-                      selected: !seedColors.any(
-                        (color) =>
-                            color.toARGB32() == settings.seedColor.toARGB32(),
-                      ),
-                      label: '自定义主题色',
-                      child: InkResponse(
-                        onTap: () => _pickCustomSeedColor(context, settings),
-                        radius: 24,
-                        child: Container(
-                          width: 48,
-                          height: 48,
-                          decoration: BoxDecoration(
-                            shape: BoxShape.circle,
-                            border: Border.all(
-                              color: Theme.of(context).colorScheme.outline,
-                              width: 1.5,
+                        // 自定义颜色按钮
+                        Semantics(
+                          button: true,
+                          selected: !allSeeds.any(
+                            (color) =>
+                                color.toARGB32() ==
+                                settings.seedColor.toARGB32(),
+                          ),
+                          label: '自定义主题色',
+                          child: InkResponse(
+                            onTap: () =>
+                                _pickCustomSeedColor(context, settings),
+                            radius: 24,
+                            child: Container(
+                              width: 48,
+                              height: 48,
+                              decoration: BoxDecoration(
+                                shape: BoxShape.circle,
+                                border: Border.all(
+                                  color: Theme.of(context).colorScheme.outline,
+                                  width: 1.5,
+                                ),
+                              ),
+                              child: Icon(
+                                Icons.palette,
+                                size: 20,
+                                color: Theme.of(context).colorScheme.onSurface,
+                              ),
                             ),
                           ),
-                          child: Icon(
-                            Icons.palette,
-                            size: 20,
-                            color: Theme.of(context).colorScheme.onSurface,
-                          ),
                         ),
-                      ),
-                    ),
-                  ],
+                      ],
+                    );
+                  },
                 ),
               ],
             ),

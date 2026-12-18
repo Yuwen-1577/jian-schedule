@@ -50,7 +50,7 @@ class _SpringTapScaleState extends State<SpringTapScale>
       return;
     }
     if (!widget.enabled || AppMotion.reduceMotion(context)) {
-      _controller.value = target;
+      _controller.value = 1.0;
       return;
     }
     final sim = SpringSimulation(
@@ -223,32 +223,40 @@ class _FadeThroughIndexedStackState extends State<FadeThroughIndexedStack>
       offstage: !visible,
       child: TickerMode(
         enabled: isCurrent,
-        child: IgnorePointer(
-          ignoring: !isCurrent,
-          child: AnimatedBuilder(
-            animation: visible ? _controller : kAlwaysCompleteAnimation,
-            builder: (context, child) {
-              final double opacity;
-              final double dy;
-              if (isCurrent) {
-                opacity = _controller.isCompleted ? 1.0 : _incomingFade.value;
-                dy = _controller.isCompleted ? 0.0 : _incomingOffsetY.value;
-              } else if (isOutgoing) {
-                opacity = _outgoingFade.value;
-                dy = 0.0;
-              } else {
-                opacity = 1.0;
-                dy = 0.0;
-              }
-              return Opacity(
-                opacity: opacity.clamp(0.0, 1.0),
-                child: Transform.translate(
-                  offset: Offset(0, dy),
-                  child: child,
-                ),
-              );
-            },
-            child: RepaintBoundary(child: widget.children[i]),
+        child: ExcludeFocus(
+          excluding: !isCurrent,
+          child: ExcludeSemantics(
+            excluding: !isCurrent,
+            child: IgnorePointer(
+              ignoring: !isCurrent,
+              child: AnimatedBuilder(
+                animation: visible ? _controller : kAlwaysCompleteAnimation,
+                builder: (context, child) {
+                  final double opacity;
+                  final double dy;
+                  if (isCurrent) {
+                    opacity = _controller.isCompleted
+                        ? 1.0
+                        : _incomingFade.value;
+                    dy = _controller.isCompleted ? 0.0 : _incomingOffsetY.value;
+                  } else if (isOutgoing) {
+                    opacity = _outgoingFade.value;
+                    dy = 0.0;
+                  } else {
+                    opacity = 1.0;
+                    dy = 0.0;
+                  }
+                  return Opacity(
+                    opacity: opacity.clamp(0.0, 1.0),
+                    child: Transform.translate(
+                      offset: Offset(0, dy),
+                      child: child,
+                    ),
+                  );
+                },
+                child: RepaintBoundary(child: widget.children[i]),
+              ),
+            ),
           ),
         ),
       ),
@@ -357,42 +365,87 @@ Future<T?> showExpressiveDialog<T>({
   AlignmentGeometry alignment = Alignment.center,
 }) {
   final reduce = AppMotion.reduceMotion(context);
-  return showGeneralDialog<T>(
-    context: context,
-    barrierDismissible: barrierDismissible,
-    barrierLabel:
-        barrierLabel ??
-        MaterialLocalizations.of(context).modalBarrierDismissLabel,
-    barrierColor: barrierColor ?? Colors.black.withValues(alpha: 0.30),
-    transitionDuration: reduce ? Duration.zero : AppMotion.modalEnterDuration,
-    pageBuilder: (dialogContext, animation, secondaryAnimation) {
-      return Align(
-        alignment: alignment,
-        child: RepaintBoundary(child: builder(dialogContext)),
-      );
-    },
-    transitionBuilder: (dialogContext, animation, secondaryAnimation, child) {
-      if (reduce) return child;
-      final isReversing = animation.status == AnimationStatus.reverse;
-      final curved = CurvedAnimation(
-        parent: animation,
-        curve: isReversing
-            ? AppMotion.spatialExitCurve
-            : AppMotion.spatialEnterCurve,
-      );
-      return AnimatedBuilder(
-        animation: curved,
-        builder: (context, inner) {
-          final dy = (1.0 - curved.value) * -10.0;
-          return Opacity(
-            opacity: curved.value.clamp(0.0, 1.0),
-            child: Transform.translate(offset: Offset(0, dy), child: inner),
-          );
-        },
-        child: child,
-      );
-    },
+  return Navigator.of(context, rootNavigator: true).push<T>(
+    _ExpressiveDialogRoute<T>(
+      builder: builder,
+      alignment: alignment,
+      barrierDismissible: barrierDismissible,
+      barrierColor: barrierColor ?? Colors.black.withValues(alpha: 0.30),
+      barrierLabel:
+          barrierLabel ??
+          MaterialLocalizations.of(context).modalBarrierDismissLabel,
+      reduceMotion: reduce,
+    ),
   );
+}
+
+class _ExpressiveDialogRoute<T> extends PopupRoute<T> {
+  _ExpressiveDialogRoute({
+    required this.builder,
+    required this.alignment,
+    required this.barrierDismissible,
+    required this.barrierColor,
+    required this.barrierLabel,
+    required this.reduceMotion,
+  });
+
+  final WidgetBuilder builder;
+  final AlignmentGeometry alignment;
+  @override
+  final bool barrierDismissible;
+  @override
+  final Color barrierColor;
+  @override
+  final String barrierLabel;
+  final bool reduceMotion;
+
+  @override
+  Duration get transitionDuration =>
+      reduceMotion ? Duration.zero : AppMotion.modalEnterDuration;
+
+  @override
+  Duration get reverseTransitionDuration =>
+      reduceMotion ? Duration.zero : AppMotion.modalExitDuration;
+
+  @override
+  Widget buildPage(
+    BuildContext context,
+    Animation<double> animation,
+    Animation<double> secondaryAnimation,
+  ) {
+    return Align(
+      alignment: alignment,
+      child: RepaintBoundary(child: builder(context)),
+    );
+  }
+
+  @override
+  Widget buildTransitions(
+    BuildContext context,
+    Animation<double> animation,
+    Animation<double> secondaryAnimation,
+    Widget child,
+  ) {
+    if (reduceMotion || AppMotion.reduceMotion(context)) return child;
+    final isReversing = animation.status == AnimationStatus.reverse;
+    final curved = CurvedAnimation(
+      parent: animation,
+      curve: isReversing
+          ? AppMotion.spatialExitCurve
+          : AppMotion.spatialEnterCurve,
+    );
+    return AnimatedBuilder(
+      animation: curved,
+      builder: (context, inner) {
+        final dy = (1.0 - curved.value) * -10.0;
+        return Opacity(
+          opacity: curved.value.clamp(0.0, 1.0),
+          child: Transform.translate(offset: Offset(0, dy), child: inner),
+        );
+      },
+      child: child,
+    );
+  }
 }
 
 /// 轻量悬浮层显现动效（用于 `QuickAiCommandOverlay` 等浮层卡片），
@@ -419,6 +472,7 @@ class ExpressiveOverlayTransition extends StatelessWidget {
       switchOutCurve: AppMotion.spatialExitCurve,
       transitionBuilder: (widget, animation) {
         final bounded = RepaintBoundary(child: widget);
+        if (AppMotion.reduceMotion(context)) return bounded;
         return AnimatedBuilder(
           animation: animation,
           builder: (context, inner) {

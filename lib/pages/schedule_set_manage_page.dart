@@ -1,31 +1,38 @@
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
-import '../providers/schedule_provider.dart';
 import '../models/schedule_set.dart';
+import '../providers/schedule_provider.dart';
+import '../widgets/app_toast.dart';
 
-class ScheduleSetManagePage extends StatelessWidget {
+class ScheduleSetManagePage extends StatefulWidget {
   const ScheduleSetManagePage({super.key});
 
   @override
+  State<ScheduleSetManagePage> createState() => _ScheduleSetManagePageState();
+}
+
+class _ScheduleSetManagePageState extends State<ScheduleSetManagePage> {
+  bool _busy = false;
+
+  @override
   Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
     final provider = context.watch<ScheduleProvider>();
     final sets = provider.scheduleSets;
 
     return Scaffold(
       appBar: AppBar(title: const Text('管理课表集')),
-      body: ListView.builder(
+      body: ListView.separated(
         padding: const EdgeInsets.all(16),
         itemCount: sets.length,
+        separatorBuilder: (_, _) => const SizedBox(height: 10),
         itemBuilder: (context, index) {
           final set = sets[index];
           final isActive = set.id == provider.activeSetId;
           return Card(
             child: ListTile(
               leading: isActive
-                  ? Icon(
-                      Icons.check_circle,
-                      color: Theme.of(context).colorScheme.primary,
-                    )
+                  ? Icon(Icons.check_circle, color: cs.primary)
                   : const Icon(Icons.schedule),
               title: Text(
                 set.name,
@@ -40,115 +47,119 @@ class ScheduleSetManagePage extends StatelessWidget {
                 mainAxisSize: MainAxisSize.min,
                 children: [
                   IconButton(
+                    tooltip: '重命名',
                     icon: const Icon(Icons.edit, size: 20),
-                    onPressed: () => _renameSet(context, provider, set),
+                    onPressed: _busy ? null : () => _renameSet(provider, set),
                   ),
                   if (sets.length > 1)
                     IconButton(
-                      icon: const Icon(
+                      tooltip: '删除',
+                      icon: Icon(
                         Icons.delete_outline,
                         size: 20,
-                        color: Colors.red,
+                        color: cs.error,
                       ),
-                      onPressed: () => _deleteSet(context, provider, set),
+                      onPressed: _busy ? null : () => _deleteSet(provider, set),
                     ),
                 ],
               ),
-              onTap: isActive ? null : () => provider.switchSet(set.id),
+              onTap: (isActive || _busy)
+                  ? null
+                  : () => provider.switchSet(set.id),
             ),
           );
         },
       ),
       floatingActionButton: FloatingActionButton(
-        onPressed: () => _createSet(context, provider),
+        onPressed: _busy ? null : () => _createSet(provider),
         tooltip: '新建课表集',
         child: const Icon(Icons.add),
       ),
     );
   }
 
-  void _createSet(BuildContext context, ScheduleProvider provider) async {
+  Future<void> _createSet(ScheduleProvider provider) async {
     final ctrl = TextEditingController(
       text: '未命名课表集${provider.scheduleSets.length + 1}',
     );
-    try {
-      final result = await showDialog<bool>(
-        context: context,
-        builder: (ctx) => AlertDialog(
-          title: const Text('新建课表集'),
-          content: TextField(
-            controller: ctrl,
-            autofocus: true,
-            decoration: const InputDecoration(
-              labelText: '课表集名称',
-              border: OutlineInputBorder(),
-            ),
+    final result = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('新建课表集'),
+        content: TextField(
+          controller: ctrl,
+          autofocus: true,
+          decoration: const InputDecoration(
+            labelText: '课表集名称',
+            border: OutlineInputBorder(),
           ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(ctx, false),
-              child: const Text('取消'),
-            ),
-            TextButton(
-              onPressed: () => Navigator.pop(ctx, true),
-              child: const Text('创建'),
-            ),
-          ],
         ),
-      );
-      if (result == true && ctrl.text.trim().isNotEmpty) {
-        final newSet = await provider.createSet(ctrl.text.trim());
-        await provider.switchSet(newSet.id);
-      }
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, ctrl.text.trim()),
+            child: const Text('创建'),
+          ),
+        ],
+      ),
+    ).whenComplete(ctrl.dispose);
+
+    if (result == null || result.isEmpty || !mounted) return;
+    setState(() => _busy = true);
+    try {
+      final newSet = await provider.createSet(result);
+      await provider.switchSet(newSet.id);
+      if (mounted) AppToast.show(context, '已创建并切换至「$result」');
+    } catch (e) {
+      if (mounted) AppToast.show(context, '创建失败：$e', isError: true);
     } finally {
-      ctrl.dispose();
+      if (mounted) setState(() => _busy = false);
     }
   }
 
-  void _renameSet(
-    BuildContext context,
-    ScheduleProvider provider,
-    ScheduleSet set,
-  ) async {
+  Future<void> _renameSet(ScheduleProvider provider, ScheduleSet set) async {
     final ctrl = TextEditingController(text: set.name);
-    try {
-      final result = await showDialog<bool>(
-        context: context,
-        builder: (ctx) => AlertDialog(
-          title: const Text('重命名课表集'),
-          content: TextField(
-            controller: ctrl,
-            autofocus: true,
-            decoration: const InputDecoration(
-              labelText: '课表集名称',
-              border: OutlineInputBorder(),
-            ),
+    final result = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('重命名课表集'),
+        content: TextField(
+          controller: ctrl,
+          autofocus: true,
+          decoration: const InputDecoration(
+            labelText: '课表集名称',
+            border: OutlineInputBorder(),
           ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(ctx, false),
-              child: const Text('取消'),
-            ),
-            TextButton(
-              onPressed: () => Navigator.pop(ctx, true),
-              child: const Text('确定'),
-            ),
-          ],
         ),
-      );
-      if (result == true && ctrl.text.trim().isNotEmpty) {
-        await provider.renameSet(set.id, ctrl.text.trim());
-      }
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, ctrl.text.trim()),
+            child: const Text('确定'),
+          ),
+        ],
+      ),
+    ).whenComplete(ctrl.dispose);
+
+    if (result == null || result.isEmpty || !mounted) return;
+    setState(() => _busy = true);
+    try {
+      await provider.renameSet(set.id, result);
+      if (mounted) AppToast.show(context, '已重命名为「$result」');
+    } catch (e) {
+      if (mounted) AppToast.show(context, '重命名失败：$e', isError: true);
     } finally {
-      ctrl.dispose();
+      if (mounted) setState(() => _busy = false);
     }
   }
 
-  void _deleteSet(
-    BuildContext context,
-    ScheduleProvider provider,
-    ScheduleSet set,
-  ) async {
+  Future<void> _deleteSet(ScheduleProvider provider, ScheduleSet set) async {
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
@@ -161,14 +172,23 @@ class ScheduleSetManagePage extends StatelessWidget {
           ),
           TextButton(
             onPressed: () => Navigator.pop(ctx, true),
-            style: TextButton.styleFrom(foregroundColor: Colors.red),
+            style: TextButton.styleFrom(
+              foregroundColor: Theme.of(ctx).colorScheme.error,
+            ),
             child: const Text('删除'),
           ),
         ],
       ),
     );
-    if (confirmed == true) {
+    if (confirmed != true || !mounted) return;
+    setState(() => _busy = true);
+    try {
       await provider.deleteSet(set.id);
+      if (mounted) AppToast.show(context, '已删除「${set.name}」');
+    } catch (e) {
+      if (mounted) AppToast.show(context, '删除失败：$e', isError: true);
+    } finally {
+      if (mounted) setState(() => _busy = false);
     }
   }
 }

@@ -453,6 +453,8 @@ void main() {
               hasSelectedState: true,
               isSelected: true,
               isButton: true,
+              isFocusable: true,
+              hasFocusAction: true,
               hasTapAction: true,
               label: node.label,
             ),

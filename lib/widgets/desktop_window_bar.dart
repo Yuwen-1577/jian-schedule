@@ -426,23 +426,32 @@ class _CaptionButtonState extends State<_CaptionButton> {
     return Tooltip(
       message: widget.tooltip,
       waitDuration: const Duration(milliseconds: 500),
-      child: MouseRegion(
-        onEnter: (_) => setState(() => _hovered = true),
-        onExit: (_) => setState(() => _hovered = false),
-        child: GestureDetector(
-          behavior: HitTestBehavior.opaque,
-          onTap: widget.onTap,
-          child: AnimatedContainer(
-            duration: const Duration(milliseconds: 90),
-            width: widget.width,
-            height: widget.height,
-            color: bgColor,
-            alignment: Alignment.center,
-            child: CustomPaint(
-              size: const Size(10, 10),
-              painter: _Win11CaptionIconPainter(
-                kind: widget.kind,
-                color: iconColor,
+      child: Semantics(
+        button: true,
+        label: widget.tooltip,
+        child: MouseRegion(
+          onEnter: (_) => setState(() => _hovered = true),
+          onExit: (_) => setState(() => _hovered = false),
+          child: Material(
+            color: Colors.transparent,
+            child: InkWell(
+              onTap: widget.onTap,
+              child: AnimatedContainer(
+                duration: AppMotion.duration(
+                  context,
+                  const Duration(milliseconds: 90),
+                ),
+                width: widget.width,
+                height: widget.height,
+                color: bgColor,
+                alignment: Alignment.center,
+                child: CustomPaint(
+                  size: const Size(10, 10),
+                  painter: _Win11CaptionIconPainter(
+                    kind: widget.kind,
+                    color: iconColor,
+                  ),
+                ),
               ),
             ),
           ),

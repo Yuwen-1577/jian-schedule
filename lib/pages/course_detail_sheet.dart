@@ -30,7 +30,7 @@ class CourseDetailBottomSheet extends StatefulWidget {
     required Course course,
     ValueChanged<String>? onOpenSubject,
   }) {
-    final wide = isDesktopLayout(MediaQuery.sizeOf(context).width);
+    final wide = isDesktopSize(MediaQuery.sizeOf(context));
     if (wide) {
       return showDialog<void>(
         context: context,
@@ -49,7 +49,7 @@ class CourseDetailBottomSheet extends StatefulWidget {
     return showModalBottomSheet(
       context: context,
       isScrollControlled: true,
-      backgroundColor: Colors.transparent,
+      showDragHandle: true,
       builder: (_) => CourseDetailBottomSheet(
         course: course,
         onOpenSubject: onOpenSubject,
@@ -64,22 +64,15 @@ class _CourseDetailBottomSheetState extends State<CourseDetailBottomSheet> {
   Course get course => widget.course;
 
   void _notifyResult(String message, {bool isError = false}) {
-    if (isDesktopLayout(MediaQuery.sizeOf(context).width)) {
-      AppToast.show(context, message, isError: isError);
-    } else {
-      ScaffoldMessenger.maybeOf(
-        context,
-      )?.showSnackBar(SnackBar(content: Text(message)));
-    }
+    AppToast.show(context, message, isError: isError);
   }
 
   Future<void> _copy() async {
     if (_submitting) return;
     setState(() => _submitting = true);
-    final wide = isDesktopLayout(MediaQuery.sizeOf(context).width);
-    final messenger = ScaffoldMessenger.maybeOf(context);
     final nav = Navigator.of(context);
     final rootContext = nav.context;
+    final overlay = Overlay.maybeOf(context, rootOverlay: true);
     final newCourse = course.copyWith(
       id: const Uuid().v4(),
       name: '${course.name}（副本）',
@@ -89,10 +82,8 @@ class _CourseDetailBottomSheetState extends State<CourseDetailBottomSheet> {
       await context.read<ScheduleProvider>().addCourse(newCourse);
       if (!mounted) return;
       nav.pop();
-      if (wide && rootContext.mounted) {
-        AppToast.show(rootContext, '已复制课程');
-      } else {
-        messenger?.showSnackBar(const SnackBar(content: Text('已复制课程')));
+      if (rootContext.mounted) {
+        AppToast.show(rootContext, '已复制课程', overlay: overlay);
       }
     } catch (error, stackTrace) {
       debugPrint('Failed to copy course: $error\n$stackTrace');
@@ -116,7 +107,9 @@ class _CourseDetailBottomSheetState extends State<CourseDetailBottomSheet> {
           ),
           TextButton(
             onPressed: () => Navigator.pop(ctx, true),
-            style: TextButton.styleFrom(foregroundColor: Colors.red),
+            style: TextButton.styleFrom(
+              foregroundColor: Theme.of(ctx).colorScheme.error,
+            ),
             child: const Text('删除'),
           ),
         ],
@@ -126,18 +119,15 @@ class _CourseDetailBottomSheetState extends State<CourseDetailBottomSheet> {
     if (confirmed != true || !mounted) return;
 
     setState(() => _submitting = true);
-    final wide = isDesktopLayout(MediaQuery.sizeOf(context).width);
-    final messenger = ScaffoldMessenger.maybeOf(context);
     final nav = Navigator.of(context);
     final rootContext = nav.context;
+    final overlay = Overlay.maybeOf(context, rootOverlay: true);
     try {
       await context.read<ScheduleProvider>().deleteCourse(course.id);
       if (!mounted) return;
       nav.pop();
-      if (wide && rootContext.mounted) {
-        AppToast.show(rootContext, '已删除课程');
-      } else {
-        messenger?.showSnackBar(const SnackBar(content: Text('已删除课程')));
+      if (rootContext.mounted) {
+        AppToast.show(rootContext, '已删除课程', overlay: overlay);
       }
     } catch (error, stackTrace) {
       debugPrint('Failed to delete course: $error\n$stackTrace');
@@ -149,8 +139,12 @@ class _CourseDetailBottomSheetState extends State<CourseDetailBottomSheet> {
 
   void _edit() {
     if (_submitting) return;
-    Navigator.of(context).pop();
-    CourseEditBottomSheet.show(context, course: course);
+    final nav = Navigator.of(context);
+    final rootContext = nav.context;
+    nav.pop();
+    if (rootContext.mounted) {
+      CourseEditBottomSheet.show(rootContext, course: course);
+    }
   }
 
   @override
@@ -171,28 +165,31 @@ class _CourseDetailBottomSheetState extends State<CourseDetailBottomSheet> {
         workspace?.findSummaryById(course.subjectId) ??
         workspace?.findSummaryByName(course.name);
 
-    String timeStr = '';
-    if (course.startPeriod >= 1 && course.endPeriod <= timeSlots.length) {
-      final start = timeSlots[course.startPeriod - 1].startTime;
-      final end = timeSlots[course.endPeriod - 1].endTime;
-      timeStr = ' $start-$end';
-    }
+    final slotsByPeriod = {for (final s in timeSlots) s.period: s};
+    final startSlot = slotsByPeriod[course.startPeriod];
+    final endSlot = slotsByPeriod[course.endPeriod];
+    final timeStr = (startSlot != null && endSlot != null)
+        ? ' ${startSlot.startTime}-${endSlot.endTime}'
+        : '';
 
-    final wide = isDesktopLayout(MediaQuery.sizeOf(context).width);
-    return Container(
-      padding: EdgeInsets.fromLTRB(
-        Gap.xl,
-        Gap.xl,
-        Gap.xl,
-        wide ? Gap.xl : Gap.xxl * 2,
-      ),
-      decoration: BoxDecoration(
-        color: wide ? wsColors.cardBg : cs.surfaceContainerLow,
-        borderRadius: wide
-            ? BorderRadius.circular(AppRadius.md)
-            : const BorderRadius.vertical(top: Radius.circular(AppRadius.lg)),
-      ),
-      child: Column(
+    final wide = isDesktopSize(MediaQuery.sizeOf(context));
+    return SafeArea(
+      top: false,
+      child: SingleChildScrollView(
+        child: Container(
+          padding: EdgeInsets.fromLTRB(
+            Gap.xl,
+            wide ? Gap.xl : Gap.sm,
+            Gap.xl,
+            Gap.xl,
+          ),
+          decoration: BoxDecoration(
+            color: wide ? wsColors.cardBg : Colors.transparent,
+            borderRadius: wide
+                ? BorderRadius.circular(AppRadius.md)
+                : null,
+          ),
+          child: Column(
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
@@ -351,6 +348,8 @@ class _CourseDetailBottomSheetState extends State<CourseDetailBottomSheet> {
             ),
           ],
         ],
+      ),
+        ),
       ),
     );
   }

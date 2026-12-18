@@ -19,10 +19,45 @@ class SettingsPage extends StatefulWidget {
 }
 
 class _SettingsPageState extends State<SettingsPage> {
+  final _semesterKey = GlobalKey();
+  final _appearanceKey = GlobalKey();
+  final _dataKey = GlobalKey();
+  final _aiKey = GlobalKey();
+  final _aboutKey = GlobalKey();
+
+  @override
+  void initState() {
+    super.initState();
+    if (widget.initialTab != DesktopSettingsTab.general) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted || isDesktopSize(MediaQuery.sizeOf(context))) return;
+        final targetKey = switch (widget.initialTab) {
+          DesktopSettingsTab.appearance => _appearanceKey,
+          DesktopSettingsTab.data => _dataKey,
+          DesktopSettingsTab.ai => _aiKey,
+          DesktopSettingsTab.about => _aboutKey,
+          DesktopSettingsTab.general ||
+          DesktopSettingsTab.timetable ||
+          DesktopSettingsTab.semesters => _semesterKey,
+        };
+        final ctx = targetKey.currentContext;
+        if (ctx != null) {
+          Scrollable.ensureVisible(
+            ctx,
+            duration: MediaQuery.disableAnimationsOf(context)
+                ? Duration.zero
+                : const Duration(milliseconds: 240),
+            curve: Curves.easeOutCubic,
+          );
+        }
+      });
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     // Windows 横屏绝不拉伸手机列表：直接切两栏桌面偏好设置
-    if (isDesktopLayout(MediaQuery.sizeOf(context).width)) {
+    if (isDesktopSize(MediaQuery.sizeOf(context))) {
       return Scaffold(
         body: DesktopSettingsView(
           initialTab: widget.initialTab,
@@ -33,17 +68,20 @@ class _SettingsPageState extends State<SettingsPage> {
 
     return Scaffold(
       appBar: AppBar(title: const Text('设置')),
-      body: ListView(
+      body: SingleChildScrollView(
         padding: const EdgeInsets.all(16),
-        children: const [
-          SemesterSection(),
-          DisplaySection(),
-          NotificationSection(),
-          ThemeSection(),
-          DataSection(),
-          OcrConfigSection(),
-          AboutSection(),
-        ],
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            KeyedSubtree(key: _semesterKey, child: const SemesterSection()),
+            const DisplaySection(),
+            const NotificationSection(),
+            KeyedSubtree(key: _appearanceKey, child: const ThemeSection()),
+            KeyedSubtree(key: _dataKey, child: const DataSection()),
+            KeyedSubtree(key: _aiKey, child: const OcrConfigSection()),
+            KeyedSubtree(key: _aboutKey, child: const AboutSection()),
+          ],
+        ),
       ),
     );
   }

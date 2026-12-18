@@ -30,6 +30,7 @@ class CourseCard extends StatefulWidget {
 
 class _CourseCardState extends State<CourseCard> {
   bool _hovered = false;
+  bool _focused = false;
 
   @override
   Widget build(BuildContext context) {
@@ -39,15 +40,24 @@ class _CourseCardState extends State<CourseCard> {
 
     final baseColor = intToColor(widget.course.colorValue);
     // 桌面日历风格（Notion Calendar / Fantastical）：高辨识左侧色条 + 极克制低饱和底色
+    // 暗黑模式下先压暗底色调再混合，保证卡片内次要文字（教师名）对比度稳定 >= 4.5:1。
+    final tintSource = isDark
+        ? HSLColor.fromColor(baseColor).withLightness(0.24).toColor()
+        : baseColor;
     final tintAlpha = widget.selected
-        ? (isDark ? 0.38 : 0.32)
-        : (_hovered ? (isDark ? 0.28 : 0.25) : (isDark ? 0.22 : 0.18));
+        ? (isDark ? 0.36 : 0.30)
+        : (_hovered ? (isDark ? 0.28 : 0.24) : (isDark ? 0.22 : 0.18));
     final bgColor = Color.alphaBlend(
-      baseColor.withValues(alpha: tintAlpha),
+      tintSource.withValues(alpha: tintAlpha),
       ws.cardBg,
     );
-    final accentColor = _enrichAccent(baseColor, isDark);
-    final borderColor = widget.selected
+    final accentColor = ensureAccessibleAccent(
+      baseColor,
+      bgColor,
+      isDark: isDark,
+      minContrast: 4.5,
+    );
+    final borderColor = widget.selected || _focused
         ? accentColor
         : (_hovered
               ? accentColor.withValues(alpha: 0.65)
@@ -80,7 +90,6 @@ class _CourseCardState extends State<CourseCard> {
           container: true,
           button: widget.onTap != null,
           selected: widget.selected,
-          onTap: widget.onTap,
           label: [
             widget.course.name,
             weekdayNames[(widget.course.day - 1).clamp(0, 6)],
@@ -92,44 +101,32 @@ class _CourseCardState extends State<CourseCard> {
             if (widget.stackCount != null && widget.stackCount! > 1)
               '另有${widget.stackCount! - 1}门重叠课程',
           ].join('，'),
-          child: ExcludeSemantics(
-            child: SpringTapScale(
-              pressedScale: 0.974,
-              enabled: widget.onTap != null,
-              child: Material(
-                color: Colors.transparent,
-                child: InkWell(
-                  onTap: widget.onTap,
-                  onSecondaryTapDown: widget.onSecondaryTap != null
-                      ? (details) =>
-                            widget.onSecondaryTap!(details.globalPosition)
-                      : null,
-                  borderRadius: BorderRadius.circular(
-                    ScheduleDim.courseCardRadius,
-                  ),
-                  child: content,
+          child: SpringTapScale(
+            pressedScale: 0.974,
+            enabled: widget.onTap != null,
+            child: Material(
+              color: Colors.transparent,
+              child: InkWell(
+                onTap: widget.onTap,
+                onFocusChange: (f) {
+                  if (_focused != f && mounted) {
+                    setState(() => _focused = f);
+                  }
+                },
+                onSecondaryTapDown: widget.onSecondaryTap != null
+                    ? (details) =>
+                          widget.onSecondaryTap!(details.globalPosition)
+                    : null,
+                borderRadius: BorderRadius.circular(
+                  ScheduleDim.courseCardRadius,
                 ),
+                child: ExcludeSemantics(child: content),
               ),
             ),
           ),
         ),
       ),
     );
-  }
-
-  /// 将过浅的莫兰迪色稍微加深作为左侧色条，确保白纸与炭墨底上都有利落对比度。
-  Color _enrichAccent(Color color, bool isDark) {
-    final hsl = HSLColor.fromColor(color);
-    if (isDark) {
-      return hsl
-          .withSaturation((hsl.saturation + 0.2).clamp(0.28, 0.72))
-          .withLightness(hsl.lightness.clamp(0.55, 0.72))
-          .toColor();
-    }
-    return hsl
-        .withSaturation((hsl.saturation + 0.22).clamp(0.32, 0.72))
-        .withLightness(hsl.lightness.clamp(0.36, 0.52))
-        .toColor();
   }
 
   /// 精简 WakeUp 常见带【楼栋前缀】的教室名（如 `【厚德楼B(E1B)】厚德楼B501` → `厚德楼B501`），
@@ -153,7 +150,9 @@ class _CourseCardState extends State<CourseCard> {
     final cs = Theme.of(context).colorScheme;
     final course = widget.course;
     final tightDesktop = !compactPhone && widget.width < 114;
-    final isEightCharTight = tightDesktop && course.name.runes.length == 8;
+    final badgeFg = accentColor.computeLuminance() > 0.30
+        ? const Color(0xFF1C1B18)
+        : Colors.white;
 
     return Container(
       width: widget.width,
@@ -169,7 +168,7 @@ class _CourseCardState extends State<CourseCard> {
             borderRadius: BorderRadius.circular(ScheduleDim.courseCardRadius),
             border: Border.all(
               color: borderColor,
-              width: widget.selected ? 1.5 : 0.75,
+              width: (widget.selected || _focused) ? 1.5 : 0.75,
             ),
             boxShadow: widget.selected
                 ? [
@@ -210,15 +209,11 @@ class _CourseCardState extends State<CourseCard> {
                           style: TextStyle(
                             fontSize: compactPhone
                                 ? 11.5
-                                : (isEightCharTight
-                                      ? 10.6
-                                      : (tightDesktop ? 12.0 : 12.5)),
+                                : (tightDesktop ? 11.8 : 12.5),
                             fontWeight: FontWeight.w600,
                             color: cs.onSurface,
                             height: 1.25,
-                            letterSpacing: isEightCharTight
-                                ? -0.35
-                                : (tightDesktop ? -0.25 : -0.1),
+                            letterSpacing: tightDesktop ? -0.25 : -0.1,
                           ),
                           textAlign: compactPhone
                               ? TextAlign.center
@@ -284,9 +279,9 @@ class _CourseCardState extends State<CourseCard> {
                     ),
                     child: Text(
                       '+${widget.stackCount! - 1}',
-                      style: const TextStyle(
+                      style: TextStyle(
                         fontSize: 10,
-                        color: Colors.white,
+                        color: badgeFg,
                         fontWeight: FontWeight.w700,
                         fontFeatures: tabularFigureFeatures,
                       ),

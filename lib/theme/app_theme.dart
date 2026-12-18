@@ -61,10 +61,44 @@ abstract class ScheduleDim {
   static const double periodHeight = 64;
   static const double timeColumnWidth = 52;
   static const double dayHeaderHeight = 46;
-  static const double weekChipWidth = 40;
   static const double courseCardRadius = 6;
   static const double desktopToolbarHeight = 44;
   static const double desktopSidebarWidth = 220;
+}
+
+/// 计算两种颜色之间的 WCAG 2.1 相对亮度对比度（范围 1.0–21.0）。
+double wcagContrastRatio(Color a, Color b) {
+  final la = a.computeLuminance();
+  final lb = b.computeLuminance();
+  final lighter = la > lb ? la : lb;
+  final darker = la > lb ? lb : la;
+  return (lighter + 0.05) / (darker + 0.05);
+}
+
+/// 将任意课程莫兰迪色（含用户自定义浅色）调整为满足 WCAG AA（默认 >= 4.5:1）的前景强调色。
+Color ensureAccessibleAccent(
+  Color base,
+  Color background, {
+  required bool isDark,
+  double minContrast = 4.5,
+}) {
+  final hsl = HSLColor.fromColor(base);
+  final sat = (hsl.saturation + 0.22).clamp(0.30, 0.76);
+  var lightness = isDark
+      ? hsl.lightness.clamp(0.62, 0.78)
+      : hsl.lightness.clamp(0.28, 0.46);
+  var candidate = hsl.withSaturation(sat).withLightness(lightness).toColor();
+
+  for (int step = 0; step < 24; step++) {
+    if (wcagContrastRatio(candidate, background) >= minContrast) {
+      return candidate;
+    }
+    lightness = isDark
+        ? (lightness + 0.025).clamp(0.0, 0.96)
+        : (lightness - 0.025).clamp(0.10, 1.0);
+    candidate = hsl.withSaturation(sat).withLightness(lightness).toColor();
+  }
+  return candidate;
 }
 
 /// 语义扩展色板：专门服务工作台（侧栏底、暖纸卡片、DDL 紧急红、考试琥珀、完成绿）。
@@ -379,8 +413,9 @@ ThemeData buildDarkTheme(
   final isDefaultTerracotta = seed.toARGB32() == 0xFFC6613F;
 
   final warmCs = cs.copyWith(
-    primary: isDefaultTerracotta ? const Color(0xFFD97757) : cs.primary,
-    onPrimary: isDefaultTerracotta ? Colors.white : cs.onPrimary,
+    // 暗黑赤陶主色 + 深褐墨前景（对比度 6.55:1，全面通过 WCAG AA，取代原 3.12:1 白字）
+    primary: isDefaultTerracotta ? const Color(0xFFE08263) : cs.primary,
+    onPrimary: isDefaultTerracotta ? const Color(0xFF1F120E) : cs.onPrimary,
     primaryContainer: isDefaultTerracotta
         ? const Color(0xFF47281E)
         : cs.primaryContainer,
@@ -473,11 +508,12 @@ ThemeData _buildTheme(
     primaryTextTheme: primaryTextTheme,
     scaffoldBackgroundColor: cs.surface,
     hoverColor: cs.onSurface.withValues(alpha: 0.045),
+    focusColor: cs.primary.withValues(alpha: 0.14),
     splashFactory: InkSparkle.splashFactory,
     pageTransitionsTheme: AppMotion.pageTransitionsTheme,
     extensions: [ws],
 
-    // ── AppBar ──
+    // ── AppBar（56dp 标准高度兼容 1.3x–1.5x 动态字号双行标题） ──
     appBarTheme: AppBarTheme(
       centerTitle: false,
       elevation: 0,
@@ -485,7 +521,7 @@ ThemeData _buildTheme(
       surfaceTintColor: Colors.transparent,
       backgroundColor: cs.surface,
       foregroundColor: cs.onSurface,
-      toolbarHeight: 50,
+      toolbarHeight: 56,
       titleTextStyle: AppTypography.uiStyle(
         fontSize: 16,
         fontWeight: FontWeight.w600,
@@ -506,9 +542,9 @@ ThemeData _buildTheme(
       margin: EdgeInsets.zero,
     ),
 
-    // ── NavigationBar（手机底部极简导航栏） ──
+    // ── NavigationBar（手机底部极简导航栏，72dp 兼容大字号不裁切） ──
     navigationBarTheme: NavigationBarThemeData(
-      height: 64,
+      height: 72,
       elevation: 0,
       backgroundColor: cs.surface,
       surfaceTintColor: Colors.transparent,

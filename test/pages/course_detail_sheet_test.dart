@@ -6,6 +6,7 @@ import 'package:provider/provider.dart';
 import 'package:simple_schedule/models/course.dart';
 import 'package:simple_schedule/pages/course_detail_sheet.dart';
 import 'package:simple_schedule/providers/schedule_provider.dart';
+import 'package:simple_schedule/widgets/app_toast.dart';
 
 class _FakeScheduleProvider extends ScheduleProvider {
   Completer<void>? addCompleter;
@@ -83,6 +84,8 @@ void main() {
 
     expect(find.text('高等数学'), findsNothing);
     expect(find.text('已复制课程'), findsOneWidget);
+    AppToast.dismiss();
+    await tester.pump();
   });
 
   testWidgets('delete failure keeps the sheet open and reports recovery', (
@@ -109,5 +112,7 @@ void main() {
       ).onPressed,
       isNotNull,
     );
+    AppToast.dismiss();
+    await tester.pump();
   });
 }
