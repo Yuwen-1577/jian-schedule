@@ -113,9 +113,21 @@ class SettingsProvider extends ChangeNotifier {
     );
   }
 
-  Future<void> init() async {
+  Future<SharedPreferences?> _ensurePrefs() async {
+    if (_prefs != null) return _prefs;
     try {
       _prefs = await SharedPreferences.getInstance();
+    } catch (e) {
+      debugPrint('SettingsProvider._ensurePrefs failed: $e');
+    }
+    return _prefs;
+  }
+
+  Future<void> init() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      if (_disposed) return;
+      _prefs = prefs;
       final themeIndex = _prefs!.getInt('themeMode') ?? 0;
       _themeMode =
           ThemeMode.values[themeIndex.clamp(0, ThemeMode.values.length - 1)];
@@ -127,6 +139,7 @@ class SettingsProvider extends ChangeNotifier {
         debugPrint('SettingsProvider secure key read degraded: $e');
         _ocrApiKey = '';
       }
+      if (_disposed) return;
       _ocrModelName = _prefs!.getString('ocrModelName') ?? defaultAiModelName;
 
       final savedSupabaseUrl = _prefs!.getString('supabaseUrl') ?? '';
@@ -169,47 +182,50 @@ class SettingsProvider extends ChangeNotifier {
       );
       if (DesktopWindowService.isWindowsDesktop) {
         await DesktopWindowService.instance.setMinimizeToTray(_minimizeToTray);
+        if (_disposed) return;
       }
     } catch (e) {
       debugPrint('SettingsProvider.init degraded to defaults: $e');
     }
+    if (_disposed) return;
     _initialized = true;
     _safeNotify();
   }
 
   Future<void> setThemeMode(ThemeMode mode) async {
     _themeMode = mode;
-    await _prefs?.setInt('themeMode', mode.index);
+    await (await _ensurePrefs())?.setInt('themeMode', mode.index);
     _safeNotify();
   }
 
   Future<void> setShowWeekends(bool show) async {
     _showWeekends = show;
-    await _prefs?.setBool('showWeekends', show);
+    await (await _ensurePrefs())?.setBool('showWeekends', show);
     _safeNotify();
   }
 
   Future<void> setSeedColor(Color color) async {
     _seedColor = color;
-    await _prefs?.setInt('seedColor', color.toARGB32());
+    await (await _ensurePrefs())?.setInt('seedColor', color.toARGB32());
     _safeNotify();
   }
 
   Future<void> setAiRouteMode(AiRouteMode mode) async {
     _aiRouteMode = mode;
-    await _prefs?.setString('aiRouteMode', mode.name);
+    await (await _ensurePrefs())?.setString('aiRouteMode', mode.name);
     _safeNotify();
   }
 
   Future<void> setOcrApiUrl(String url) async {
     _ocrApiUrl = url;
-    await _prefs?.setString('ocrApiUrl', url);
+    await (await _ensurePrefs())?.setString('ocrApiUrl', url);
     _safeNotify();
   }
 
   Future<void> setOcrApiKey(String key) async {
-    if (_prefs != null) {
-      await _secureStorage.write(_prefs!, 'ocrApiKey', key);
+    final prefs = await _ensurePrefs();
+    if (prefs != null) {
+      await _secureStorage.write(prefs, 'ocrApiKey', key);
     }
     _ocrApiKey = key;
     _safeNotify();
@@ -217,7 +233,7 @@ class SettingsProvider extends ChangeNotifier {
 
   Future<void> setOcrModelName(String name) async {
     _ocrModelName = name;
-    await _prefs?.setString('ocrModelName', name);
+    await (await _ensurePrefs())?.setString('ocrModelName', name);
     _safeNotify();
   }
 
@@ -227,38 +243,40 @@ class SettingsProvider extends ChangeNotifier {
   }) async {
     _supabaseUrl = url.trim().replaceAll(RegExp(r'/+$'), '');
     _supabaseAnonKey = anonKey.trim();
-    await _prefs?.setString('supabaseUrl', _supabaseUrl);
-    await _prefs?.setString('supabaseAnonKey', _supabaseAnonKey);
+    final prefs = await _ensurePrefs();
+    await prefs?.setString('supabaseUrl', _supabaseUrl);
+    await prefs?.setString('supabaseAnonKey', _supabaseAnonKey);
     _safeNotify();
   }
 
   Future<void> setAiDataConsent(AiRouteMode mode, bool consented) async {
+    final prefs = await _ensurePrefs();
     if (mode == AiRouteMode.serverManaged) {
       _aiConsentServerManaged = consented;
-      await _prefs?.setBool('aiConsentServerManaged', consented);
+      await prefs?.setBool('aiConsentServerManaged', consented);
     } else {
       _aiConsentCustomApiKey = consented;
-      await _prefs?.setBool('aiConsentCustomApiKey', consented);
+      await prefs?.setBool('aiConsentCustomApiKey', consented);
     }
     _safeNotify();
   }
 
   Future<void> setAiShareWorkspaceContext(bool share) async {
     _aiShareWorkspaceContext = share;
-    await _prefs?.setBool('aiShareWorkspaceContext', share);
+    await (await _ensurePrefs())?.setBool('aiShareWorkspaceContext', share);
     _safeNotify();
   }
 
   Future<void> setDesktopRemindersEnabled(bool enabled) async {
     _desktopRemindersEnabled = enabled;
-    await _prefs?.setBool('desktopRemindersEnabled', enabled);
+    await (await _ensurePrefs())?.setBool('desktopRemindersEnabled', enabled);
     NotificationService().setDesktopRemindersEnabled(enabled);
     _safeNotify();
   }
 
   Future<void> setMinimizeToTray(bool enabled) async {
     _minimizeToTray = enabled;
-    await _prefs?.setBool('minimizeToTray', enabled);
+    await (await _ensurePrefs())?.setBool('minimizeToTray', enabled);
     if (DesktopWindowService.isWindowsDesktop) {
       await DesktopWindowService.instance.setMinimizeToTray(enabled);
     }
@@ -269,15 +287,16 @@ class SettingsProvider extends ChangeNotifier {
     if (_fontPreset == preset) return;
     _fontPreset = preset;
     AppTypography.setActivePreset(preset);
-    await _prefs?.setString('fontPreset', preset.id);
+    await (await _ensurePrefs())?.setString('fontPreset', preset.id);
     _safeNotify();
   }
 
   Future<void> resetAiDataConsents() async {
     _aiConsentServerManaged = false;
     _aiConsentCustomApiKey = false;
-    await _prefs?.setBool('aiConsentServerManaged', false);
-    await _prefs?.setBool('aiConsentCustomApiKey', false);
+    final prefs = await _ensurePrefs();
+    await prefs?.setBool('aiConsentServerManaged', false);
+    await prefs?.setBool('aiConsentCustomApiKey', false);
     _safeNotify();
   }
 }

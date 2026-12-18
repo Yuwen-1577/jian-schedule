@@ -16,17 +16,23 @@ source .env
 set +a
 
 echo "==> 1/4 等待 auth (GoTrue) 完成 auth.users 建表..."
+AUTH_READY=0
 for i in $(seq 1 30); do
   if docker exec ss_db psql -U postgres -d postgres -tAc "select to_regclass('auth.users')" | grep -q "auth.users"; then
+    AUTH_READY=1
     break
   fi
   sleep 2
 done
+if [[ "$AUTH_READY" != "1" ]]; then
+  echo "错误: 等待 60 秒后仍未检测到 auth.users，请先检查 docker compose logs auth。" >&2
+  exit 1
+fi
 
 echo "==> 2/4 同步 supabase_auth_admin / authenticator 密码与权限..."
-docker exec -i ss_db psql -U postgres -d postgres -v ON_ERROR_STOP=1 <<SQL
-ALTER USER supabase_auth_admin WITH PASSWORD '${POSTGRES_PASSWORD}';
-ALTER USER authenticator WITH PASSWORD '${POSTGRES_PASSWORD}';
+docker exec -i ss_db psql -U postgres -d postgres -v ON_ERROR_STOP=1 -v pg_pass="${POSTGRES_PASSWORD}" <<'SQL'
+SELECT format('ALTER USER supabase_auth_admin WITH PASSWORD %L', :'pg_pass') \gexec
+SELECT format('ALTER USER authenticator WITH PASSWORD %L', :'pg_pass') \gexec
 GRANT USAGE ON SCHEMA public TO anon, authenticated, service_role;
 SQL
 

@@ -133,13 +133,34 @@ class DatabaseService {
     await WorkspaceDatabaseSchema.ensureAiChatTables(db);
   }
 
+  static Future<void> _quarantineIfCorrupt(String targetPath) async {
+    final targetFile = File(targetPath);
+    if (!await targetFile.exists()) return;
+    final targetLen = await targetFile.length();
+    final isCorruptTarget =
+        targetLen == 0 ||
+        (await _hasSqliteHeader(targetFile) &&
+            !await _verifySqliteIntegrity(targetPath));
+    if (!isCorruptTarget) return;
+    final quarantinePath =
+        '$targetPath.corrupt.${DateTime.now().millisecondsSinceEpoch}';
+    try {
+      await targetFile.rename(quarantinePath);
+      await _deleteFileQuietly('$targetPath-wal');
+      await _deleteFileQuietly('$targetPath-shm');
+      debugPrint('Quarantined corrupt SQLite database to $quarantinePath');
+    } catch (e) {
+      debugPrint('Failed to quarantine corrupt DB: $e');
+    }
+  }
+
   static const List<int> _sqliteMagicHeader = <int>[
     0x53, 0x51, 0x4C, 0x69, 0x74, 0x65, 0x20, 0x66,
     0x6F, 0x72, 0x6D, 0x61, 0x74, 0x20, 0x33, 0x00,
   ];
 
   /// 解析跨平台安全持久化数据库路径：
-  /// - Android：沿用标准 `getDatabasesPath()/schedule.db`；
+  /// - Android / iOS / macOS：沿用标准 `getDatabasesPath()/schedule.db`，并在打开前执行损坏库自动隔离；
   /// - Windows（非测试环境）：落盘到 `%APPDATA%\...\schedule.db`（`getApplicationSupportDirectory`），
   ///   避免独立 Release `.exe` 在只读安装目录或不同工作目录启动时丢失数据，
   ///   并通过 `VACUUM INTO` + `PRAGMA integrity_check` + 同目录原子 `rename`
@@ -149,13 +170,17 @@ class DatabaseService {
     Future<String> Function()? appSupportDirResolver,
     Future<String> Function()? legacyDbDirResolver,
     bool? forceWindowsMode,
+    bool? forceIntegrityCheck,
   }) async {
-    final isWindowsApp =
-        forceWindowsMode ??
-        (Platform.isWindows && !Platform.environment.containsKey('FLUTTER_TEST'));
+    final isTestEnv = Platform.environment.containsKey('FLUTTER_TEST');
+    final isWindowsApp = forceWindowsMode ?? (Platform.isWindows && !isTestEnv);
     if (!isWindowsApp) {
       final dbPath = await (legacyDbDirResolver ?? getDatabasesPath)();
-      return join(dbPath, 'schedule.db');
+      final targetPath = join(dbPath, 'schedule.db');
+      if (forceIntegrityCheck ?? !isTestEnv) {
+        await _quarantineIfCorrupt(targetPath);
+      }
+      return targetPath;
     }
 
     final supportDirPath =
@@ -169,27 +194,7 @@ class DatabaseService {
     final targetFile = File(targetPath);
 
     // 若目标库为空文件或 SQLite 文件已损坏，先隔离再尝试从旧库无损恢复
-    if (await targetFile.exists()) {
-      final targetLen = await targetFile.length();
-      final isCorruptTarget =
-          targetLen == 0 ||
-          (await _hasSqliteHeader(targetFile) &&
-              !await _verifySqliteIntegrity(targetPath));
-      if (isCorruptTarget) {
-        final quarantinePath =
-            '$targetPath.corrupt.${DateTime.now().millisecondsSinceEpoch}';
-        try {
-          await targetFile.rename(quarantinePath);
-          await _deleteFileQuietly('$targetPath-wal');
-          await _deleteFileQuietly('$targetPath-shm');
-          debugPrint(
-            'Quarantined corrupt Windows SQLite database to $quarantinePath',
-          );
-        } catch (e) {
-          debugPrint('Failed to quarantine corrupt DB: $e');
-        }
-      }
-    }
+    await _quarantineIfCorrupt(targetPath);
 
     if (!await targetFile.exists()) {
       String? tempPath;

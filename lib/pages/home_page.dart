@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -12,6 +13,7 @@ import '../providers/settings_provider.dart';
 import '../providers/workspace_provider.dart';
 import '../services/database_service.dart';
 import '../services/document_extract_service.dart';
+import '../services/notification_service.dart';
 import '../services/platform_share_service.dart';
 import '../services/server_contracts.dart';
 import '../services/wakeup_bin_import_helper.dart';
@@ -58,6 +60,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   AiChatProvider? _ownedFallbackAiChat;
   StreamSubscription<List<String>>? _dropFilesSub;
   StreamSubscription<IncomingSharePayload>? _shareSub;
+  StreamSubscription<String>? _notificationTapSub;
   ScheduleProvider? _boundSchedule;
   WorkspaceProvider? _boundWorkspace;
   CloudSyncProvider? _boundCloud;
@@ -133,14 +136,91 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed && mounted) {
-      final cloud = _boundCloud;
-      if (cloud != null && cloud.isLoggedIn && cloud.isServerConfigured) {
-        unawaited(
-          cloud.syncIfDue(
-            minInterval: const Duration(minutes: 3),
-            onDataMerged: _reloadAfterCloudMerge,
-          ),
+      unawaited(_handleAppResumed());
+    }
+  }
+
+  Future<void> _handleAppResumed() async {
+    if (!mounted) return;
+    if (NotificationService.isSupportedPlatform &&
+        !Platform.environment.containsKey('FLUTTER_TEST')) {
+      await NotificationService().refreshLocalTimezone();
+    }
+    if (!mounted) return;
+    _boundSchedule?.refreshOnResume();
+    unawaited(_boundWorkspace?.reconcileTaskReminders(force: true));
+
+    final cloud = _boundCloud;
+    if (cloud != null && cloud.isLoggedIn && cloud.isServerConfigured) {
+      unawaited(
+        cloud.syncIfDue(
+          minInterval: const Duration(minutes: 3),
+          onDataMerged: _reloadAfterCloudMerge,
+        ),
+      );
+    }
+  }
+
+  Future<void> _initDeferredMobileNotifications() async {
+    if (!NotificationService.isSupportedPlatform ||
+        NotificationService.isWindowsDesktop ||
+        Platform.environment.containsKey('FLUTTER_TEST')) {
+      return;
+    }
+    try {
+      final ok = await NotificationService().initialize(
+        requestPermissionsImmediately: false,
+      );
+      if (!mounted) return;
+      if (ok) {
+        _boundSchedule?.refreshOnResume(rescheduleNotifications: true);
+        unawaited(_boundWorkspace?.reconcileTaskReminders(force: true));
+      }
+      final launchPayload = await NotificationService()
+          .takeInitialLaunchPayload();
+      if (mounted && launchPayload != null) {
+        _handleNotificationTapPayload(launchPayload);
+      }
+    } catch (e) {
+      debugPrint('Deferred mobile NotificationService init failed: $e');
+    }
+  }
+
+  void _handleNotificationTapPayload(String payload) {
+    if (!mounted) return;
+    final trimmed = payload.trim();
+    if (trimmed.isEmpty || trimmed == 'test:ping') return;
+    if (trimmed.startsWith('task:')) {
+      final taskId = trimmed.substring(5);
+      setState(() {
+        _showQuickAiOverlay = false;
+        _currentIndex = 0;
+        _lastWorkspaceIndex = 0;
+      });
+      final tasks = _boundWorkspace?.tasks ?? const [];
+      for (final t in tasks) {
+        if (t.id == taskId) {
+          AppToast.show(context, '已定位至待办「${t.title}」');
+          return;
+        }
+      }
+      return;
+    }
+    // 课程提醒 payload 为 courseId：切回课表并定位当前教学周
+    setState(() {
+      _showQuickAiOverlay = false;
+      _currentIndex = 1;
+      _lastWorkspaceIndex = 1;
+    });
+    _boundSchedule?.recalculateWeek();
+    final courses = _boundSchedule?.courses ?? const [];
+    for (final c in courses) {
+      if (c.id == trimmed) {
+        AppToast.show(
+          context,
+          '即将上课：${c.name}${c.room.isNotEmpty ? ' · ${c.room}' : ''}',
         );
+        return;
       }
     }
   }
@@ -164,9 +244,13 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         initialPrompt: payload.text,
       );
     });
+    _notificationTapSub = NotificationService().tapStream.listen(
+      _handleNotificationTapPayload,
+    );
     WidgetsBinding.instance.addPostFrameCallback((_) async {
       if (!mounted) return;
       _attachCloudAutoSync();
+      unawaited(_initDeferredMobileNotifications());
       final initial = await PlatformShareService.instance
           .consumeInitialPayload();
       if (!mounted || initial == null || initial.isEmpty) return;
@@ -187,6 +271,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     _boundCloud?.cancelPendingAutoSync();
     _dropFilesSub?.cancel();
     _shareSub?.cancel();
+    _notificationTapSub?.cancel();
     _ownedFallbackAiChat?.dispose();
     super.dispose();
   }

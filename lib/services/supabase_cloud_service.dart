@@ -256,6 +256,7 @@ class SupabaseSyncGateway implements RemoteSyncGateway {
     http.Client? client,
     this.timeout = const Duration(seconds: 30),
     this.pageSize = 500,
+    this.pushBatchSize = 500,
     this.useConditionalPushRpc = true,
   }) : _baseUrl = supabaseUrl.trim().replaceAll(RegExp(r'/+$'), ''),
        _anonKey = anonKey.trim(),
@@ -268,6 +269,8 @@ class SupabaseSyncGateway implements RemoteSyncGateway {
   final http.Client? _client;
   final Duration timeout;
   final int pageSize;
+  /// 单次推送分片上限（服务端 `sync_push_batch` 上限 1000 行，默认按 500 行安全分片防 `BATCH_TOO_LARGE`）。
+  final int pushBatchSize;
   final bool useConditionalPushRpc;
 
   @override
@@ -299,128 +302,144 @@ class SupabaseSyncGateway implements RemoteSyncGateway {
         }
         if (pgRows.isEmpty) continue;
 
-        var rpcHandled = false;
-        if (useConditionalPushRpc) {
-          final rpcUri = UnifiedAiGateway.validateSecureUri(
-            '$_baseUrl/rest/v1/rpc/sync_push_batch',
-            label: '云端同步地址',
-          );
-          final rpcRows = pgRows
-              .map(
-                (r) => {
-                  ...r,
-                  if ((r['updated_at']?.toString() ?? '').isNotEmpty)
-                    'base_updated_at': r['updated_at'],
-                },
-              )
-              .toList();
-          final rpcRes = await client
-              .post(
-                rpcUri,
-                headers: {
-                  'Content-Type': 'application/json; charset=utf-8',
-                  'apikey': _anonKey,
-                  'Authorization': 'Bearer ${session.accessToken}',
-                  'Accept': 'application/json',
-                },
-                body: jsonEncode({'p_table': table, 'p_rows': rpcRows}),
-              )
-              .timeout(timeout);
+        final effectiveBatchSize = pushBatchSize.clamp(1, 1000);
+        final tableAcks = <SyncRowAck>[];
+        final tableConflicts = <String>[];
+        var rpcAvailable = useConditionalPushRpc;
 
-          if (rpcRes.statusCode == 401) {
-            throw const CloudServerException('登录凭证已过期，请重新登录', statusCode: 401);
-          }
-          if (rpcRes.statusCode >= 200 && rpcRes.statusCode < 300) {
-            rpcHandled = true;
-            final acks = <SyncRowAck>[];
-            final conflicts = <String>[];
-            final decoded = jsonDecode(utf8.decode(rpcRes.bodyBytes));
-            if (decoded is List) {
-              for (final item in decoded) {
-                if (item is! Map) continue;
-                final id = item['id']?.toString() ?? '';
-                if (id.isEmpty) continue;
-                final status = (item['status'] ?? 'applied').toString();
-                final serverUpdated = item['server_updated_at']?.toString();
-                final isConflict = status == 'conflict_stale';
-                if (isConflict) {
-                  conflicts.add(id);
-                }
-                acks.add(
-                  SyncRowAck(
-                    id: id,
-                    expectedLocalUpdatedAt: localUpdatedById[id] ?? '',
-                    serverUpdatedAt: serverUpdated,
-                    conflictStale: isConflict,
-                  ),
-                );
-              }
+        for (var offset = 0; offset < pgRows.length; offset += effectiveBatchSize) {
+          final end = (offset + effectiveBatchSize).clamp(0, pgRows.length);
+          final chunk = pgRows.sublist(offset, end);
+
+          var rpcHandled = false;
+          if (rpcAvailable) {
+            final rpcUri = UnifiedAiGateway.validateSecureUri(
+              '$_baseUrl/rest/v1/rpc/sync_push_batch',
+              label: '云端同步地址',
+            );
+            final rpcRows = chunk
+                .map(
+                  (r) => {
+                    ...r,
+                    if ((r['updated_at']?.toString() ?? '').isNotEmpty)
+                      'base_updated_at': r['updated_at'],
+                  },
+                )
+                .toList();
+            final rpcRes = await client
+                .post(
+                  rpcUri,
+                  headers: {
+                    'Content-Type': 'application/json; charset=utf-8',
+                    'apikey': _anonKey,
+                    'Authorization': 'Bearer ${session.accessToken}',
+                    'Accept': 'application/json',
+                  },
+                  body: jsonEncode({'p_table': table, 'p_rows': rpcRows}),
+                )
+                .timeout(timeout);
+
+            if (rpcRes.statusCode == 401) {
+              throw const CloudServerException('登录凭证已过期，请重新登录', statusCode: 401);
             }
-            if (acks.isNotEmpty) acksByTable[table] = acks;
-            if (conflicts.isNotEmpty) conflictIdsByTable[table] = conflicts;
-          } else if (rpcRes.statusCode != 404) {
-            throw CloudServerException(
-              '推送表 $table 失败（HTTP ${rpcRes.statusCode}）：${_shortBody(rpcRes)}',
-              statusCode: rpcRes.statusCode,
-            );
-          }
-        }
-
-        if (!rpcHandled) {
-          // 兼容尚未部署 sync_push_batch RPC 的老后端：使用复合主键 (owner_id, id) upsert
-          final uri = UnifiedAiGateway.validateSecureUri(
-            '$_baseUrl/rest/v1/$table?on_conflict=owner_id,id',
-            label: '云端同步地址',
-          );
-          final res = await client
-              .post(
-                uri,
-                headers: {
-                  'Content-Type': 'application/json; charset=utf-8',
-                  'apikey': _anonKey,
-                  'Authorization': 'Bearer ${session.accessToken}',
-                  'Prefer': 'resolution=merge-duplicates,return=representation',
-                },
-                body: jsonEncode(pgRows),
-              )
-              .timeout(timeout);
-
-          if (res.statusCode == 401) {
-            throw const CloudServerException('登录凭证已过期，请重新登录', statusCode: 401);
-          }
-          if (res.statusCode < 200 || res.statusCode >= 300) {
-            throw CloudServerException(
-              '推送表 $table 失败（HTTP ${res.statusCode}）：${_shortBody(res)}',
-              statusCode: res.statusCode,
-            );
-          }
-
-          final serverUpdatedById = <String, String>{};
-          if (res.bodyBytes.isNotEmpty) {
-            try {
-              final decoded = jsonDecode(utf8.decode(res.bodyBytes));
+            if (rpcRes.statusCode >= 200 && rpcRes.statusCode < 300) {
+              rpcHandled = true;
+              final decoded = jsonDecode(utf8.decode(rpcRes.bodyBytes));
               if (decoded is List) {
                 for (final item in decoded) {
-                  if (item is Map) {
-                    final id = item['id']?.toString() ?? '';
-                    final ts = item['updated_at']?.toString() ?? '';
-                    if (id.isNotEmpty && ts.isNotEmpty) {
-                      serverUpdatedById[id] = ts;
+                  if (item is! Map) continue;
+                  final id = item['id']?.toString() ?? '';
+                  if (id.isEmpty) continue;
+                  final status = (item['status'] ?? 'applied').toString();
+                  final serverUpdated = item['server_updated_at']?.toString();
+                  final isConflict = status == 'conflict_stale';
+                  if (isConflict) {
+                    tableConflicts.add(id);
+                  }
+                  tableAcks.add(
+                    SyncRowAck(
+                      id: id,
+                      expectedLocalUpdatedAt: localUpdatedById[id] ?? '',
+                      serverUpdatedAt: serverUpdated,
+                      conflictStale: isConflict,
+                    ),
+                  );
+                }
+              }
+            } else if (rpcRes.statusCode == 404) {
+              rpcAvailable = false;
+            } else {
+              throw CloudServerException(
+                '推送表 $table 失败（HTTP ${rpcRes.statusCode}）：${_shortBody(rpcRes)}',
+                statusCode: rpcRes.statusCode,
+              );
+            }
+          }
+
+          if (!rpcHandled) {
+            // 兼容尚未部署 sync_push_batch RPC 的老后端：使用复合主键 (owner_id, id) 分片 upsert
+            final uri = UnifiedAiGateway.validateSecureUri(
+              '$_baseUrl/rest/v1/$table?on_conflict=owner_id,id',
+              label: '云端同步地址',
+            );
+            final res = await client
+                .post(
+                  uri,
+                  headers: {
+                    'Content-Type': 'application/json; charset=utf-8',
+                    'apikey': _anonKey,
+                    'Authorization': 'Bearer ${session.accessToken}',
+                    'Prefer':
+                        'resolution=merge-duplicates,return=representation',
+                  },
+                  body: jsonEncode(chunk),
+                )
+                .timeout(timeout);
+
+            if (res.statusCode == 401) {
+              throw const CloudServerException('登录凭证已过期，请重新登录', statusCode: 401);
+            }
+            if (res.statusCode < 200 || res.statusCode >= 300) {
+              throw CloudServerException(
+                '推送表 $table 失败（HTTP ${res.statusCode}）：${_shortBody(res)}',
+                statusCode: res.statusCode,
+              );
+            }
+
+            final serverUpdatedById = <String, String>{};
+            if (res.bodyBytes.isNotEmpty) {
+              try {
+                final decoded = jsonDecode(utf8.decode(res.bodyBytes));
+                if (decoded is List) {
+                  for (final item in decoded) {
+                    if (item is Map) {
+                      final id = item['id']?.toString() ?? '';
+                      final ts = item['updated_at']?.toString() ?? '';
+                      if (id.isNotEmpty && ts.isNotEmpty) {
+                        serverUpdatedById[id] = ts;
+                      }
                     }
                   }
                 }
-              }
-            } catch (_) {}
-          }
+              } catch (_) {}
+            }
 
-          acksByTable[table] = [
-            for (final entry in localUpdatedById.entries)
-              SyncRowAck(
-                id: entry.key,
-                expectedLocalUpdatedAt: entry.value,
-                serverUpdatedAt: serverUpdatedById[entry.key],
-              ),
-          ];
+            for (final pgRow in chunk) {
+              final id = pgRow['id']?.toString() ?? '';
+              if (id.isEmpty) continue;
+              tableAcks.add(
+                SyncRowAck(
+                  id: id,
+                  expectedLocalUpdatedAt: localUpdatedById[id] ?? '',
+                  serverUpdatedAt: serverUpdatedById[id],
+                ),
+              );
+            }
+          }
+        }
+        if (tableAcks.isNotEmpty) acksByTable[table] = tableAcks;
+        if (tableConflicts.isNotEmpty) {
+          conflictIdsByTable[table] = tableConflicts;
         }
       }
       return RemoteSyncPushResult(

@@ -27,6 +27,7 @@ import '../../widgets/app_toast.dart';
 import '../../widgets/desktop_window_bar.dart';
 import '../../widgets/motion_widgets.dart';
 import '../../widgets/restore_points_dialog.dart';
+import '../../widgets/server_health_dialog.dart';
 import '../../widgets/sync_conflicts_dialog.dart';
 import '../workspace/account_auth_dialog.dart';
 
@@ -1807,31 +1808,46 @@ class _AiAndSyncPaneState extends State<_AiAndSyncPane> {
             if (loggedIn && cloud != null)
               _PrefRow(
                 title: cloud.session!.email,
-                subtitle: [
-                  if (cloud.lastSyncedAt != null)
-                    '上次同步：${DateFormat('M/d HH:mm').format(cloud.lastSyncedAt!)}'
-                  else
-                    '已登录云端账号',
-                  if (cloud.pendingDirtyCount > 0)
-                    '待同步 ${cloud.pendingDirtyCount} 条变更'
-                  else
-                    '本机与云端一致',
-                ].join(' · '),
-                trailing: Row(
-                  mainAxisSize: MainAxisSize.min,
+                subtitle: cloud.isSessionExpired
+                    ? '登录凭证已过期，请重新登录以恢复多端同步'
+                    : [
+                        if (cloud.lastSyncedAt != null)
+                          '上次同步：${DateFormat('M/d HH:mm').format(cloud.lastSyncedAt!)}'
+                        else
+                          '已登录云端账号',
+                        if (cloud.pendingDirtyCount > 0)
+                          '待同步 ${cloud.pendingDirtyCount} 条变更'
+                        else
+                          '本机与云端一致',
+                      ].join(' · '),
+                trailing: Wrap(
+                  spacing: 8,
+                  runSpacing: 6,
                   children: [
-                    FilledButton.tonalIcon(
-                      onPressed: isSyncing ? null : () => _syncNow(cloud!),
-                      icon: isSyncing
-                          ? const SizedBox(
-                              width: 13,
-                              height: 13,
-                              child: CircularProgressIndicator(strokeWidth: 2),
-                            )
-                          : const Icon(Icons.sync_rounded, size: 15),
-                      label: Text(isSyncing ? '同步中…' : '立即同步'),
-                    ),
-                    const SizedBox(width: 8),
+                    if (cloud.isSessionExpired)
+                      FilledButton.icon(
+                        onPressed: () => AccountAuthDialog.show(
+                          context,
+                          onOpenServerSettings: () =>
+                              setState(() => _showServerConfig = true),
+                        ),
+                        icon: const Icon(Icons.login_rounded, size: 15),
+                        label: const Text('重新登录'),
+                      )
+                    else
+                      FilledButton.tonalIcon(
+                        onPressed: isSyncing ? null : () => _syncNow(cloud!),
+                        icon: isSyncing
+                            ? const SizedBox(
+                                width: 13,
+                                height: 13,
+                                child: CircularProgressIndicator(
+                                  strokeWidth: 2,
+                                ),
+                              )
+                            : const Icon(Icons.sync_rounded, size: 15),
+                        label: Text(isSyncing ? '同步中…' : '立即同步'),
+                      ),
                     OutlinedButton(
                       onPressed: isSyncing
                           ? null
@@ -1886,10 +1902,30 @@ class _AiAndSyncPaneState extends State<_AiAndSyncPane> {
                   subtitle: settings.hasCloudServerConfig
                       ? settings.supabaseUrl
                       : '正式发行包自动内置；自建 Supabase 后端可在此手动填写',
-                  trailing: TextButton(
-                    onPressed: () =>
-                        setState(() => _showServerConfig = !_showServerConfig),
-                    child: Text(_showServerConfig ? '收起' : '配置服务'),
+                  trailing: Wrap(
+                    spacing: 6,
+                    runSpacing: 6,
+                    children: [
+                      if (settings.hasCloudServerConfig)
+                        OutlinedButton.icon(
+                          onPressed: () => ServerHealthDialog.show(
+                            context,
+                            supabaseUrl: settings.supabaseUrl,
+                            supabaseAnonKey: settings.supabaseAnonKey,
+                          ),
+                          icon: const Icon(
+                            Icons.monitor_heart_outlined,
+                            size: 15,
+                          ),
+                          label: const Text('一键诊断'),
+                        ),
+                      TextButton(
+                        onPressed: () => setState(
+                          () => _showServerConfig = !_showServerConfig,
+                        ),
+                        child: Text(_showServerConfig ? '收起' : '配置服务'),
+                      ),
+                    ],
                   ),
                 ),
                 if (_showServerConfig)

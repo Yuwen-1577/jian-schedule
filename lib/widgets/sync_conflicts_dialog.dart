@@ -232,6 +232,19 @@ class _SyncConflictsDialogState extends State<SyncConflictsDialog> {
                                 overflow: TextOverflow.ellipsis,
                               ),
                             ],
+                            if (record.cloudSummary.isNotEmpty) ...[
+                              const SizedBox(height: 3),
+                              Text(
+                                '云端版本：${record.cloudSummary}',
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  color: cs.primary,
+                                  fontWeight: FontWeight.w500,
+                                ),
+                                maxLines: 2,
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                            ],
                             const SizedBox(height: 4),
                             Text(
                               '云端更新时间：${_formatServerTime(record.serverUpdatedAt)}',

@@ -45,6 +45,7 @@ class WorkspaceProvider extends ChangeNotifier {
   String? _lastScheduledTaskSignature;
   bool _loading = false;
   bool _disposed = false;
+  String? _loadError;
   String? _selectedSubjectId;
 
   void _safeNotify() {
@@ -70,6 +71,7 @@ class WorkspaceProvider extends ChangeNotifier {
 
   String get semesterId => _semesterId;
   bool get loading => _loading;
+  String? get loadError => _loadError;
   String? get selectedSubjectId => _selectedSubjectId;
   List<SubjectSummary> get subjects => List.unmodifiable(_subjects);
   List<TaskEvent> get tasks => List.unmodifiable(_tasks);
@@ -149,6 +151,13 @@ class WorkspaceProvider extends ChangeNotifier {
     if (targetSemId.isEmpty || _disposed) return;
     final gen = ++_refreshGeneration;
     _loading = true;
+    _loadError = null;
+    // 清空非活跃科目的详情缓存，防止切学期、云同步、AI 写入或跨入口刷题/笔记读到旧快照
+    _slotsCache.clear();
+    _notesCache.clear();
+    _quizCache.clear();
+    _wrongQuizCache.clear();
+    _detailGenerationBySubject.clear();
     _safeNotify();
 
     try {
@@ -205,6 +214,12 @@ class WorkspaceProvider extends ChangeNotifier {
       // 统一协调当前学期的 DDL / 考试本地提醒（覆盖手动增删改完成、切学期、云合并与导入，修复 P1-12）
       if (!_disposed && gen == _refreshGeneration && _semesterId == targetSemId) {
         await reconcileTaskReminders();
+      }
+      _loadError = null;
+    } catch (e, st) {
+      debugPrint('WorkspaceProvider.refresh failed: $e\n$st');
+      if (!_disposed && gen == _refreshGeneration) {
+        _loadError = '工作台数据加载失败：$e';
       }
     } finally {
       if (!_disposed && gen == _refreshGeneration) {
@@ -271,18 +286,24 @@ class WorkspaceProvider extends ChangeNotifier {
     if (_disposed) return;
     final detailGen = (_detailGenerationBySubject[subjectId] ?? 0) + 1;
     _detailGenerationBySubject[subjectId] = detailGen;
-    final results = await Future.wait([
-      _db.getScheduleSlotsBySubject(subjectId),
-      _db.getNotesBySubject(subjectId),
-      _db.getQuizQuestionsBySubject(subjectId),
-      _db.getQuizQuestionsBySubject(subjectId, wrongOnly: true),
-    ]);
-    if (_disposed || _detailGenerationBySubject[subjectId] != detailGen) return;
-    _slotsCache[subjectId] = results[0] as List<ScheduleSlot>;
-    _notesCache[subjectId] = results[1] as List<CourseNote>;
-    _quizCache[subjectId] = results[2] as List<QuizQuestion>;
-    _wrongQuizCache[subjectId] = results[3] as List<QuizQuestion>;
-    if (notify) _safeNotify();
+    try {
+      final results = await Future.wait([
+        _db.getScheduleSlotsBySubject(subjectId),
+        _db.getNotesBySubject(subjectId),
+        _db.getQuizQuestionsBySubject(subjectId),
+        _db.getQuizQuestionsBySubject(subjectId, wrongOnly: true),
+      ]);
+      if (_disposed || _detailGenerationBySubject[subjectId] != detailGen) {
+        return;
+      }
+      _slotsCache[subjectId] = results[0] as List<ScheduleSlot>;
+      _notesCache[subjectId] = results[1] as List<CourseNote>;
+      _quizCache[subjectId] = results[2] as List<QuizQuestion>;
+      _wrongQuizCache[subjectId] = results[3] as List<QuizQuestion>;
+      if (notify) _safeNotify();
+    } catch (e, st) {
+      debugPrint('WorkspaceProvider.loadSubjectDetail($subjectId) failed: $e\n$st');
+    }
   }
 
   // ============ 课程实体 ============

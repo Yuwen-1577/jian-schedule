@@ -37,20 +37,21 @@ Future<void> main() async {
       debugPrint('HomeWidget callback registration failed: $e');
     }
   }
-  // 本地通知服务在 Android / iOS / macOS 全平台统一初始化（P1-13），失败不阻断启动（P2-4.4）。
-  if (NotificationService.isSupportedPlatform) {
-    try {
-      await NotificationService().initialize();
-    } catch (e) {
-      debugPrint('NotificationService initialize degraded: $e');
-    }
-  }
-
   final settings = SettingsProvider();
   try {
     await settings.init();
   } catch (e) {
     debugPrint('SettingsProvider init degraded: $e');
+  }
+
+  // Windows 桌面提醒依赖已加载的 SettingsProvider 配置（修复启动竞态）；
+  // 移动端通知初始化延后至首帧渲染完成后再异步启动，避免阻塞冷启动与首帧前弹系统权限窗。
+  if (NotificationService.isWindowsDesktop) {
+    try {
+      await NotificationService().initialize();
+    } catch (e) {
+      debugPrint('NotificationService Windows initialize degraded: $e');
+    }
   }
   final cloudSync = CloudSyncProvider();
   try {
@@ -133,10 +134,10 @@ Future<void> backgroundCallback(Uri? uri) async {
       return true;
     }).toList()..sort((a, b) => a.startPeriod.compareTo(b.startPeriod));
 
-    // 同步三种 Widget
+    // 同步学期开始日期与桌面小部件（确保后台 isolate 同步后周次计算与主应用一致）
+    await WidgetService.syncSemesterStart(activeSet.semesterStart);
     await WidgetService.syncAllCourses(courses, timeSlots);
     await WidgetService.syncTodayCourses(todayCourses, timeSlots);
-    await WidgetService.syncWeekGrid(courses, currentWeek);
     await WidgetService.updateAll();
   } catch (e) {
     // 背景回调错误不影响主功能，仅记录日志

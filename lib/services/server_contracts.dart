@@ -116,6 +116,7 @@ class SyncConflictRecord {
     required this.detectedAt,
     required Map<String, dynamic> localSnapshot,
     this.localSummary = '',
+    this.cloudSummary = '',
     this.serverUpdatedAt,
   }) : localSnapshot = Map<String, dynamic>.unmodifiable(
          Map<String, dynamic>.from(localSnapshot),
@@ -125,6 +126,7 @@ class SyncConflictRecord {
   final String recordId;
   final String displayTitle;
   final String localSummary;
+  final String cloudSummary;
   final String? serverUpdatedAt;
   final DateTime detectedAt;
   final Map<String, dynamic> localSnapshot;
@@ -135,6 +137,37 @@ class SyncConflictRecord {
 
   bool get wasLocalDelete =>
       (localSnapshot['deleted_at']?.toString().trim().isNotEmpty ?? false);
+
+  Map<String, dynamic> toJson() => {
+    'table': table,
+    'recordId': recordId,
+    'displayTitle': displayTitle,
+    'localSummary': localSummary,
+    'cloudSummary': cloudSummary,
+    'serverUpdatedAt': serverUpdatedAt,
+    'detectedAt': detectedAt.toUtc().toIso8601String(),
+    'localSnapshot': localSnapshot,
+  };
+
+  static SyncConflictRecord? fromJson(Map<String, dynamic> json) {
+    final table = (json['table'] ?? '').toString().trim();
+    final recordId = (json['recordId'] ?? '').toString().trim();
+    final rawSnap = json['localSnapshot'];
+    if (table.isEmpty || recordId.isEmpty || rawSnap is! Map) return null;
+    final detectedAt =
+        DateTime.tryParse((json['detectedAt'] ?? '').toString())?.toLocal() ??
+        DateTime.now();
+    return SyncConflictRecord(
+      table: table,
+      recordId: recordId,
+      displayTitle: (json['displayTitle'] ?? recordId).toString(),
+      localSummary: (json['localSummary'] ?? '').toString(),
+      cloudSummary: (json['cloudSummary'] ?? '').toString(),
+      serverUpdatedAt: json['serverUpdatedAt']?.toString(),
+      detectedAt: detectedAt,
+      localSnapshot: Map<String, dynamic>.from(rawSnap),
+    );
+  }
 
   static String tableDisplayName(String table) => switch (table) {
     'semesters' => '学期',

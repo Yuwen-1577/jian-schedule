@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
@@ -40,6 +41,23 @@ class TaskReminderPlan {
   final DateTime reminderTime;
 }
 
+/// 通知 ID 命名空间隔离掩码：
+/// - 课程提醒：bit 30 = 0 (`0x00000000..0x3FFFFFFF`)
+/// - 任务/DDL 提醒：bit 30 = 1 (`0x40000000..0x7FFFFFFF`)
+/// 彻底避免跨类型哈希碰撞导致彼此覆盖或错误取消。
+@visibleForTesting
+const int courseNotificationIdMask = 0x3fffffff;
+
+@visibleForTesting
+const int taskNotificationIdFlag = 0x40000000;
+
+@visibleForTesting
+int normalizeCourseNotificationId(int raw) => raw & courseNotificationIdMask;
+
+@visibleForTesting
+int normalizeTaskNotificationId(int raw) =>
+    (raw & courseNotificationIdMask) | taskNotificationIdFlag;
+
 /// 纯函数：为未完成的 DDL 与考试生成有序、受配额限制的提醒计划。
 @visibleForTesting
 List<TaskReminderPlan> buildTaskReminderPlans({
@@ -73,9 +91,9 @@ List<TaskReminderPlan> buildTaskReminderPlans({
   final usedIds = <int>{};
   final plans = <TaskReminderPlan>[];
   for (final candidate in candidates.take(maxPendingNotifications)) {
-    var id = stableId('task:${candidate.task.id}');
+    var id = normalizeTaskNotificationId(stableId('task:${candidate.task.id}'));
     while (!usedIds.add(id)) {
-      id = (id + 1) & 0x7fffffff;
+      id = normalizeTaskNotificationId(id + 1);
     }
     plans.add(
       TaskReminderPlan(
@@ -168,9 +186,11 @@ List<CourseReminderPlan> buildCourseReminderPlans({
   final usedIds = <int>{};
   final plans = <CourseReminderPlan>[];
   for (final candidate in candidates.take(maxPendingNotifications)) {
-    var id = stableId('${candidate.course.id}@${candidate.week}');
+    var id = normalizeCourseNotificationId(
+      stableId('${candidate.course.id}@${candidate.week}'),
+    );
     while (!usedIds.add(id)) {
-      id = (id + 1) & 0x7fffffff;
+      id = normalizeCourseNotificationId(id + 1);
     }
     plans.add(
       CourseReminderPlan(
@@ -194,8 +214,9 @@ class NotificationService {
   // Samsung devices reject apps with 500 or more alarms. Reserve headroom for
   // task reminders (up to 64) and plugin alarms so total pending stays < 500.
   static const int androidPendingLimit = 400;
-  // Apple platforms retain at most 64 pending local notifications per app.
-  static const int darwinPendingLimit = 64;
+  // Apple platforms retain at most 64 pending local notifications per app
+  // across ALL types: reserve 40 for courses + 24 for DDL/exams = 64 total.
+  static const int darwinPendingLimit = 40;
   // Windows in-process desktop reminder scheduler has no OS alarm cap.
   static const int desktopPendingLimit = 128;
 
@@ -209,20 +230,38 @@ class NotificationService {
 
   static bool get isWindowsDesktop => !kIsWeb && Platform.isWindows;
 
+  /// 不同平台下课程提醒的默认安全上限（与 DDL/考试提醒共享平台配额，不超系统限制）。
+  static int get defaultCoursePendingLimit {
+    if (kIsWeb) return 0;
+    if (Platform.isAndroid) return androidPendingLimit;
+    if (Platform.isWindows) return desktopPendingLimit;
+    return darwinPendingLimit;
+  }
+
   /// 不同平台下 DDL/考试提醒的默认安全上限（为课程提醒留出余量）。
   static int get defaultTaskPendingLimit =>
       (!kIsWeb && (Platform.isAndroid || Platform.isWindows)) ? 64 : 24;
 
   final FlutterLocalNotificationsPlugin _plugin =
       FlutterLocalNotificationsPlugin();
+  final StreamController<String> _tapController =
+      StreamController<String>.broadcast();
   DesktopReminderScheduler? _desktopScheduler;
   bool _initialized = false;
+  bool _tzDatabaseLoaded = false;
   bool _desktopRemindersEnabled = true;
+  bool _initialLaunchPayloadConsumed = false;
+  Future<bool>? _initFuture;
   String? _lastScheduleError;
+
+  static const String _androidSmallIcon = '@drawable/ic_stat_schedule';
 
   bool get isInitialized => _initialized;
   bool get desktopRemindersEnabled => _desktopRemindersEnabled;
   String? get lastScheduleError => _lastScheduleError;
+
+  /// 通知点击事件流（payload 为 `courseId` 或 `task:<taskId>`），供 UI 路由至对应课程/待办。
+  Stream<String> get tapStream => _tapController.stream;
 
   ValueListenable<List<ScheduledReminderItem>>
       get upcomingRemindersListenable =>
@@ -244,7 +283,7 @@ class NotificationService {
     _desktopScheduler?.setEnabled(enabled);
   }
 
-  /// 发送一条即时测试提醒（Windows 端触发系统托盘通知）。
+  /// 发送一条即时测试提醒（Windows 触发系统托盘通知；Android/iOS/macOS 触发本地测试通知）。
   Future<bool> sendTestNotification() async {
     if (isWindowsDesktop) {
       return DesktopWindowService.instance.showDesktopNotification(
@@ -252,13 +291,67 @@ class NotificationService {
         body: '课前与 DDL / 考试到点提醒已就绪，开启最小化到托盘后可在后台持续提醒。',
       );
     }
-    return false;
+    if (!isSupportedPlatform) return false;
+    if (!_initialized) {
+      await initialize(requestPermissionsImmediately: true);
+    }
+    if (!_initialized) return false;
+    try {
+      await _plugin.show(
+        normalizeCourseNotificationId(0x3ffffff0),
+        '简课表 · 提醒测试',
+        '课程与 DDL / 考试到点提醒已就绪，点击可返回简课表。',
+        const NotificationDetails(
+          android: AndroidNotificationDetails(
+            'course_reminder',
+            '课程提醒',
+            channelDescription: '上课前自动提醒',
+            importance: Importance.high,
+            priority: Priority.high,
+            icon: _androidSmallIcon,
+          ),
+          iOS: DarwinNotificationDetails(
+            presentAlert: true,
+            presentBadge: true,
+            presentSound: true,
+          ),
+          macOS: DarwinNotificationDetails(
+            presentAlert: true,
+            presentBadge: true,
+            presentSound: true,
+          ),
+        ),
+        payload: 'test:ping',
+      );
+      return true;
+    } catch (e) {
+      debugPrint('sendTestNotification failed: $e');
+      return false;
+    }
   }
 
-  /// 初始化通知服务
-  Future<bool> initialize() async {
+  /// 初始化通知服务（幂等防并发；移动端可在首帧后调用以避免阻塞冷启动）。
+  Future<bool> initialize({bool requestPermissionsImmediately = false}) async {
     if (_initialized) return true;
+    final inFlight = _initFuture;
+    if (inFlight != null) return inFlight;
 
+    final future = _initializeInternal(
+      requestPermissionsImmediately: requestPermissionsImmediately,
+    );
+    _initFuture = future;
+    try {
+      return await future;
+    } finally {
+      if (identical(_initFuture, future)) {
+        _initFuture = null;
+      }
+    }
+  }
+
+  Future<bool> _initializeInternal({
+    required bool requestPermissionsImmediately,
+  }) async {
     if (isWindowsDesktop) {
       final scheduler = _ensureDesktopScheduler();
       scheduler.setEnabled(_desktopRemindersEnabled);
@@ -269,28 +362,24 @@ class NotificationService {
       return true;
     }
 
-    // 初始化时区数据
-    tz.initializeTimeZones();
-    try {
-      final localTimezone = await FlutterTimezone.getLocalTimezone();
-      tz.setLocalLocation(tz.getLocation(localTimezone.identifier));
-    } catch (e) {
-      debugPrint('获取设备时区失败，将使用 UTC: $e');
+    // 初始化时区数据并同步设备本地时区
+    if (!_tzDatabaseLoaded) {
+      tz.initializeTimeZones();
+      _tzDatabaseLoaded = true;
     }
+    await refreshLocalTimezone();
 
-    // Android 初始化
-    const androidSettings = AndroidInitializationSettings(
-      '@mipmap/ic_launcher',
+    // Android 初始化（使用纯白单色矢量小图标，避免状态栏显示为纯白方块）
+    const androidSettings = AndroidInitializationSettings(_androidSmallIcon);
+
+    // iOS / macOS 初始化（不在阻塞期强弹系统权限，按需显式申请）
+    final iosSettings = DarwinInitializationSettings(
+      requestAlertPermission: requestPermissionsImmediately,
+      requestBadgePermission: requestPermissionsImmediately,
+      requestSoundPermission: requestPermissionsImmediately,
     );
 
-    // iOS 初始化
-    const iosSettings = DarwinInitializationSettings(
-      requestAlertPermission: true,
-      requestBadgePermission: true,
-      requestSoundPermission: true,
-    );
-
-    const settings = InitializationSettings(
+    final settings = InitializationSettings(
       android: androidSettings,
       iOS: iosSettings,
       macOS: iosSettings,
@@ -303,27 +392,83 @@ class NotificationService {
         ) ??
         false;
 
-    // 请求 Android 13+ 权限
-    await _requestPermissions();
+    if (requestPermissionsImmediately) {
+      await requestPermissions();
+    }
 
     return _initialized;
   }
 
-  /// 请求通知权限
-  Future<void> _requestPermissions() async {
+  /// 刷新设备本地时区（供应用回到前台或跨时区旅行后调用，避免单次失败后永久回落 UTC）。
+  Future<bool> refreshLocalTimezone() async {
+    if (isWindowsDesktop || kIsWeb) return true;
+    if (!_tzDatabaseLoaded) {
+      tz.initializeTimeZones();
+      _tzDatabaseLoaded = true;
+    }
+    try {
+      final localTimezone = await FlutterTimezone.getLocalTimezone();
+      tz.setLocalLocation(tz.getLocation(localTimezone.identifier));
+      return true;
+    } catch (e) {
+      debugPrint('刷新设备时区失败，保持当前时区: $e');
+      return false;
+    }
+  }
+
+  /// 显式申请通知权限（Android 13+ POST_NOTIFICATIONS / iOS & macOS 提醒权限）。
+  Future<bool> requestPermissions() async {
+    if (isWindowsDesktop) return _desktopRemindersEnabled;
+    if (!_initialized) {
+      await initialize(requestPermissionsImmediately: false);
+    }
     final android = _plugin
         .resolvePlatformSpecificImplementation<
           AndroidFlutterLocalNotificationsPlugin
         >();
     if (android != null) {
-      await android.requestNotificationsPermission();
+      return await android.requestNotificationsPermission() ?? false;
     }
+    final ios = _plugin
+        .resolvePlatformSpecificImplementation<
+          IOSFlutterLocalNotificationsPlugin
+        >();
+    if (ios != null) {
+      return await ios.requestPermissions(
+            alert: true,
+            badge: true,
+            sound: true,
+          ) ??
+          false;
+    }
+    return true;
   }
 
-  /// 通知点击回调
+  /// 获取因点击通知冷启动应用时的 payload（仅消费一次）。
+  Future<String?> takeInitialLaunchPayload() async {
+    if (_initialLaunchPayloadConsumed || isWindowsDesktop || kIsWeb) {
+      return null;
+    }
+    _initialLaunchPayloadConsumed = true;
+    try {
+      final details = await _plugin.getNotificationAppLaunchDetails();
+      if (details?.didNotificationLaunchApp ?? false) {
+        final payload = details?.notificationResponse?.payload?.trim();
+        if (payload != null && payload.isNotEmpty) return payload;
+      }
+    } catch (e) {
+      debugPrint('getNotificationAppLaunchDetails failed: $e');
+    }
+    return null;
+  }
+
+  /// 通知点击回调：推送 payload 给主界面完成路由。
   void _onNotificationTapped(NotificationResponse response) {
-    // 打开 app 即可，不需要特殊处理
-    debugPrint('Notification tapped: ${response.payload}');
+    final payload = response.payload?.trim();
+    debugPrint('Notification tapped: $payload');
+    if (payload != null && payload.isNotEmpty && !_tapController.isClosed) {
+      _tapController.add(payload);
+    }
   }
 
   /// Schedules the nearest future reminders across the remaining semester.
@@ -394,7 +539,7 @@ class NotificationService {
               channelDescription: '上课前自动提醒',
               importance: Importance.high,
               priority: Priority.high,
-              icon: '@mipmap/ic_launcher',
+              icon: _androidSmallIcon,
             ),
             iOS: DarwinNotificationDetails(
               presentAlert: true,
@@ -500,7 +645,7 @@ class NotificationService {
               channelDescription: '作业截止与考试前自动提醒',
               importance: Importance.high,
               priority: Priority.high,
-              icon: '@mipmap/ic_launcher',
+              icon: _androidSmallIcon,
             ),
             iOS: DarwinNotificationDetails(
               presentAlert: true,

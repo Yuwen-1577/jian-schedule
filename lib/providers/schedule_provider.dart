@@ -133,9 +133,25 @@ class ScheduleProvider extends ChangeNotifier {
     if (set != null) {
       set.semesterStart = normalized;
       await _db.updateScheduleSet(set);
+      if (_disposed) return;
     }
     recalculateWeek();
     _syncAll();
+  }
+
+  /// 应用回到前台或跨天/跨时区时调用：若日期已跨越自然日，自动校准当前教学周，并重新对齐小部件与提醒排程。
+  void refreshOnResume({bool rescheduleNotifications = true}) {
+    if (_disposed || !_initialized) return;
+    final today = _dateOnly(DateTime.now());
+    final dayChanged = today != _selectedDate;
+    if (dayChanged) {
+      _selectedDate = today;
+      _viewedWeek = calculateCurrentWeek(_semesterStart);
+      _safeNotify();
+    }
+    if (dayChanged || rescheduleNotifications) {
+      _syncAll();
+    }
   }
 
   // 加载数据（带世代保护 + 失败降级重试，防止并发切换学期/刷新时旧结果回写或启动死锁，修复 P1-14/P2-4.4）
@@ -215,7 +231,7 @@ class ScheduleProvider extends ChangeNotifier {
   Future<void> _loadCoursesForActiveSet() async {
     final targetSetId = _activeSetId;
     final loaded = await _db.getCoursesBySet(targetSetId);
-    if (_activeSetId != targetSetId) return;
+    if (_disposed || _activeSetId != targetSetId) return;
     _courses = loaded;
   }
 
@@ -232,13 +248,13 @@ class ScheduleProvider extends ChangeNotifier {
     if (normalized != targetSet.semesterStart) {
       targetSet.semesterStart = normalized;
       await _db.updateScheduleSet(targetSet);
-      if (gen != _loadGeneration) return;
+      if (_disposed || gen != _loadGeneration) return;
     }
 
     final fetchedCourses = await _db.getCoursesBySet(targetSetId);
-    if (gen != _loadGeneration) return;
+    if (_disposed || gen != _loadGeneration) return;
     final fetchedTimeSlots = await _db.getTimeSlots(semesterId: targetSetId);
-    if (gen != _loadGeneration) return;
+    if (_disposed || gen != _loadGeneration) return;
 
     // 持久化当前活跃集 ID，供小部件背景回调读取
     await _prefs?.setString('activeSetId', targetSetId);
@@ -266,6 +282,7 @@ class ScheduleProvider extends ChangeNotifier {
       sortOrder: maxOrder + 1,
     );
     await _db.insertScheduleSet(set);
+    if (_disposed) return set;
     _scheduleSets.add(set);
     _safeNotify();
     return set;
@@ -276,6 +293,7 @@ class ScheduleProvider extends ChangeNotifier {
     final set = _scheduleSets.firstWhere((s) => s.id == id);
     set.name = name;
     await _db.updateScheduleSet(set);
+    if (_disposed) return;
     _safeNotify();
   }
 
@@ -283,6 +301,7 @@ class ScheduleProvider extends ChangeNotifier {
   Future<void> deleteSet(String id) async {
     if (_scheduleSets.length <= 1) return; // 不能删除最后一个
     await _db.deleteScheduleSet(id);
+    if (_disposed) return;
     _scheduleSets.removeWhere((s) => s.id == id);
     // 如果删除的是当前活动集，切换到第一个（switchSet 内部已通知）
     if (_activeSetId == id && _scheduleSets.isNotEmpty) {
@@ -398,9 +417,11 @@ class ScheduleProvider extends ChangeNotifier {
   // 导入 JSON（v3.0 全量工作台或 v1.0/v2.0 历史备份）
   Future<Map<String, dynamic>> importJson(String jsonStr) async {
     final result = await _db.importFromJson(jsonStr);
+    if (_disposed) return result;
     final activeSemId = result['activeSemesterId'] as String?;
     if (activeSemId != null && activeSemId.isNotEmpty) {
       _prefs ??= await SharedPreferences.getInstance();
+      if (_disposed) return result;
       await _prefs?.setString('activeSetId', activeSemId);
       _activeSetId = activeSemId;
     }
@@ -431,9 +452,11 @@ class ScheduleProvider extends ChangeNotifier {
       filePath,
       restorePointDirResolver: restorePointDirResolver,
     );
+    if (_disposed) return result;
     final activeSemId = result['activeSemesterId'] as String?;
     if (activeSemId != null && activeSemId.isNotEmpty) {
       _prefs ??= await SharedPreferences.getInstance();
+      if (_disposed) return result;
       await _prefs?.setString('activeSetId', activeSemId);
       _activeSetId = activeSemId;
     }
@@ -453,7 +476,9 @@ class ScheduleProvider extends ChangeNotifier {
   // 原生导入 WakeUp .bin：以独立新学期写入并自动切换，不覆盖其他学期
   Future<Semester> importWakeupBin(WakeupBinImportResult result) async {
     final semester = await _db.importWakeupResult(result);
+    if (_disposed) return semester;
     _scheduleSets = await _db.getScheduleSets();
+    if (_disposed) return semester;
     await switchSet(semester.id);
     return semester;
   }
@@ -461,10 +486,13 @@ class ScheduleProvider extends ChangeNotifier {
   /// 清空现有数据并载入一套完整 2026 秋季学期演示工作台数据（含课表、DDL/考试、Markdown 笔记与多题型题库）。
   Future<void> resetToDemoWorkspace() async {
     final targetId = await DemoWorkspaceSeeder.resetAndSeedShowcase(_db);
+    if (_disposed) return;
     _prefs ??= await SharedPreferences.getInstance();
+    if (_disposed) return;
     await _prefs?.setString('activeSetId', targetId);
     _activeSetId = targetId;
     await loadData();
+    if (_disposed) return;
     _selectedDate = _dateOnly(DateTime.now());
     _viewedWeek = calculateCurrentWeek(_semesterStart);
     _syncAll();
@@ -484,7 +512,9 @@ class ScheduleProvider extends ChangeNotifier {
     if (coursesToInsert.isEmpty) return 0;
 
     await _db.insertCourses(coursesToInsert);
+    if (_disposed) return coursesToInsert.length;
     await _loadCoursesForActiveSet();
+    if (_disposed) return coursesToInsert.length;
     _safeNotify();
     _syncAll();
     return coursesToInsert.length;
@@ -536,16 +566,11 @@ class ScheduleProvider extends ChangeNotifier {
       return;
     }
     try {
-      final pendingLimit = Platform.isAndroid
-          ? NotificationService.androidPendingLimit
-          : (Platform.isWindows
-                ? NotificationService.desktopPendingLimit
-                : NotificationService.darwinPendingLimit);
       await NotificationService().scheduleFutureReminders(
         courses: _courses,
         timeSlots: _timeSlots,
         semesterStart: _semesterStart,
-        maxPendingNotifications: pendingLimit,
+        maxPendingNotifications: NotificationService.defaultCoursePendingLimit,
       );
     } catch (e) {
       debugPrint('通知调度失败: $e');

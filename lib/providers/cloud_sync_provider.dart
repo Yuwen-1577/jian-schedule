@@ -41,9 +41,15 @@ class CloudSyncProvider extends ChangeNotifier {
 
   static const _prefSessionKey = 'cloud_auth_session_v1';
   static const _prefCursorPrefix = 'cloud_sync_cursors_v2_';
+  static const _prefConflictsPrefix = 'cloud_sync_conflicts_v1_';
   static const _maxStoredConflicts = 50;
   static const Duration _tokenRefreshLeadTime = Duration(seconds: 60);
   static const Duration defaultAutoSyncDebounce = Duration(seconds: 4);
+  static const List<Duration> _retryBackoffSchedule = [
+    Duration(seconds: 30),
+    Duration(minutes: 2),
+    Duration(minutes: 5),
+  ];
 
   final DatabaseService _db;
   final AuthGateway? _injectedAuthGateway;
@@ -61,10 +67,13 @@ class CloudSyncProvider extends ChangeNotifier {
   List<SyncConflictRecord> _recentConflicts = [];
   int _pendingDirtyCount = 0;
   String? _lastError;
+  bool _sessionExpired = false;
   bool _disposed = false;
   int _authGeneration = 0;
+  int _consecutiveBgFailures = 0;
   Future<void> _opQueue = Future<void>.value();
   Timer? _autoSyncTimer;
+  Timer? _retryTimer;
   VoidCallback? _boundDataMergedCallback;
   bool _autoSyncRunning = false;
 
@@ -87,6 +96,22 @@ class CloudSyncProvider extends ChangeNotifier {
     return '$_prefCursorPrefix$encoded';
   }
 
+  String _scopedConflictsKey(String serverOrigin, String userId) {
+    final scope = '${serverOrigin.isEmpty ? 'local' : serverOrigin}|$userId';
+    final encoded = base64UrlEncode(utf8.encode(scope));
+    return '$_prefConflictsPrefix$encoded';
+  }
+
+  Future<SharedPreferences?> _ensurePrefs() async {
+    if (_prefs != null) return _prefs;
+    try {
+      _prefs = await SharedPreferences.getInstance();
+    } catch (e) {
+      debugPrint('CloudSyncProvider._ensurePrefs failed: $e');
+    }
+    return _prefs;
+  }
+
   Future<T> _runExclusive<T>(Future<T> Function() action) {
     final completer = Completer<T>();
     _opQueue = _opQueue.then((_) async {
@@ -101,6 +126,7 @@ class CloudSyncProvider extends ChangeNotifier {
 
   AuthSession? get session => _session;
   bool get isLoggedIn => _session != null;
+  bool get isSessionExpired => _sessionExpired;
   bool get isServerConfigured =>
       (_injectedAuthGateway != null && _injectedSyncGateway != null) ||
       (_supabaseUrl.trim().isNotEmpty && _supabaseAnonKey.trim().isNotEmpty);
@@ -122,6 +148,8 @@ class CloudSyncProvider extends ChangeNotifier {
     _disposed = true;
     _autoSyncTimer?.cancel();
     _autoSyncTimer = null;
+    _retryTimer?.cancel();
+    _retryTimer = null;
     super.dispose();
   }
 
@@ -133,6 +161,8 @@ class CloudSyncProvider extends ChangeNotifier {
   void cancelPendingAutoSync() {
     _autoSyncTimer?.cancel();
     _autoSyncTimer = null;
+    _retryTimer?.cancel();
+    _retryTimer = null;
   }
 
   Future<void> init({
@@ -181,6 +211,7 @@ class CloudSyncProvider extends ChangeNotifier {
 
     if (_session != null) {
       _loadScopedCursors(currentOrigin, _session!.userId);
+      _loadScopedConflicts(currentOrigin, _session!.userId);
     } else {
       _tableCursors = {};
       _recentConflicts = [];
@@ -215,6 +246,8 @@ class CloudSyncProvider extends ChangeNotifier {
       _lastCursor = null;
       _lastSyncedAt = null;
       _lastError = null;
+      _sessionExpired = false;
+      _consecutiveBgFailures = 0;
       _status = CloudSyncStatus.offlineLocal;
       AiQuotaStore.instance.clear();
       unawaited(_prefs?.remove(_prefSessionKey));
@@ -253,8 +286,9 @@ class CloudSyncProvider extends ChangeNotifier {
   }
 
   Future<void> _saveScopedCursors(String serverOrigin, String userId) async {
-    if (_prefs == null) return;
-    await _prefs!.setString(
+    final prefs = await _ensurePrefs();
+    if (prefs == null) return;
+    await prefs.setString(
       _scopedCursorKey(serverOrigin, userId),
       jsonEncode({
         'serverCursor': _lastCursor?.toUtc().toIso8601String(),
@@ -264,6 +298,48 @@ class CloudSyncProvider extends ChangeNotifier {
             entry.key: entry.value.toJson(),
         },
       }),
+    );
+  }
+
+  void _loadScopedConflicts(String serverOrigin, String userId) {
+    _recentConflicts = [];
+    final raw = _prefs?.getString(_scopedConflictsKey(serverOrigin, userId));
+    if (raw == null || raw.isEmpty) return;
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is List) {
+        final loaded = <SyncConflictRecord>[];
+        for (final item in decoded) {
+          if (item is Map) {
+            final parsed = SyncConflictRecord.fromJson(
+              Map<String, dynamic>.from(item),
+            );
+            if (parsed != null) loaded.add(parsed);
+          }
+        }
+        _recentConflicts = loaded.length > _maxStoredConflicts
+            ? loaded.sublist(0, _maxStoredConflicts)
+            : loaded;
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _saveScopedConflicts() async {
+    final active = _session;
+    if (active == null) return;
+    final prefs = await _ensurePrefs();
+    if (prefs == null) return;
+    final key = _scopedConflictsKey(
+      normalizeServerOrigin(_supabaseUrl),
+      active.userId,
+    );
+    if (_recentConflicts.isEmpty) {
+      await prefs.remove(key);
+      return;
+    }
+    await prefs.setString(
+      key,
+      jsonEncode(_recentConflicts.map((c) => c.toJson()).toList()),
     );
   }
 
@@ -316,9 +392,12 @@ class CloudSyncProvider extends ChangeNotifier {
         throw const CloudServerException('登录过程已被取消');
       }
       await _persistSession(session, serverOrigin: origin);
+      _sessionExpired = false;
+      _consecutiveBgFailures = 0;
       await _db.claimLocalDataForOwner(session.userId);
       await _db.ensureActiveSemesterForOwner(session.userId);
       _loadScopedCursors(origin, session.userId);
+      _loadScopedConflicts(origin, session.userId);
       return await syncNow(onDataMerged: onDataMerged);
     } catch (e) {
       if (gen == _authGeneration) {
@@ -356,9 +435,12 @@ class CloudSyncProvider extends ChangeNotifier {
         throw const CloudServerException('注册过程已被取消');
       }
       await _persistSession(session, serverOrigin: origin);
+      _sessionExpired = false;
+      _consecutiveBgFailures = 0;
       await _db.claimLocalDataForOwner(session.userId);
       await _db.ensureActiveSemesterForOwner(session.userId);
       _loadScopedCursors(origin, session.userId);
+      _loadScopedConflicts(origin, session.userId);
       return await syncNow(onDataMerged: onDataMerged);
     } catch (e) {
       if (gen == _authGeneration) {
@@ -414,12 +496,15 @@ class CloudSyncProvider extends ChangeNotifier {
           return null;
         }
         await _persistSession(refreshed, serverOrigin: origin);
+        _sessionExpired = false;
         _safeNotify();
         return refreshed.accessToken;
       } on CloudServerException catch (e) {
-        // Refresh Token 已被服务端吊销或过期（400/401）：明确报错提示重新登录
+        // Refresh Token 已被服务端吊销或过期（400/401）：标记需重新登录，阻止后台无限重打
         if (e.statusCode == 400 || e.statusCode == 401) {
           if (gen == _authGeneration) {
+            _sessionExpired = true;
+            cancelPendingAutoSync();
             _lastError = '登录凭证已过期，请重新登录';
             _status = CloudSyncStatus.error;
             _safeNotify();
@@ -473,7 +558,9 @@ class CloudSyncProvider extends ChangeNotifier {
     Duration debounce = defaultAutoSyncDebounce,
     VoidCallback? onDataMerged,
   }) {
-    if (_disposed || !isLoggedIn || !isServerConfigured) return;
+    if (_disposed || !isLoggedIn || !isServerConfigured || _sessionExpired) {
+      return;
+    }
     if (onDataMerged != null) {
       _boundDataMergedCallback = onDataMerged;
     }
@@ -489,14 +576,18 @@ class CloudSyncProvider extends ChangeNotifier {
     Duration minInterval = const Duration(minutes: 3),
     VoidCallback? onDataMerged,
   }) async {
-    if (_disposed || !isLoggedIn || !isServerConfigured) return;
+    if (_disposed || !isLoggedIn || !isServerConfigured || _sessionExpired) {
+      return;
+    }
     if (onDataMerged != null) {
       _boundDataMergedCallback = onDataMerged;
     }
     if (_status == CloudSyncStatus.syncing || _autoSyncRunning) return;
 
     await refreshPendingDirtyCount();
-    if (_disposed || !isLoggedIn || !isServerConfigured) return;
+    if (_disposed || !isLoggedIn || !isServerConfigured || _sessionExpired) {
+      return;
+    }
 
     final neverSynced = _lastSyncedAt == null;
     final hasDirty = _pendingDirtyCount > 0;
@@ -509,15 +600,35 @@ class CloudSyncProvider extends ChangeNotifier {
   }
 
   Future<void> _runSilentBackgroundSync({VoidCallback? onDataMerged}) async {
-    if (_disposed || !isLoggedIn || !isServerConfigured || _autoSyncRunning) {
+    if (_disposed ||
+        !isLoggedIn ||
+        !isServerConfigured ||
+        _sessionExpired ||
+        _autoSyncRunning) {
       return;
     }
     _autoSyncRunning = true;
     try {
       await syncNow(onDataMerged: onDataMerged ?? _boundDataMergedCallback);
+      _consecutiveBgFailures = 0;
+      _retryTimer?.cancel();
+      _retryTimer = null;
     } catch (e) {
-      // 后台自动同步失败时仅记录状态（离线可继续本地使用），不抛出未捕获异步异常
+      // 后台自动同步失败时仅记录状态（离线可继续本地使用），并按有界指数退避预约重试
       debugPrint('CloudSyncProvider background auto-sync skipped/failed: $e');
+      if (!_disposed &&
+          isLoggedIn &&
+          !_sessionExpired &&
+          _pendingDirtyCount > 0 &&
+          _consecutiveBgFailures < _retryBackoffSchedule.length) {
+        final delay = _retryBackoffSchedule[_consecutiveBgFailures];
+        _consecutiveBgFailures++;
+        _retryTimer?.cancel();
+        _retryTimer = Timer(delay, () {
+          _retryTimer = null;
+          unawaited(_runSilentBackgroundSync(onDataMerged: onDataMerged));
+        });
+      }
     } finally {
       _autoSyncRunning = false;
     }
@@ -531,10 +642,11 @@ class CloudSyncProvider extends ChangeNotifier {
   Future<CloudSyncSummary> _syncNowInternal({
     VoidCallback? onDataMerged,
   }) async {
-    var activeSession = _session;
-    if (activeSession == null) {
+    final initialSession = _session;
+    if (initialSession == null) {
       throw const CloudServerException('请先登录账号后再执行云端同步');
     }
+    AuthSession activeSession = initialSession;
 
     final gen = _authGeneration;
     final origin = normalizeServerOrigin(_supabaseUrl);
@@ -548,29 +660,72 @@ class CloudSyncProvider extends ChangeNotifier {
     _safeNotify();
 
     try {
-      // 1. 如 Access Token 已过期或即将在 60 秒内过期且持有 refreshToken，自动静默续期
-      if (activeSession.willExpireWithin(_tokenRefreshLeadTime) &&
-          (activeSession.refreshToken?.isNotEmpty ?? false)) {
+      var refreshedInThisSync = false;
+
+      Future<AuthSession?> tryRefreshAfter401() async {
+        if (refreshedInThisSync) return null;
+        final rt = activeSession.refreshToken?.trim() ?? '';
+        if (rt.isEmpty) return null;
         final auth = _resolveAuthGateway();
-        if (auth is SupabaseAuthGateway) {
-          final refreshed = await auth.refreshSession(
-            activeSession.refreshToken!,
-          );
+        if (auth is! SupabaseAuthGateway) return null;
+        refreshedInThisSync = true;
+        try {
+          final refreshed = await auth.refreshSession(rt);
           if (isStale()) {
             throw const CloudServerException('会话已变更，已中止在途同步');
           }
           await _persistSession(refreshed, serverOrigin: origin);
+          _sessionExpired = false;
           activeSession = refreshed;
+          return refreshed;
+        } on CloudServerException catch (e) {
+          if (e.statusCode == 400 || e.statusCode == 401) {
+            if (!isStale()) {
+              _sessionExpired = true;
+              cancelPendingAutoSync();
+            }
+          }
+          rethrow;
         }
+      }
+
+      // 1. 如 Access Token 已过期或即将在 60 秒内过期且持有 refreshToken，自动静默续期
+      if (activeSession.willExpireWithin(_tokenRefreshLeadTime) &&
+          (activeSession.refreshToken?.isNotEmpty ?? false)) {
+        await tryRefreshAfter401();
       }
 
       final syncGateway = _resolveSyncGateway();
 
+      Future<T> runWith401Retry<T>(
+        Future<T> Function(AuthSession current) call,
+      ) async {
+        try {
+          return await call(activeSession);
+        } on CloudServerException catch (e) {
+          if (e.statusCode == 401) {
+            final next = await tryRefreshAfter401();
+            if (next != null) {
+              return await call(next);
+            }
+            if (!isStale()) {
+              _sessionExpired = true;
+              cancelPendingAutoSync();
+            }
+          }
+          rethrow;
+        }
+      }
+
       // 2. 先 PULL 远端增量并按 LWW 合并（P1-01：防止离线旧本地覆盖远端新版本）
-      final pullResult = await syncGateway.pullChanges(
-        session: activeSession,
-        since: _lastCursor,
-        tableCursors: Map<String, TableSyncCursor>.unmodifiable(_tableCursors),
+      final pullResult = await runWith401Retry(
+        (s) => syncGateway.pullChanges(
+          session: s,
+          since: _lastCursor,
+          tableCursors: Map<String, TableSyncCursor>.unmodifiable(
+            _tableCursors,
+          ),
+        ),
       );
       if (isStale()) {
         throw const CloudServerException('会话已变更，已中止在途同步');
@@ -583,13 +738,14 @@ class CloudSyncProvider extends ChangeNotifier {
       _mergePullCursors(pullResult);
 
       // 3. 收集仍然为脏的本地记录并按父→子外键拓扑序条件推送（P1-01/P1-03/P1-06）
-      final dirty = await _db.collectDirtyChanges(ownerId: activeSession.userId);
+      final dirty = await _db.collectDirtyChanges(
+        ownerId: activeSession.userId,
+      );
       var pushedCount = 0;
       var conflictCount = 0;
       if (!dirty.isEmpty) {
-        final pushResult = await syncGateway.pushChanges(
-          session: activeSession,
-          changeSet: dirty,
+        final pushResult = await runWith401Retry(
+          (s) => syncGateway.pushChanges(session: s, changeSet: dirty),
         );
         if (isStale()) {
           throw const CloudServerException('会话已变更，已中止在途同步');
@@ -607,11 +763,13 @@ class CloudSyncProvider extends ChangeNotifier {
           );
           conflictCount = captured.records.length;
 
-          final conflictPull = await syncGateway.pullChanges(
-            session: activeSession,
-            since: _lastCursor,
-            tableCursors: Map<String, TableSyncCursor>.unmodifiable(
-              _tableCursors,
+          final conflictPull = await runWith401Retry(
+            (s) => syncGateway.pullChanges(
+              session: s,
+              since: _lastCursor,
+              tableCursors: Map<String, TableSyncCursor>.unmodifiable(
+                _tableCursors,
+              ),
             ),
           );
           if (!isStale()) {
@@ -622,7 +780,12 @@ class CloudSyncProvider extends ChangeNotifier {
                   captured.forceOverwriteExpected,
             );
             _mergePullCursors(conflictPull);
-            _recordConflicts(captured.records);
+            final enrichedRecords = _attachCloudSummaries(
+              captured.records,
+              conflictPull.tables,
+            );
+            _recordConflicts(enrichedRecords);
+            await _saveScopedConflicts();
           }
         }
       }
@@ -632,6 +795,8 @@ class CloudSyncProvider extends ChangeNotifier {
       }
 
       _lastSyncedAt = DateTime.now();
+      _sessionExpired = false;
+      _consecutiveBgFailures = 0;
       await _saveScopedCursors(origin, activeSession.userId);
 
       final remainingDirty = await _db.collectDirtyChanges(
@@ -680,6 +845,7 @@ class CloudSyncProvider extends ChangeNotifier {
   void acknowledgeConflicts() {
     if (_recentConflicts.isEmpty) return;
     _recentConflicts = [];
+    unawaited(_saveScopedConflicts());
     _safeNotify();
   }
 
@@ -690,6 +856,7 @@ class CloudSyncProvider extends ChangeNotifier {
         .where((item) => item.key != conflict.key)
         .toList();
     if (_recentConflicts.length != before) {
+      unawaited(_saveScopedConflicts());
       _safeNotify();
     }
   }
@@ -713,6 +880,7 @@ class CloudSyncProvider extends ChangeNotifier {
       _recentConflicts = _recentConflicts
           .where((item) => item.key != conflict.key)
           .toList();
+      await _saveScopedConflicts();
       await refreshPendingDirtyCount();
       onDataMerged?.call();
       _safeNotify();
@@ -793,6 +961,37 @@ class CloudSyncProvider extends ChangeNotifier {
     return (records: records, forceOverwriteExpected: forceOverwriteExpected);
   }
 
+  List<SyncConflictRecord> _attachCloudSummaries(
+    List<SyncConflictRecord> records,
+    Map<String, List<Map<String, dynamic>>> pulledTables,
+  ) {
+    if (records.isEmpty || pulledTables.isEmpty) return records;
+    return records.map((record) {
+      final tableRows = pulledTables[record.table];
+      if (tableRows == null || tableRows.isEmpty) return record;
+      Map<String, dynamic>? matched;
+      for (final row in tableRows) {
+        if (row['id']?.toString() == record.recordId) {
+          matched = row;
+          break;
+        }
+      }
+      if (matched == null) return record;
+      final cloudDesc = _describeConflictRow(record.table, matched);
+      return SyncConflictRecord(
+        table: record.table,
+        recordId: record.recordId,
+        displayTitle: record.displayTitle,
+        localSummary: record.localSummary,
+        cloudSummary: cloudDesc.summary.replaceFirst('本机操作：', '云端状态：'),
+        serverUpdatedAt:
+            record.serverUpdatedAt ?? matched['updated_at']?.toString(),
+        detectedAt: record.detectedAt,
+        localSnapshot: record.localSnapshot,
+      );
+    }).toList();
+  }
+
   void _recordConflicts(List<SyncConflictRecord> incoming) {
     if (incoming.isEmpty) return;
     final byKey = <String, SyncConflictRecord>{};
@@ -820,9 +1019,14 @@ class CloudSyncProvider extends ChangeNotifier {
     switch (table) {
       case 'semesters':
         final name = clean(row['name']);
+        final startDate = clean(row['semester_start']).isNotEmpty
+            ? clean(row['semester_start'])
+            : clean(row['start_date']);
         return (
           title: name.isEmpty ? '未命名学期' : name,
-          summary: deleted ? '本机操作：删除该学期' : '开学日 ${clean(row['start_date'])}',
+          summary: deleted
+              ? '本机操作：删除该学期'
+              : (startDate.isEmpty ? '学期信息已修改' : '开学日 $startDate'),
         );
       case 'semester_time_slots':
         final period = clean(row['period']);
@@ -908,9 +1112,12 @@ class CloudSyncProvider extends ChangeNotifier {
     _lastCursor = null;
     _lastSyncedAt = null;
     _lastError = null;
+    _sessionExpired = false;
+    _consecutiveBgFailures = 0;
     _status = CloudSyncStatus.offlineLocal;
     AiQuotaStore.instance.clear();
-    await _prefs?.remove(_prefSessionKey);
+    final prefs = await _ensurePrefs();
+    await prefs?.remove(_prefSessionKey);
     await _db.clearCurrentOwnerId();
     _safeNotify();
     try {
@@ -923,9 +1130,10 @@ class CloudSyncProvider extends ChangeNotifier {
     required String serverOrigin,
   }) async {
     _session = session;
-    if (_prefs == null) return;
+    final prefs = await _ensurePrefs();
+    if (prefs == null) return;
     await _secureStorage.write(
-      _prefs!,
+      prefs,
       _prefSessionKey,
       jsonEncode({
         'userId': session.userId,

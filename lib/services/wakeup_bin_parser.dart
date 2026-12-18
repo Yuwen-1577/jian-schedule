@@ -208,6 +208,7 @@ class WakeupBinParser {
     final scheduleSlots = <ScheduleSlot>[];
     var droppedOwnTime = 0;
     var droppedOverflow = 0;
+    var droppedInvalid = 0;
     var clampedCount = 0;
 
     for (final item in items) {
@@ -218,14 +219,24 @@ class WakeupBinParser {
 
       final day = _toInt(item['day']);
       final startNode = _toInt(item['startNode']);
-      if (day == null || day < 1 || day > 7) continue;
-      if (startNode == null || startNode < 1) continue;
+      if (day == null || day < 1 || day > 7 || startNode == null || startNode < 1) {
+        droppedInvalid++;
+        continue;
+      }
       if (startNode > maxPeriod) {
         droppedOverflow++;
         continue;
       }
 
-      var duration = _toInt(item['stepDuration']) ?? durationPerItem;
+      // 兼容两种 WakeUp .bin 方言：
+      // 1) 标准 WakeUp 导出同时包含 `type`（0全周/1单周/2双周）和 `step`（连续节数）；
+      // 2) 精简方言省略 `type`，将 `step` 用作周步长、`stepDuration` 用作连续节数。
+      final hasWeekType = item.containsKey('type');
+      var duration = hasWeekType
+          ? (_toInt(item['stepDuration']) ??
+                _toInt(item['step']) ??
+                durationPerItem)
+          : (_toInt(item['stepDuration']) ?? durationPerItem);
       if (duration < 1) duration = 1;
       if (startNode + duration - 1 > maxPeriod) {
         duration = maxPeriod - startNode + 1;
@@ -238,15 +249,27 @@ class WakeupBinParser {
 
       final startWeek = _toInt(item['startWeek']) ?? 1;
       final endWeek = _toInt(item['endWeek']) ?? effectiveMaxWeek;
-      final step = _toInt(item['step']) ?? 1;
-      final weeks = _weeksFromRange(startWeek, endWeek, step, effectiveMaxWeek);
-      if (weeks.isEmpty) continue;
+      final List<int> weeks;
+      if (hasWeekType) {
+        final weekType = _toInt(item['type']) ?? 0;
+        weeks = _weeksFromType(startWeek, endWeek, weekType, effectiveMaxWeek);
+      } else {
+        final step = _toInt(item['step']) ?? 1;
+        weeks = _weeksFromRange(startWeek, endWeek, step, effectiveMaxWeek);
+      }
+      if (weeks.isEmpty) {
+        droppedInvalid++;
+        continue;
+      }
 
       final courseIdKey = _toInt(item['id']);
       final meta = courseIdKey != null ? metaById[courseIdKey] : null;
       final rawName =
           (meta?['courseName']?.toString() ?? '课程${courseIdKey ?? ''}').trim();
-      if (rawName.isEmpty) continue;
+      if (rawName.isEmpty) {
+        droppedInvalid++;
+        continue;
+      }
 
       final teacher = (item['teacher']?.toString() ?? '').trim();
       final room = (item['room']?.toString() ?? '').trim();
@@ -295,6 +318,9 @@ class WakeupBinParser {
     }
     if (droppedOverflow > 0) {
       warnings.add('已跳过 $droppedOverflow 条超出时间表范围的安排（起始节次 > $maxPeriod）');
+    }
+    if (droppedInvalid > 0) {
+      warnings.add('已跳过 $droppedInvalid 条字段缺失或周次无效的安排');
     }
     if (clampedCount > 0) {
       warnings.add('$clampedCount 条安排因超出最大节次已自动截短');
@@ -487,7 +513,12 @@ class WakeupBinParser {
       if (item['ownTime'] == true) continue;
       final node = _toInt(item['startNode']);
       if (node == null) continue;
-      final dur = _toInt(item['stepDuration']) ?? defaultItemDuration;
+      final hasWeekType = item.containsKey('type');
+      final dur = hasWeekType
+          ? (_toInt(item['stepDuration']) ??
+                _toInt(item['step']) ??
+                defaultItemDuration)
+          : (_toInt(item['stepDuration']) ?? defaultItemDuration);
       final endNode = node + (dur < 1 ? 1 : dur) - 1;
       if (endNode > highestEndNode) highestEndNode = endNode;
     }
@@ -504,6 +535,24 @@ class WakeupBinParser {
     }
 
     return continuous;
+  }
+
+  static List<int> _weeksFromType(
+    int start,
+    int end,
+    int weekType,
+    int maxWeek,
+  ) {
+    final safeStart = start < 1 ? 1 : start;
+    final safeEnd = end > maxWeek ? maxWeek : end;
+    if (safeEnd < safeStart) return const [];
+    final weeks = <int>[];
+    for (var w = safeStart; w <= safeEnd; w++) {
+      if (weekType == 1 && w.isEven) continue;
+      if (weekType == 2 && w.isOdd) continue;
+      weeks.add(w);
+    }
+    return weeks;
   }
 
   static List<int> _weeksFromRange(

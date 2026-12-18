@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
+import 'dart:ui' as ui;
 
 import 'package:archive/archive.dart';
 import 'package:path/path.dart' as p;
@@ -259,6 +260,7 @@ class DocumentExtractService {
     int textBudgetChars = defaultTextBudgetChars,
     Future<List<Uint8List>> Function(String path, {int maxPages})?
     pdfPageRenderer,
+    Future<Uint8List?> Function(Uint8List bmpBytes)? bmpToPngTranscoder,
   }) async {
     final ext = p.extension(fileName).toLowerCase();
 
@@ -274,31 +276,90 @@ class DocumentExtractService {
 
     if (supportedImageExts.contains(ext) ||
         (mimeTypeOverride?.startsWith('image/') ?? false)) {
+      var effectiveBytes = bytes;
+      var effectiveName = fileName;
       final limit = routeMode == AiRouteMode.serverManaged
           ? maxImageBytesServerManaged
           : maxImageBytesCustomKey;
-      if (bytes.length > limit) {
+      // 原始 BMP（如 Windows 剪贴板 1080p 截图约 8.3 MB）需先校验文件头与像素上限，
+      // 再自动无损转码为 PNG（通常 < 500 KB），避免触发 5.5 MB 上限或被 ai-proxy 400 拒收。
+      const maxRawBmpBytes = 32 * 1024 * 1024;
+      var inspected = inspectImageBytes(effectiveBytes);
+      if (inspected != null && inspected.mimeType == 'image/bmp') {
+        if (effectiveBytes.length > maxRawBmpBytes) {
+          return AiAttachment(
+            id: _uuid.v4(),
+            name: effectiveName,
+            path: filePath,
+            kind: AiAttachmentKind.image,
+            mimeType: 'image/bmp',
+            sizeBytes: effectiveBytes.length,
+            errorMessage: 'BMP 原始图片过大（超过 32 MB），请裁剪或另存为 PNG/JPG 后重试',
+          );
+        }
+        if (inspected.width > maxImageDimension ||
+            inspected.height > maxImageDimension ||
+            inspected.width * inspected.height > maxImagePixels) {
+          return AiAttachment(
+            id: _uuid.v4(),
+            name: effectiveName,
+            path: filePath,
+            kind: AiAttachmentKind.image,
+            mimeType: inspected.mimeType,
+            sizeBytes: effectiveBytes.length,
+            errorMessage:
+                '图片分辨率过大（${inspected.width}×${inspected.height}），请缩放后重试',
+          );
+        }
+        final transcoded = await (bmpToPngTranscoder ?? _defaultTranscodeBmpToPng)(
+          effectiveBytes,
+        );
+        if (transcoded != null && transcoded.isNotEmpty) {
+          final pngInspected = inspectImageBytes(transcoded);
+          if (pngInspected != null) {
+            effectiveBytes = transcoded;
+            inspected = pngInspected;
+            if (effectiveName.toLowerCase().endsWith('.bmp')) {
+              effectiveName =
+                  '${effectiveName.substring(0, effectiveName.length - 4)}.png';
+            }
+          }
+        } else if (routeMode == AiRouteMode.serverManaged) {
+          return AiAttachment(
+            id: _uuid.v4(),
+            name: effectiveName,
+            path: filePath,
+            kind: AiAttachmentKind.image,
+            mimeType: 'image/bmp',
+            sizeBytes: effectiveBytes.length,
+            errorMessage: '官方托管模式暂不支持 BMP 图片，请转换为 PNG 或 JPG 后重试',
+          );
+        }
+      }
+
+      if (effectiveBytes.length > limit) {
         final limitMb = (limit / (1024 * 1024)).toStringAsFixed(1);
         return AiAttachment(
           id: _uuid.v4(),
-          name: fileName,
+          name: effectiveName,
           path: filePath,
           kind: AiAttachmentKind.image,
-          mimeType: mimeTypeOverride ?? mimeTypeForExtension(ext),
-          sizeBytes: bytes.length,
+          mimeType: inspected?.mimeType ??
+              mimeTypeOverride ??
+              mimeTypeForExtension(ext),
+          sizeBytes: effectiveBytes.length,
           errorMessage: '图片超过 $limitMb MB 上限，请裁剪或压缩后重试',
         );
       }
-      final inspected = inspectImageBytes(bytes);
       if (inspected == null) {
         return AiAttachment(
           id: _uuid.v4(),
-          name: fileName,
+          name: effectiveName,
           path: filePath,
           kind: AiAttachmentKind.image,
           mimeType: mimeTypeOverride ?? mimeTypeForExtension(ext),
-          sizeBytes: bytes.length,
-          errorMessage: '「$fileName」不是有效的图片文件（文件头校验失败或格式损坏）',
+          sizeBytes: effectiveBytes.length,
+          errorMessage: '「$effectiveName」不是有效的图片文件（文件头校验失败或格式损坏）',
         );
       }
       if (inspected.width > maxImageDimension ||
@@ -306,23 +367,23 @@ class DocumentExtractService {
           inspected.width * inspected.height > maxImagePixels) {
         return AiAttachment(
           id: _uuid.v4(),
-          name: fileName,
+          name: effectiveName,
           path: filePath,
           kind: AiAttachmentKind.image,
           mimeType: inspected.mimeType,
-          sizeBytes: bytes.length,
+          sizeBytes: effectiveBytes.length,
           errorMessage:
               '图片分辨率过大（${inspected.width}×${inspected.height}），请缩放后重试',
         );
       }
       return AiAttachment(
         id: _uuid.v4(),
-        name: fileName,
+        name: effectiveName,
         path: filePath,
         kind: AiAttachmentKind.image,
         mimeType: inspected.mimeType,
-        sizeBytes: bytes.length,
-        imageBytes: bytes,
+        sizeBytes: effectiveBytes.length,
+        imageBytes: effectiveBytes,
       );
     }
 
@@ -1166,7 +1227,23 @@ class DocumentExtractService {
                 .firstOrNull ??
                 '';
           }
-          cells.add(val.replaceAll('\n', ' ').replaceAll('|', '｜').trim());
+          final cellText = val
+              .replaceAll('\n', ' ')
+              .replaceAll('|', '｜')
+              .trim();
+          final colIndex = _xlsxColumnIndexFromRef(c.getAttribute('r'));
+          if (colIndex != null && colIndex >= 0 && colIndex < 256) {
+            while (cells.length < colIndex) {
+              cells.add('');
+            }
+            if (colIndex < cells.length) {
+              cells[colIndex] = cellText;
+            } else {
+              cells.add(cellText);
+            }
+          } else {
+            cells.add(cellText);
+          }
         }
         if (cells.any((x) => x.isNotEmpty)) {
           rows.add(cells);
@@ -1193,6 +1270,51 @@ class DocumentExtractService {
     }
 
     return (buf.toString().trim(), sheets.length);
+  }
+
+  /// 将 XLSX 单元格坐标（如 `"C5"` / `"AA12"`）解析为 0-based 列号，避免稀疏行省略空单元格时右列左移。
+  static int? _xlsxColumnIndexFromRef(String? cellRef) {
+    if (cellRef == null || cellRef.isEmpty) return null;
+    var col = 0;
+    var letters = 0;
+    for (var i = 0; i < cellRef.length; i++) {
+      final unit = cellRef.codeUnitAt(i);
+      if (unit >= 65 && unit <= 90) {
+        col = col * 26 + (unit - 64);
+        letters++;
+      } else if (unit >= 97 && unit <= 122) {
+        col = col * 26 + (unit - 96);
+        letters++;
+      } else {
+        break;
+      }
+    }
+    if (letters == 0) return null;
+    return col - 1;
+  }
+
+  /// 利用 Flutter 引擎编解码器将 BMP 内存字节无损转码为 PNG（用于 Windows 剪贴板粘贴截图）。
+  static Future<Uint8List?> _defaultTranscodeBmpToPng(
+    Uint8List bmpBytes,
+  ) async {
+    try {
+      final codec = await ui.instantiateImageCodec(bmpBytes);
+      try {
+        final frame = await codec.getNextFrame();
+        try {
+          final data = await frame.image.toByteData(
+            format: ui.ImageByteFormat.png,
+          );
+          return data?.buffer.asUint8List();
+        } finally {
+          frame.image.dispose();
+        }
+      } finally {
+        codec.dispose();
+      }
+    } catch (_) {
+      return null;
+    }
   }
 
   /// 纯 Dart 扫描提取 PDF 内嵌的 JPEG 页面流（兼容扫描仪生成的图像 PDF）。

@@ -10,6 +10,7 @@ import '../../services/ai_gateway_service.dart';
 import '../../services/server_contracts.dart';
 import '../../theme/app_theme.dart';
 import '../../widgets/app_toast.dart';
+import '../../widgets/server_health_dialog.dart';
 import '../../widgets/sync_conflicts_dialog.dart';
 import '../workspace/account_auth_dialog.dart';
 import 'settings_widgets.dart';
@@ -34,28 +35,41 @@ class _OcrConfigSectionState extends State<OcrConfigSection> {
     String? hint,
   }) {
     final controller = TextEditingController(text: initialValue);
+    var saving = false;
     showDialog<void>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: Text('修改 $title'),
-        content: TextField(
-          controller: controller,
-          obscureText: isPassword,
-          decoration: InputDecoration(hintText: hint ?? '请输入 $title'),
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) => AlertDialog(
+          title: Text('修改 $title'),
+          content: TextField(
+            controller: controller,
+            obscureText: isPassword,
+            decoration: InputDecoration(hintText: hint ?? '请输入 $title'),
+          ),
+          actions: [
+            TextButton(
+              onPressed: saving ? null : () => Navigator.pop(ctx),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              onPressed: saving
+                  ? null
+                  : () async {
+                      setDialogState(() => saving = true);
+                      try {
+                        await onSave(controller.text.trim());
+                        if (ctx.mounted) Navigator.pop(ctx);
+                      } catch (e) {
+                        if (ctx.mounted) {
+                          setDialogState(() => saving = false);
+                          AppToast.show(ctx, '保存失败：$e', isError: true);
+                        }
+                      }
+                    },
+              child: Text(saving ? '保存中…' : '保存'),
+            ),
+          ],
         ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            onPressed: () async {
-              await onSave(controller.text.trim());
-              if (ctx.mounted) Navigator.pop(ctx);
-            },
-            child: const Text('保存'),
-          ),
-        ],
       ),
     ).whenComplete(controller.dispose);
   }
@@ -63,48 +77,63 @@ class _OcrConfigSectionState extends State<OcrConfigSection> {
   void _editServerConfig(BuildContext context, SettingsProvider settings) {
     final urlCtrl = TextEditingController(text: settings.supabaseUrl);
     final keyCtrl = TextEditingController(text: settings.supabaseAnonKey);
+    var saving = false;
     showDialog<void>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('配置云端服务 (Supabase)'),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            TextField(
-              controller: urlCtrl,
-              decoration: const InputDecoration(
-                labelText: 'Supabase Project URL',
-                hintText: 'https://xxxx.supabase.co',
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) => AlertDialog(
+          title: const Text('配置云端服务 (Supabase)'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              TextField(
+                controller: urlCtrl,
+                decoration: const InputDecoration(
+                  labelText: 'Supabase Project URL',
+                  hintText: 'https://xxxx.supabase.co',
+                ),
               ),
+              const SizedBox(height: 12),
+              TextField(
+                controller: keyCtrl,
+                obscureText: true,
+                decoration: const InputDecoration(
+                  labelText: 'Supabase Anon Key',
+                  hintText: 'eyJhbGciOi...',
+                ),
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: saving ? null : () => Navigator.pop(ctx),
+              child: const Text('取消'),
             ),
-            const SizedBox(height: 12),
-            TextField(
-              controller: keyCtrl,
-              obscureText: true,
-              decoration: const InputDecoration(
-                labelText: 'Supabase Anon Key',
-                hintText: 'eyJhbGciOi...',
-              ),
+            FilledButton(
+              onPressed: saving
+                  ? null
+                  : () async {
+                      setDialogState(() => saving = true);
+                      try {
+                        await settings.setCloudServerConfig(
+                          url: urlCtrl.text.trim(),
+                          anonKey: keyCtrl.text.trim(),
+                        );
+                        if (ctx.mounted) Navigator.pop(ctx);
+                        if (context.mounted) {
+                          AppToast.show(context, '云端服务地址已保存');
+                        }
+                      } catch (e) {
+                        if (ctx.mounted) {
+                          setDialogState(() => saving = false);
+                          AppToast.show(ctx, '保存失败：$e', isError: true);
+                        }
+                      }
+                    },
+              child: Text(saving ? '保存中…' : '保存'),
             ),
           ],
         ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            onPressed: () async {
-              await settings.setCloudServerConfig(
-                url: urlCtrl.text.trim(),
-                anonKey: keyCtrl.text.trim(),
-              );
-              if (ctx.mounted) Navigator.pop(ctx);
-              if (context.mounted) AppToast.show(context, '云端服务地址已保存');
-            },
-            child: const Text('保存'),
-          ),
-        ],
       ),
     ).whenComplete(() {
       urlCtrl.dispose();
@@ -125,7 +154,10 @@ class _OcrConfigSectionState extends State<OcrConfigSection> {
     );
     setState(() => _testingAi = true);
     try {
-      final reply = await UnifiedAiGateway(config: config).ping();
+      final reply = await UnifiedAiGateway(
+        config: config,
+        tokenProvider: cloud?.ensureValidAccessToken,
+      ).ping();
       if (!mounted) return;
       AppToast.show(
         context,
@@ -137,6 +169,29 @@ class _OcrConfigSectionState extends State<OcrConfigSection> {
     } finally {
       if (mounted) setState(() => _testingAi = false);
     }
+  }
+
+  Future<void> _confirmSignOut(CloudSyncProvider cloud) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('退出云同步账号？'),
+        content: const Text('退出后仅断开云端同步凭证，本机所有课表、笔记与题库数据均会完整保留。'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('确认退出'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    await cloud.signOut();
+    if (mounted) AppToast.show(context, '已退出登录');
   }
 
   Future<void> _syncNow(CloudSyncProvider cloud) async {
@@ -218,17 +273,47 @@ class _OcrConfigSectionState extends State<OcrConfigSection> {
             children: [
               if (loggedIn && cloud != null) ...[
                 ListTile(
-                  leading: Icon(Icons.cloud_done_outlined, color: cs.primary),
+                  leading: Icon(
+                    cloud.isSessionExpired
+                        ? Icons.lock_clock_outlined
+                        : cloud.status == CloudSyncStatus.error
+                        ? Icons.cloud_off_outlined
+                        : Icons.cloud_done_outlined,
+                    color: cloud.isSessionExpired ||
+                            cloud.status == CloudSyncStatus.error
+                        ? cs.error
+                        : cs.primary,
+                  ),
                   title: Text(cloud.session!.email),
                   subtitle: Text(
-                    cloud.lastSyncedAt != null
-                        ? '上次同步：${DateFormat('M/d HH:mm').format(cloud.lastSyncedAt!)}'
-                        : '已连接多端云同步',
+                    cloud.isSessionExpired
+                        ? '登录凭证已过期，请重新登录以恢复同步'
+                        : cloud.lastError != null
+                        ? '同步失败：${cloud.lastError}'
+                        : [
+                            if (cloud.lastSyncedAt != null)
+                              '上次同步：${DateFormat('M/d HH:mm').format(cloud.lastSyncedAt!)}'
+                            else
+                              '已连接多端云同步',
+                            if (cloud.pendingDirtyCount > 0)
+                              '待上传 ${cloud.pendingDirtyCount} 项',
+                          ].join(' · '),
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
                   ),
-                  trailing: FilledButton.tonal(
-                    onPressed: isSyncing ? null : () => _syncNow(cloud!),
-                    child: Text(isSyncing ? '同步中' : '同步'),
-                  ),
+                  trailing: cloud.isSessionExpired
+                      ? FilledButton.tonal(
+                          onPressed: () => AccountAuthDialog.show(
+                            context,
+                            onOpenServerSettings: () =>
+                                _editServerConfig(context, settings),
+                          ),
+                          child: const Text('重登'),
+                        )
+                      : FilledButton.tonal(
+                          onPressed: isSyncing ? null : () => _syncNow(cloud!),
+                          child: Text(isSyncing ? '同步中' : '同步'),
+                        ),
                 ),
                 if (cloud.hasConflicts) ...[
                   const Divider(height: 1),
@@ -248,14 +333,7 @@ class _OcrConfigSectionState extends State<OcrConfigSection> {
                   leading: Icon(Icons.logout_rounded, color: cs.error),
                   title: Text('退出账号', style: TextStyle(color: cs.error)),
                   subtitle: const Text('仅断开同步凭证，不删除本机数据'),
-                  onTap: isSyncing
-                      ? null
-                      : () async {
-                          await cloud!.signOut();
-                          if (context.mounted) {
-                            AppToast.show(context, '已退出登录');
-                          }
-                        },
+                  onTap: isSyncing ? null : () => _confirmSignOut(cloud!),
                 ),
               ] else
                 ListTile(
@@ -283,6 +361,23 @@ class _OcrConfigSectionState extends State<OcrConfigSection> {
                 trailing: const Icon(Icons.edit, size: 18),
                 onTap: () => _editServerConfig(context, settings),
               ),
+              if (settings.hasCloudServerConfig) ...[
+                const Divider(height: 1),
+                ListTile(
+                  leading: Icon(
+                    Icons.monitor_heart_outlined,
+                    color: cs.primary,
+                  ),
+                  title: const Text('一键诊断服务器连通性'),
+                  subtitle: const Text('探测网关、认证与托管 AI 代理延迟（不消耗额度）'),
+                  trailing: const Icon(Icons.chevron_right),
+                  onTap: () => ServerHealthDialog.show(
+                    context,
+                    supabaseUrl: settings.supabaseUrl,
+                    supabaseAnonKey: settings.supabaseAnonKey,
+                  ),
+                ),
+              ],
             ],
           ),
         ),
@@ -337,6 +432,25 @@ class _OcrConfigSectionState extends State<OcrConfigSection> {
                   },
                 ),
               ),
+              if (isServerMode) ...[
+                const Divider(height: 1),
+                ValueListenableBuilder<AiQuotaInfo?>(
+                  valueListenable: AiQuotaStore.instance.quota,
+                  builder: (context, quota, _) {
+                    final subtitle = quota == null
+                        ? '登录后发送任意 AI 请求将同步当日剩余免费次数'
+                        : '今日剩余 ${quota.remainingQuota} / ${quota.dailyQuota} 次（北京时间次日 00:00 重置）';
+                    return ListTile(
+                      leading: Icon(
+                        Icons.bolt_outlined,
+                        color: cs.primary,
+                      ),
+                      title: const Text('官方托管每日配额'),
+                      subtitle: Text(subtitle),
+                    );
+                  },
+                ),
+              ],
               const Divider(height: 1),
               ListTile(
                 leading: Icon(Icons.help_outline, color: cs.primary),
