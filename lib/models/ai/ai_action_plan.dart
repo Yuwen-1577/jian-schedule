@@ -244,11 +244,11 @@ class StagedScheduleSlotOp {
   String room;
   List<int> activeWeeks;
   final bool isReschedule;
-  final String? beforeSummary;
+  String? beforeSummary;
 
   /// 单周/部分周调课时：原排课槽位 ID 及剔除调课周后保留的周次（若为空则软删原槽位）。
-  final String? splitOriginalSlotId;
-  final List<int>? splitRemainingWeeks;
+  String? splitOriginalSlotId;
+  List<int>? splitRemainingWeeks;
   String? conflictWarning;
   bool selected;
   String? validationWarning;
@@ -563,8 +563,15 @@ class AiActionPlan {
     }
     for (final slot
         in scheduleSlots.where((e) => e.resolutionKey == resolutionKey)) {
+      final targetChanged = slot.subjectId != nextSubjectId;
       slot.subjectId = nextSubjectId;
       slot.subjectName = nextName;
+      if (targetChanged) {
+        // 切换目标科目时清空旧科目的原槽位拆分引用，防止误拆原科目课程
+        slot.splitOriginalSlotId = null;
+        slot.splitRemainingWeeks = null;
+        slot.beforeSummary = null;
+      }
     }
     for (final task
         in taskEvents.where((e) => e.resolutionKey == resolutionKey)) {

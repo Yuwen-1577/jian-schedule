@@ -6,6 +6,7 @@ import 'package:provider/provider.dart';
 
 import '../../models/workspace/quiz_question.dart';
 import '../../providers/workspace_provider.dart';
+import '../../services/quiz_import_parser.dart';
 import '../../theme/app_theme.dart';
 import '../../theme/responsive.dart';
 import '../../widgets/app_toast.dart';
@@ -38,7 +39,14 @@ class _QuizSessionPageState extends State<QuizSessionPage> {
   int _index = 0;
   int _correct = 0;
   int _wrong = 0;
+  int _roundCorrect = 0;
+  int _roundWrong = 0;
+  int _currentStreak = 0;
+  int _bestStreak = 0;
+  final Set<String> _roundWrongIds = {};
+  bool _roundCompleted = false;
   bool _submitted = false;
+  bool _submittingObjective = false;
   bool _grading = false;
   bool _lastCorrect = false;
   bool _flashcardRevealed = false;
@@ -64,15 +72,23 @@ class _QuizSessionPageState extends State<QuizSessionPage> {
     _buildDeck(pinQuestionId: widget.initialQuestionId);
   }
 
-  void _buildDeck({String? pinQuestionId}) {
+  void _buildDeck({String? pinQuestionId, Set<String>? onlyQuestionIds}) {
     final ws = context.read<WorkspaceProvider>();
-    final source = ws.questionsForSubject(
-      widget.subjectId,
-      wrongOnly: _wrongOnly,
-    );
-    final filtered = _chapter == '全部'
+    final source = onlyQuestionIds != null
+        ? ws
+              .questionsForSubject(widget.subjectId, wrongOnly: false)
+              .where((q) => onlyQuestionIds.contains(q.id))
+              .toList()
+        : ws.questionsForSubject(widget.subjectId, wrongOnly: _wrongOnly);
+    var effectiveChapter = onlyQuestionIds != null ? '全部' : _chapter;
+    var filtered = effectiveChapter == '全部'
         ? List<QuizQuestion>.from(source)
-        : source.where((q) => q.chapter == _chapter).toList();
+        : source.where((q) => q.chapter == effectiveChapter).toList();
+    // 若当前章节已清空（例如刷完该章全部错题），安全回退到「全部」避免空章死循环
+    if (filtered.isEmpty && source.isNotEmpty && effectiveChapter != '全部') {
+      effectiveChapter = '全部';
+      filtered = List<QuizQuestion>.from(source);
+    }
     filtered.shuffle(_random);
     if (pinQuestionId != null && pinQuestionId.isNotEmpty) {
       final hitIdx = filtered.indexWhere((q) => q.id == pinQuestionId);
@@ -82,43 +98,67 @@ class _QuizSessionPageState extends State<QuizSessionPage> {
       }
     }
     setState(() {
+      _chapter = effectiveChapter;
       _deck = filtered;
       _index = 0;
+      _roundCorrect = 0;
+      _roundWrong = 0;
+      _currentStreak = 0;
+      _bestStreak = 0;
+      _roundWrongIds.clear();
+      _roundCompleted = false;
       _submitted = false;
+      _submittingObjective = false;
       _flashcardRevealed = false;
       _selected = {};
     });
   }
 
   QuizQuestion? get _current =>
-      _deck.isEmpty || _index >= _deck.length ? null : _deck[_index];
+      _roundCompleted || _deck.isEmpty || _index >= _deck.length
+          ? null
+          : _deck[_index];
 
   Future<void> _submitObjective(QuizQuestion question) async {
-    if (_submitted || _selected.isEmpty) return;
-    final expected = question.answer
-        .toUpperCase()
-        .replaceAll(RegExp(r'[^A-Z0-9T|F|对|错]'), '')
-        .split('')
-        .where((s) => s.isNotEmpty)
-        .toSet();
-    final actual = _selected.map((s) => s.toUpperCase()).toSet();
+    if (_submitted || _submittingObjective || _selected.isEmpty) return;
+    final expected = QuizImportParser.resolveObjectiveExpectedKeys(question);
+    final actual = _selected.map((s) => s.trim().toUpperCase()).toSet();
     final isCorrect =
-        actual.length == expected.length && actual.containsAll(expected);
+        expected.isNotEmpty &&
+        actual.length == expected.length &&
+        actual.containsAll(expected);
 
     setState(() {
       _submitted = true;
+      _submittingObjective = true;
       _lastCorrect = isCorrect;
       if (isCorrect) {
         _correct++;
+        _roundCorrect++;
+        _currentStreak++;
+        if (_currentStreak > _bestStreak) _bestStreak = _currentStreak;
       } else {
         _wrong++;
+        _roundWrong++;
+        _currentStreak = 0;
+        _roundWrongIds.add(question.id);
       }
     });
-    await context.read<WorkspaceProvider>().recordQuizResult(
-      subjectId: widget.subjectId,
-      questionId: question.id,
-      correct: isCorrect,
-    );
+    try {
+      await context.read<WorkspaceProvider>().recordQuizResult(
+        subjectId: widget.subjectId,
+        questionId: question.id,
+        correct: isCorrect,
+      );
+    } catch (e) {
+      if (mounted) {
+        AppToast.show(context, '记录答题结果失败：$e', isError: true);
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _submittingObjective = false);
+      }
+    }
   }
 
   Future<void> _gradeFlashcard(QuizQuestion question, bool mastered) async {
@@ -136,8 +176,14 @@ class _QuizSessionPageState extends State<QuizSessionPage> {
       setState(() {
         if (mastered) {
           _correct++;
+          _roundCorrect++;
+          _currentStreak++;
+          if (_currentStreak > _bestStreak) _bestStreak = _currentStreak;
         } else {
           _wrong++;
+          _roundWrong++;
+          _currentStreak = 0;
+          _roundWrongIds.add(question.id);
         }
         _grading = false;
       });
@@ -158,10 +204,12 @@ class _QuizSessionPageState extends State<QuizSessionPage> {
         _selected = {};
       });
     } else {
-      _buildDeck();
-      if (mounted) {
-        AppToast.show(context, '本轮刷题完成，已重新洗牌！');
-      }
+      setState(() {
+        _roundCompleted = true;
+        _submitted = false;
+        _flashcardRevealed = false;
+        _selected = {};
+      });
     }
   }
 
@@ -288,7 +336,7 @@ class _QuizSessionPageState extends State<QuizSessionPage> {
     final chapters = <String>{'全部', ...allQuestions.map((q) => q.chapter)};
     final current = _current;
 
-    final desktop = isDesktopLayout(MediaQuery.sizeOf(context).width);
+    final desktop = isDesktopSize(MediaQuery.sizeOf(context));
     final scaffold = Scaffold(
       appBar: desktop
           ? null
@@ -443,9 +491,11 @@ class _QuizSessionPageState extends State<QuizSessionPage> {
               ),
             const SizedBox(height: Gap.xl),
 
-            // 题目主卡片
+            // 题目主卡片 / 本轮结算页
             Expanded(
-              child: current == null
+              child: _roundCompleted
+                  ? _buildRoundSummaryCard(context, cs, wsColors)
+                  : current == null
                   ? Center(
                       child: Column(
                         mainAxisSize: MainAxisSize.min,
@@ -670,6 +720,119 @@ class _QuizSessionPageState extends State<QuizSessionPage> {
     );
   }
 
+  Widget _buildRoundSummaryCard(
+    BuildContext context,
+    ColorScheme cs,
+    WorkspaceColors wsColors,
+  ) {
+    final total = _roundCorrect + _roundWrong;
+    final accuracy = total == 0 ? 100 : ((_roundCorrect * 100) / total).round();
+    final hasRoundWrong = _roundWrongIds.isNotEmpty;
+
+    return Center(
+      child: SingleChildScrollView(
+        child: Card(
+          child: Padding(
+            padding: const EdgeInsets.all(Gap.xxl),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Icon(
+                  accuracy >= 80
+                      ? Icons.emoji_events_outlined
+                      : Icons.task_alt_rounded,
+                  size: 46,
+                  color: accuracy >= 80 ? wsColors.done : cs.primary,
+                ),
+                const SizedBox(height: Gap.md),
+                Text(
+                  accuracy == 100
+                      ? '本轮全对通关！'
+                      : (accuracy >= 80 ? '本轮表现很稳！' : '本轮刷题完成'),
+                  textAlign: TextAlign.center,
+                  style: const TextStyle(
+                    fontSize: 20,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+                const SizedBox(height: Gap.xs),
+                Text(
+                  hasRoundWrong
+                      ? '共完成 $total 题，其中 ${_roundWrongIds.length} 道错题已自动收进错题本'
+                      : '共完成 $total 题，知识点掌握扎实！',
+                  textAlign: TextAlign.center,
+                  style: TextStyle(fontSize: 13.5, color: cs.onSurfaceVariant),
+                ),
+                const SizedBox(height: Gap.xl),
+                Row(
+                  children: [
+                    Expanded(
+                      child: _SummaryMetricTile(
+                        label: '正确率',
+                        value: '$accuracy%',
+                        color: accuracy >= 80 ? wsColors.done : cs.primary,
+                      ),
+                    ),
+                    const SizedBox(width: Gap.sm),
+                    Expanded(
+                      child: _SummaryMetricTile(
+                        label: '答对 / 答错',
+                        value: '$_roundCorrect / $_roundWrong',
+                        color: cs.onSurface,
+                      ),
+                    ),
+                    const SizedBox(width: Gap.sm),
+                    Expanded(
+                      child: _SummaryMetricTile(
+                        label: '最高连胜',
+                        value: '$_bestStreak 题',
+                        color: wsColors.exam,
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: Gap.xl),
+                Wrap(
+                  spacing: Gap.sm,
+                  runSpacing: Gap.sm,
+                  alignment: WrapAlignment.center,
+                  children: [
+                    if (hasRoundWrong)
+                      FilledButton.icon(
+                        onPressed: () {
+                          final ids = Set<String>.from(_roundWrongIds);
+                          _buildDeck(onlyQuestionIds: ids);
+                        },
+                        icon: const Icon(Icons.bolt_outlined, size: 18),
+                        label: Text('仅复刷本轮错题 (${_roundWrongIds.length})'),
+                      ),
+                    if (hasRoundWrong)
+                      OutlinedButton.icon(
+                        onPressed: () => _buildDeck(),
+                        icon: const Icon(Icons.shuffle_rounded, size: 17),
+                        label: const Text('再来一轮（重新洗牌）'),
+                      )
+                    else
+                      FilledButton.icon(
+                        onPressed: () => _buildDeck(),
+                        icon: const Icon(Icons.shuffle_rounded, size: 17),
+                        label: const Text('再来一轮（重新洗牌）'),
+                      ),
+                    TextButton(
+                      onPressed: () => Navigator.of(context).pop(),
+                      child: const Text('返回课程空间'),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
   Widget _buildObjectiveArea(
     QuizQuestion q,
     ColorScheme cs,
@@ -678,6 +841,7 @@ class _QuizSessionPageState extends State<QuizSessionPage> {
     final entries = q.options.isNotEmpty
         ? q.options.entries.toList()
         : const [MapEntry('T', '正确'), MapEntry('F', '错误')];
+    final expectedKeys = QuizImportParser.resolveObjectiveExpectedKeys(q);
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -688,8 +852,8 @@ class _QuizSessionPageState extends State<QuizSessionPage> {
             label: entry.value,
             selected: _selected.contains(entry.key),
             submitted: _submitted,
-            isCorrectOption: q.answer.toUpperCase().contains(
-              entry.key.toUpperCase(),
+            isCorrectOption: expectedKeys.contains(
+              entry.key.trim().toUpperCase(),
             ),
             onTap: _submitted
                 ? null
@@ -731,13 +895,15 @@ class _QuizSessionPageState extends State<QuizSessionPage> {
                       color: _lastCorrect ? wsColors.done : wsColors.urgent,
                     ),
                     const SizedBox(width: Gap.sm),
-                    Text(
-                      _lastCorrect
-                          ? '回答正确'
-                          : '回答有误 · 正确答案：${q.answer}（已自动加入错题本）',
-                      style: TextStyle(
-                        fontWeight: FontWeight.w600,
-                        color: _lastCorrect ? wsColors.done : wsColors.urgent,
+                    Expanded(
+                      child: Text(
+                        _lastCorrect
+                            ? '回答正确'
+                            : '回答有误 · 正确答案：${q.answer}（已自动加入错题本）',
+                        style: TextStyle(
+                          fontWeight: FontWeight.w600,
+                          color: _lastCorrect ? wsColors.done : wsColors.urgent,
+                        ),
                       ),
                     ),
                   ],
@@ -757,15 +923,64 @@ class _QuizSessionPageState extends State<QuizSessionPage> {
             ),
           ),
           const SizedBox(height: Gap.md),
-          FilledButton(onPressed: _next, child: const Text('下一题')),
+          FilledButton(
+            onPressed: _next,
+            child: Text(_index + 1 < _deck.length ? '下一题' : '查看本轮结算'),
+          ),
         ] else if (q.isMultiple) ...[
           const SizedBox(height: Gap.md),
           FilledButton(
-            onPressed: _selected.isEmpty ? null : () => _submitObjective(q),
+            onPressed: (_selected.isEmpty || _submittingObjective)
+                ? null
+                : () => _submitObjective(q),
             child: const Text('提交多选答案'),
           ),
         ],
       ],
+    );
+  }
+}
+
+class _SummaryMetricTile extends StatelessWidget {
+  const _SummaryMetricTile({
+    required this.label,
+    required this.value,
+    required this.color,
+  });
+
+  final String label;
+  final String value;
+  final Color color;
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    final ws = WorkspaceColors.of(context);
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: Gap.md, vertical: Gap.md),
+      decoration: BoxDecoration(
+        color: cs.surfaceContainerLow,
+        borderRadius: BorderRadius.circular(AppRadius.sm),
+        border: Border.all(color: ws.subtleBorder),
+      ),
+      child: Column(
+        children: [
+          Text(
+            value,
+            style: TextStyle(
+              fontSize: 20,
+              fontWeight: FontWeight.w700,
+              color: color,
+              fontFeatures: tabularFigureFeatures,
+            ),
+          ),
+          const SizedBox(height: 2),
+          Text(
+            label,
+            style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant),
+          ),
+        ],
+      ),
     );
   }
 }

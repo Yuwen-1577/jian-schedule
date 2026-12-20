@@ -57,7 +57,6 @@ class _QuickAiCommandOverlayState extends State<QuickAiCommandOverlay> {
   bool _committing = false;
   bool _undoing = false;
   AiChatMessage? _lastAssistantMessage;
-  AiUndoSnapshot? _committedSnapshot;
 
   @override
   void initState() {
@@ -151,11 +150,19 @@ class _QuickAiCommandOverlayState extends State<QuickAiCommandOverlay> {
         AppToast.show(context, '暂无可压缩的历史对话');
         return;
       }
+      final needsExternalConsent =
+          effectiveGateway != null || settings.buildAiGatewayConfig().isReady;
+      var consentOk = false;
+      if (needsExternalConsent) {
+        consentOk = await _ensureConsent(context, settings);
+        if (!consentOk || !mounted) return;
+      }
       final hint = text.length > 8 ? text.substring(8).trim() : null;
       final created = await chat.compactNow(
         focusHint: (hint == null || hint.isEmpty) ? null : hint,
         gateway: effectiveGateway,
         settings: settings,
+        consentGranted: consentOk,
       );
       if (!mounted) return;
       if (created != null) {
@@ -182,10 +189,6 @@ class _QuickAiCommandOverlayState extends State<QuickAiCommandOverlay> {
       await chat.startNewConversation();
       if (!mounted) return;
     }
-
-    setState(() {
-      _committedSnapshot = null;
-    });
 
     final result = await chat.sendMessage(
       promptOverride: text,
@@ -235,12 +238,12 @@ class _QuickAiCommandOverlayState extends State<QuickAiCommandOverlay> {
       );
       if (!mounted) return;
       await chat.markPlanCommitted(msg.id, updatedPlan: plan);
+      chat.recordMessageUndo(msg.id, result.undoSnapshot);
       if (!mounted) return;
       final refreshed = chat.activeMessages
           .where((m) => m.id == msg.id)
           .firstOrNull;
       setState(() {
-        _committedSnapshot = result.undoSnapshot;
         if (refreshed != null) _lastAssistantMessage = refreshed;
       });
       AppToast.show(context, result.buildSummaryMessage());
@@ -255,24 +258,24 @@ class _QuickAiCommandOverlayState extends State<QuickAiCommandOverlay> {
 
   Future<void> _undoInlineCommit() async {
     final msg = _lastAssistantMessage;
-    final snap = _committedSnapshot;
+    final chat = context.read<AiChatProvider>();
+    final snap = msg != null ? chat.undoSnapshotForMessage(msg.id) : null;
     if (msg == null || snap == null || _undoing) return;
     setState(() => _undoing = true);
     try {
-      final chat = context.read<AiChatProvider>();
       final undoResult = await AiCommitCoordinator.undo(
         context: context,
         snapshot: snap,
         db: widget.dbOverride,
       );
       if (!mounted) return;
+      chat.clearMessageUndo(msg.id);
       await chat.markPlanUndone(msg.id);
       if (!mounted) return;
       final refreshed = chat.activeMessages
           .where((m) => m.id == msg.id)
           .firstOrNull;
       setState(() {
-        _committedSnapshot = null;
         if (refreshed != null) _lastAssistantMessage = refreshed;
       });
       AppToast.show(context, undoResult.buildSummaryMessage());
@@ -323,7 +326,9 @@ class _QuickAiCommandOverlayState extends State<QuickAiCommandOverlay> {
       },
       child: LayoutBuilder(
         builder: (context, constraints) {
-          final wide = isDesktopLayout(constraints.maxWidth);
+          final wide = isDesktopSize(
+            Size(constraints.maxWidth, constraints.maxHeight),
+          );
           final maxHeight = wide
               ? math.min(460.0, math.max(180.0, constraints.maxHeight - 32))
               : math.min(
@@ -732,7 +737,9 @@ class _QuickAiCommandOverlayState extends State<QuickAiCommandOverlay> {
                                     ? Icons.stop_rounded
                                     : Icons.arrow_upward_rounded,
                                 size: 17,
-                                color: cs.onPrimary,
+                                color: chat.isStreaming
+                                    ? cs.onError
+                                    : cs.onPrimary,
                               ),
                             ),
                           ),
@@ -879,7 +886,10 @@ class _QuickAiCommandOverlayState extends State<QuickAiCommandOverlay> {
                       ),
                       visualDensity: VisualDensity.compact,
                     ),
-                    if (_committedSnapshot != null)
+                    if (context
+                            .read<AiChatProvider>()
+                            .undoSnapshotForMessage(msg.id) !=
+                        null)
                       OutlinedButton(
                         onPressed: _undoing ? null : _undoInlineCommit,
                         child: Text(_undoing ? '撤销中…' : '撤销'),

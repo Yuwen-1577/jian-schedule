@@ -168,7 +168,7 @@ class AiAgentRunner {
 
     final appendedMessages = <AiChatMessage>[];
     final progressItems = <AiToolProgressItem>[];
-    var accumulatedReasoning = '';
+    final reasoningSegments = <String>[];
 
     for (var round = 0; round < maxToolRounds; round++) {
       if (isStaleOrCancelled()) return null;
@@ -177,6 +177,11 @@ class AiAgentRunner {
         onStageChanged?.call('正在思考…');
       } else {
         onStageChanged?.call('正在综合工具结果…');
+      }
+
+      var roundReasoning = '';
+      if (reasoningSegments.isNotEmpty) {
+        onReasoningDelta?.call('\n\n');
       }
 
       final window = ContextWindowBuilder.build(
@@ -202,7 +207,7 @@ class AiAgentRunner {
           },
           onReasoningDelta: (chunk) {
             if (isStaleOrCancelled()) return;
-            accumulatedReasoning += chunk;
+            roundReasoning += chunk;
             onReasoningDelta?.call(chunk);
           },
         ),
@@ -213,8 +218,11 @@ class AiAgentRunner {
         return null;
       }
 
-      if (result.reasoningContent.isNotEmpty) {
-        accumulatedReasoning = result.reasoningContent;
+      final effectiveRoundReasoning = result.reasoningContent.trim().isNotEmpty
+          ? result.reasoningContent.trim()
+          : roundReasoning.trim();
+      if (effectiveRoundReasoning.isNotEmpty) {
+        reasoningSegments.add(effectiveRoundReasoning);
       }
 
       // 若未触发任何工具调用，直接落库最终回复并更新会话 Token 账本（仅取本轮最终 usage）
@@ -223,7 +231,7 @@ class AiAgentRunner {
           db: db,
           conversationId: conversationId,
           result: result,
-          accumulatedReasoning: accumulatedReasoning,
+          accumulatedReasoning: reasoningSegments.join('\n\n'),
           stagedPlan: state.stagedPlan,
         );
         appendedMessages.add(finalMsg);
@@ -392,6 +400,10 @@ class AiAgentRunner {
       attachmentTextByMessageId: attachmentTextByMessageId,
     );
 
+    var finalRoundReasoning = '';
+    if (reasoningSegments.isNotEmpty) {
+      onReasoningDelta?.call('\n\n');
+    }
     final finalResult = await raceWithCancel(
       _invokeTurn(
         gateway: gateway,
@@ -405,7 +417,7 @@ class AiAgentRunner {
         },
         onReasoningDelta: (chunk) {
           if (isStaleOrCancelled()) return;
-          accumulatedReasoning += chunk;
+          finalRoundReasoning += chunk;
           onReasoningDelta?.call(chunk);
         },
       ),
@@ -416,15 +428,19 @@ class AiAgentRunner {
       return null;
     }
 
-    if (finalResult.reasoningContent.isNotEmpty) {
-      accumulatedReasoning = finalResult.reasoningContent;
+    final effectiveFinalReasoning =
+        finalResult.reasoningContent.trim().isNotEmpty
+            ? finalResult.reasoningContent.trim()
+            : finalRoundReasoning.trim();
+    if (effectiveFinalReasoning.isNotEmpty) {
+      reasoningSegments.add(effectiveFinalReasoning);
     }
 
     final finalMsg = await _persistFinalAssistantMessage(
       db: db,
       conversationId: conversationId,
       result: finalResult,
-      accumulatedReasoning: accumulatedReasoning,
+      accumulatedReasoning: reasoningSegments.join('\n\n'),
       stagedPlan: state.stagedPlan,
     );
     appendedMessages.add(finalMsg);

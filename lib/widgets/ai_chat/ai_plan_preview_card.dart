@@ -760,6 +760,14 @@ class _AiPlanPreviewCardState extends State<AiPlanPreviewCard> {
                           task.dueAt.minute,
                         ),
                       );
+                      // 用户手动确认截止日期后，解除缺失日期的校验锁并默认勾选
+                      if (op.validationWarning != null &&
+                          op.event.title.trim().isNotEmpty &&
+                          (op.validationWarning!.contains('截止时间') ||
+                              op.validationWarning!.contains('日期'))) {
+                        op.validationWarning = null;
+                        op.selected = true;
+                      }
                       _notifyChanged();
                     }
                   },

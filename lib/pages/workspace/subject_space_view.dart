@@ -99,6 +99,18 @@ class SubjectSpaceView extends StatefulWidget {
 class _SubjectSpaceViewState extends State<SubjectSpaceView> {
   int _tabIndex = 0; // 0: 概览/排课, 1: DDL与考试, 2: 笔记, 3: 刷题
   int _previousTabIndex = 0;
+  final TextEditingController _noteSearchCtrl = TextEditingController();
+  final TextEditingController _quizSearchCtrl = TextEditingController();
+  String _noteQuery = '';
+  String _quizQuery = '';
+  QuizQuestionKind? _quizKindFilter;
+
+  @override
+  void dispose() {
+    _noteSearchCtrl.dispose();
+    _quizSearchCtrl.dispose();
+    super.dispose();
+  }
 
   void _selectTab(int next) {
     if (next == _tabIndex) return;
@@ -121,6 +133,11 @@ class _SubjectSpaceViewState extends State<SubjectSpaceView> {
   void didUpdateWidget(covariant SubjectSpaceView oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.subjectId != widget.subjectId) {
+      _noteSearchCtrl.clear();
+      _quizSearchCtrl.clear();
+      _noteQuery = '';
+      _quizQuery = '';
+      _quizKindFilter = null;
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (!mounted) return;
         context.read<WorkspaceProvider>().loadSubjectDetail(widget.subjectId);
@@ -188,19 +205,25 @@ class _SubjectSpaceViewState extends State<SubjectSpaceView> {
                     );
                     final path = picked?.files.first.path;
                     if (path != null) {
-                      final file = File(path);
-                      final length = await file.length();
-                      if (length > QuizImportParser.maxImportBytes) {
-                        if (ctx.mounted) {
-                          AppToast.show(
-                            ctx,
-                            '文件超过 2 MB 上限，请拆分后导入',
-                            isError: true,
-                          );
+                      try {
+                        final file = File(path);
+                        final length = await file.length();
+                        if (length > QuizImportParser.maxImportBytes) {
+                          if (ctx.mounted) {
+                            AppToast.show(
+                              ctx,
+                              '文件超过 2 MB 上限，请拆分后导入',
+                              isError: true,
+                            );
+                          }
+                          return;
                         }
-                        return;
+                        controller.text = await file.readAsString();
+                      } catch (e) {
+                        if (ctx.mounted) {
+                          AppToast.show(ctx, '读取文件失败：$e', isError: true);
+                        }
                       }
-                      controller.text = await file.readAsString();
                     }
                   },
                   icon: const Icon(Icons.folder_open_outlined, size: 18),
@@ -235,7 +258,7 @@ class _SubjectSpaceViewState extends State<SubjectSpaceView> {
     );
 
     final raw = controller.text.trim();
-    controller.dispose();
+    WidgetsBinding.instance.addPostFrameCallback((_) => controller.dispose());
     if (confirmed != true || raw.isEmpty || !mounted) return;
 
     try {
@@ -251,75 +274,58 @@ class _SubjectSpaceViewState extends State<SubjectSpaceView> {
     }
   }
 
-  Future<void> _showQuickAddQuestionDialog(Subject subject) async {
-    final stemCtrl = TextEditingController();
-    final answerCtrl = TextEditingController();
-    final chapterCtrl = TextEditingController(text: '重点复习');
+  Future<void> _showQuestionEditorDialog(
+    Subject subject, {
+    QuizQuestion? existing,
+  }) async {
     final ws = context.read<WorkspaceProvider>();
-
-    final confirmed = await showDialog<bool>(
+    final saved = await showDialog<QuizQuestion>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('新增一条问答闪卡'),
-        content: SizedBox(
-          width: 440,
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              TextField(
-                controller: chapterCtrl,
-                decoration: const InputDecoration(labelText: '章节 / 分组'),
-              ),
-              const SizedBox(height: Gap.md),
-              TextField(
-                controller: stemCtrl,
-                maxLines: 2,
-                decoration: const InputDecoration(
-                  labelText: '问题 / 名词 *',
-                  hintText: '例如：简述 TCP 三次握手过程',
-                ),
-              ),
-              const SizedBox(height: Gap.md),
-              TextField(
-                controller: answerCtrl,
-                maxLines: 3,
-                decoration: const InputDecoration(
-                  labelText: '参考答案 *',
-                  hintText: '输入背诵要点或解析',
-                ),
-              ),
-            ],
-          ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(ctx, true),
-            child: const Text('添加'),
-          ),
-        ],
+      builder: (_) => _QuizQuestionEditorDialog(
+        subjectId: subject.id,
+        existing: existing,
+        onSave: (q) => existing == null
+            ? ws.addQuizQuestion(q)
+            : ws.saveQuizQuestion(q),
       ),
     );
+    if (saved != null && mounted) {
+      AppToast.show(
+        context,
+        existing == null ? '已添加${saved.kind.label}' : '已更新题目',
+      );
+    }
+  }
 
-    final stem = stemCtrl.text.trim();
-    final answer = answerCtrl.text.trim();
-    final chapter = chapterCtrl.text.trim();
-    stemCtrl.dispose();
-    answerCtrl.dispose();
-    chapterCtrl.dispose();
+  Future<void> _deleteNoteWithUndo(
+    Subject subject,
+    CourseNote note,
+  ) async {
+    final ws = context.read<WorkspaceProvider>();
+    await ws.deleteNote(subject.id, note.id);
+    if (!mounted) return;
+    AppToast.show(
+      context,
+      '已删除速记「${note.title}」',
+      actionLabel: '撤销',
+      onAction: () => ws.saveNote(note),
+      duration: const Duration(milliseconds: 4000),
+    );
+  }
 
-    if (confirmed != true || stem.isEmpty || answer.isEmpty || !mounted) return;
-    await ws.addQuizQuestion(
-      QuizQuestion(
-        subjectId: subject.id,
-        chapter: chapter.isEmpty ? '重点复习' : chapter,
-        kind: QuizQuestionKind.flashcard,
-        stem: stem,
-        answer: answer,
-      ),
+  Future<void> _deleteQuestionWithUndo(
+    Subject subject,
+    QuizQuestion question,
+  ) async {
+    final ws = context.read<WorkspaceProvider>();
+    await ws.deleteQuizQuestion(subject.id, question.id);
+    if (!mounted) return;
+    AppToast.show(
+      context,
+      '已删除题目',
+      actionLabel: '撤销',
+      onAction: () => ws.saveQuizQuestion(question),
+      duration: const Duration(milliseconds: 4000),
     );
   }
 
@@ -865,7 +871,16 @@ class _SubjectSpaceViewState extends State<SubjectSpaceView> {
     List<CourseNote> notes,
   ) {
     final cs = Theme.of(context).colorScheme;
-    final ws = context.read<WorkspaceProvider>();
+    final lowerQuery = _noteQuery.trim().toLowerCase();
+    final visibleNotes = lowerQuery.isEmpty
+        ? notes
+        : notes
+              .where(
+                (n) =>
+                    n.title.toLowerCase().contains(lowerQuery) ||
+                    n.markdown.toLowerCase().contains(lowerQuery),
+              )
+              .toList();
 
     return ListView(
       key: const ValueKey('tab-notes'),
@@ -893,6 +908,28 @@ class _SubjectSpaceViewState extends State<SubjectSpaceView> {
             ),
           ],
         ),
+        if (notes.isNotEmpty) ...[
+          const SizedBox(height: Gap.sm),
+          TextField(
+            controller: _noteSearchCtrl,
+            onChanged: (v) => setState(() => _noteQuery = v),
+            decoration: InputDecoration(
+              hintText: '搜索本课程速记标题或正文…',
+              prefixIcon: const Icon(Icons.search, size: 18),
+              isDense: true,
+              suffixIcon: _noteQuery.isNotEmpty
+                  ? IconButton(
+                      tooltip: '清空搜索',
+                      icon: const Icon(Icons.close, size: 16),
+                      onPressed: () {
+                        _noteSearchCtrl.clear();
+                        setState(() => _noteQuery = '');
+                      },
+                    )
+                  : null,
+            ),
+          ),
+        ],
         const SizedBox(height: Gap.md),
         if (notes.isEmpty)
           _EmptyPanel(
@@ -902,8 +939,20 @@ class _SubjectSpaceViewState extends State<SubjectSpaceView> {
             actionLabel: '写第一篇速记',
             onAction: () => _openNoteEditor(subject),
           )
+        else if (visibleNotes.isEmpty)
+          Card(
+            child: Padding(
+              padding: const EdgeInsets.all(Gap.xl),
+              child: Center(
+                child: Text(
+                  '没有找到包含「$_noteQuery」的速记',
+                  style: TextStyle(color: cs.onSurfaceVariant),
+                ),
+              ),
+            ),
+          )
         else
-          for (final note in notes) ...[
+          for (final note in visibleNotes) ...[
             Card(
               child: InkWell(
                 borderRadius: BorderRadius.circular(AppRadius.md),
@@ -952,7 +1001,7 @@ class _SubjectSpaceViewState extends State<SubjectSpaceView> {
                               size: 18,
                               color: cs.onSurfaceVariant,
                             ),
-                            onPressed: () => ws.deleteNote(subject.id, note.id),
+                            onPressed: () => _deleteNoteWithUndo(subject, note),
                           ),
                         ],
                       ),
@@ -1081,9 +1130,9 @@ class _SubjectSpaceViewState extends State<SubjectSpaceView> {
                       label: const Text('导入 JSON/TSV 题库'),
                     ),
                     OutlinedButton.icon(
-                      onPressed: () => _showQuickAddQuestionDialog(subject),
-                      icon: const Icon(Icons.style_outlined, size: 18),
-                      label: const Text('加一张闪卡'),
+                      onPressed: () => _showQuestionEditorDialog(subject),
+                      icon: const Icon(Icons.add_circle_outline, size: 18),
+                      label: const Text('手动添题'),
                     ),
                   ],
                 ),
@@ -1125,6 +1174,525 @@ class _SubjectSpaceViewState extends State<SubjectSpaceView> {
             const SizedBox(height: Gap.sm),
           ],
         ],
+        if (questions.isNotEmpty) ...[
+          const SizedBox(height: Gap.lg),
+          ..._buildQuestionBankBrowser(context, subject, questions),
+        ],
+      ],
+    );
+  }
+
+  List<Widget> _buildQuestionBankBrowser(
+    BuildContext context,
+    Subject subject,
+    List<QuizQuestion> questions,
+  ) {
+    final cs = Theme.of(context).colorScheme;
+    final wsColors = WorkspaceColors.of(context);
+    final lowerQuery = _quizQuery.trim().toLowerCase();
+    final filtered = questions.where((q) {
+      if (_quizKindFilter != null && q.kind != _quizKindFilter) return false;
+      if (lowerQuery.isEmpty) return true;
+      return q.stem.toLowerCase().contains(lowerQuery) ||
+          q.chapter.toLowerCase().contains(lowerQuery) ||
+          q.answer.toLowerCase().contains(lowerQuery) ||
+          q.explanation.toLowerCase().contains(lowerQuery);
+    }).toList();
+
+    return [
+      Row(
+        children: [
+          Expanded(
+            child: Text(
+              '题库管理（${filtered.length} / ${questions.length} 题）',
+              style: TextStyle(
+                fontSize: 13,
+                fontWeight: FontWeight.w600,
+                color: cs.onSurfaceVariant,
+                fontFeatures: tabularFigureFeatures,
+              ),
+            ),
+          ),
+        ],
+      ),
+      const SizedBox(height: Gap.sm),
+      TextField(
+        controller: _quizSearchCtrl,
+        onChanged: (v) => setState(() => _quizQuery = v),
+        decoration: InputDecoration(
+          hintText: '搜索题干、章节、答案或解析…',
+          prefixIcon: const Icon(Icons.search, size: 18),
+          isDense: true,
+          suffixIcon: _quizQuery.isNotEmpty
+              ? IconButton(
+                  tooltip: '清空搜索',
+                  icon: const Icon(Icons.close, size: 16),
+                  onPressed: () {
+                    _quizSearchCtrl.clear();
+                    setState(() => _quizQuery = '');
+                  },
+                )
+              : null,
+        ),
+      ),
+      const SizedBox(height: Gap.sm),
+      Wrap(
+        spacing: 6,
+        runSpacing: 6,
+        children: [
+          ChoiceChip(
+            label: const Text('全部', style: TextStyle(fontSize: 12)),
+            visualDensity: VisualDensity.compact,
+            selected: _quizKindFilter == null,
+            onSelected: (_) => setState(() => _quizKindFilter = null),
+          ),
+          for (final kind in QuizQuestionKind.values)
+            ChoiceChip(
+              label: Text(kind.label, style: const TextStyle(fontSize: 12)),
+              visualDensity: VisualDensity.compact,
+              selected: _quizKindFilter == kind,
+              onSelected: (sel) =>
+                  setState(() => _quizKindFilter = sel ? kind : null),
+            ),
+        ],
+      ),
+      const SizedBox(height: Gap.sm),
+      if (filtered.isEmpty)
+        Card(
+          child: Padding(
+            padding: const EdgeInsets.all(Gap.xl),
+            child: Center(
+              child: Text(
+                '没有符合筛选条件的题目',
+                style: TextStyle(color: cs.onSurfaceVariant),
+              ),
+            ),
+          ),
+        )
+      else
+        for (final q in filtered) ...[
+          Card(
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(Gap.lg, Gap.md, Gap.sm, Gap.md),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 6,
+                          vertical: 2,
+                        ),
+                        decoration: BoxDecoration(
+                          color: cs.primary.withValues(alpha: 0.12),
+                          borderRadius: BorderRadius.circular(4),
+                        ),
+                        child: Text(
+                          q.kind.label,
+                          style: TextStyle(
+                            fontSize: 11,
+                            fontWeight: FontWeight.w600,
+                            color: cs.primary,
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 6),
+                      Expanded(
+                        child: Text(
+                          q.chapter,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 11.5,
+                            color: cs.onSurfaceVariant,
+                          ),
+                        ),
+                      ),
+                      IconButton(
+                        tooltip: '编辑题目',
+                        visualDensity: VisualDensity.compact,
+                        iconSize: 17,
+                        icon: Icon(
+                          Icons.edit_outlined,
+                          color: cs.onSurfaceVariant,
+                        ),
+                        onPressed: () =>
+                            _showQuestionEditorDialog(subject, existing: q),
+                      ),
+                      IconButton(
+                        tooltip: '删除题目',
+                        visualDensity: VisualDensity.compact,
+                        iconSize: 17,
+                        icon: Icon(
+                          Icons.delete_outline,
+                          color: cs.onSurfaceVariant,
+                        ),
+                        onPressed: () => _deleteQuestionWithUndo(subject, q),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 4),
+                  Text(
+                    q.stem,
+                    maxLines: 3,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      fontSize: 13.5,
+                      fontWeight: FontWeight.w600,
+                      height: 1.45,
+                    ),
+                  ),
+                  const SizedBox(height: 4),
+                  Text(
+                    '答案：${q.answer}',
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w600,
+                      color: wsColors.done,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          const SizedBox(height: Gap.xs),
+        ],
+    ];
+  }
+}
+
+/// 支持单选 / 多选 / 判断 / 问答闪卡 4 种题型的手动新增与编辑弹窗。
+class _QuizQuestionEditorDialog extends StatefulWidget {
+  const _QuizQuestionEditorDialog({
+    required this.subjectId,
+    required this.onSave,
+    this.existing,
+  });
+
+  final String subjectId;
+  final QuizQuestion? existing;
+  final Future<void> Function(QuizQuestion question) onSave;
+
+  @override
+  State<_QuizQuestionEditorDialog> createState() =>
+      _QuizQuestionEditorDialogState();
+}
+
+class _QuizQuestionEditorDialogState extends State<_QuizQuestionEditorDialog> {
+  late QuizQuestionKind _kind;
+  late final TextEditingController _chapterCtrl;
+  late final TextEditingController _stemCtrl;
+  late final TextEditingController _answerCtrl;
+  late final TextEditingController _explanationCtrl;
+  late final Map<String, TextEditingController> _optCtrls;
+  final Set<String> _selectedKeys = {};
+  bool _saving = false;
+  String? _error;
+
+  @override
+  void initState() {
+    super.initState();
+    final ex = widget.existing;
+    _kind = ex?.kind ?? QuizQuestionKind.single;
+    _chapterCtrl = TextEditingController(text: ex?.chapter ?? '重点复习');
+    _stemCtrl = TextEditingController(text: ex?.stem ?? '');
+    _answerCtrl = TextEditingController(text: ex?.answer ?? '');
+    _explanationCtrl = TextEditingController(text: ex?.explanation ?? '');
+    _optCtrls = {
+      for (final k in const ['A', 'B', 'C', 'D'])
+        k: TextEditingController(text: ex?.options[k] ?? ''),
+    };
+    if (ex != null && ex.kind != QuizQuestionKind.flashcard) {
+      _selectedKeys.addAll(QuizImportParser.resolveObjectiveExpectedKeys(ex));
+    } else if (_kind == QuizQuestionKind.judge) {
+      _selectedKeys.add('T');
+    } else if (_kind == QuizQuestionKind.single) {
+      _selectedKeys.add('A');
+    }
+  }
+
+  @override
+  void dispose() {
+    _chapterCtrl.dispose();
+    _stemCtrl.dispose();
+    _answerCtrl.dispose();
+    _explanationCtrl.dispose();
+    for (final c in _optCtrls.values) {
+      c.dispose();
+    }
+    super.dispose();
+  }
+
+  Future<void> _submit() async {
+    if (_saving) return;
+    final stem = _stemCtrl.text.trim();
+    if (stem.isEmpty) {
+      setState(() => _error = '请输入题干内容');
+      return;
+    }
+
+    final options = <String, String>{};
+    late String answer;
+
+    switch (_kind) {
+      case QuizQuestionKind.flashcard:
+        answer = _answerCtrl.text.trim();
+        if (answer.isEmpty) {
+          setState(() => _error = '请输入参考答案');
+          return;
+        }
+      case QuizQuestionKind.judge:
+        options['T'] = '正确';
+        options['F'] = '错误';
+        answer = _selectedKeys.contains('F') ? 'F' : 'T';
+      case QuizQuestionKind.single:
+      case QuizQuestionKind.multi:
+        for (final entry in _optCtrls.entries) {
+          final text = entry.value.text.trim();
+          if (text.isNotEmpty) {
+            options[entry.key] = text;
+          }
+        }
+        if (options.length < 2) {
+          setState(() => _error = '选择题至少填写 2 个非空选项');
+          return;
+        }
+        final validSelected = _selectedKeys
+            .where((k) => options.containsKey(k))
+            .toList()
+          ..sort();
+        if (validSelected.isEmpty) {
+          setState(() => _error = '请选择至少 1 个正确答案选项');
+          return;
+        }
+        if (_kind == QuizQuestionKind.multi && validSelected.length < 2) {
+          setState(() => _error = '多选题请至少选择 2 个正确选项');
+          return;
+        }
+        answer = validSelected.join();
+    }
+
+    final chapter = _chapterCtrl.text.trim().isEmpty
+        ? '重点复习'
+        : _chapterCtrl.text.trim();
+    final explanation = _explanationCtrl.text.trim();
+    final ex = widget.existing;
+    final question = ex != null
+        ? ex.copyWith(
+            chapter: chapter,
+            kind: _kind,
+            stem: stem,
+            options: options,
+            answer: answer,
+            explanation: explanation,
+          )
+        : QuizQuestion(
+            subjectId: widget.subjectId,
+            chapter: chapter,
+            kind: _kind,
+            stem: stem,
+            options: options,
+            answer: answer,
+            explanation: explanation,
+          );
+
+    setState(() {
+      _saving = true;
+      _error = null;
+    });
+    try {
+      await widget.onSave(question);
+      if (!mounted) return;
+      Navigator.of(context).pop(question);
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _saving = false;
+        _error = '保存题目失败：$e';
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    final isObjectiveChoice =
+        _kind == QuizQuestionKind.single || _kind == QuizQuestionKind.multi;
+
+    return AlertDialog(
+      title: Text(widget.existing == null ? '手动添加题目' : '编辑题目'),
+      content: SizedBox(
+        width: 480,
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Wrap(
+                spacing: 6,
+                runSpacing: 6,
+                children: [
+                  for (final kind in QuizQuestionKind.values)
+                    ChoiceChip(
+                      label: Text(kind.label, style: const TextStyle(fontSize: 12)),
+                      visualDensity: VisualDensity.compact,
+                      selected: _kind == kind,
+                      onSelected: _saving
+                          ? null
+                          : (_) {
+                              setState(() {
+                                _kind = kind;
+                                _error = null;
+                                if (kind == QuizQuestionKind.judge) {
+                                  _selectedKeys
+                                    ..clear()
+                                    ..add('T');
+                                } else if (kind == QuizQuestionKind.single &&
+                                    _selectedKeys.length != 1) {
+                                  _selectedKeys
+                                    ..clear()
+                                    ..add('A');
+                                }
+                              });
+                            },
+                    ),
+                ],
+              ),
+              const SizedBox(height: Gap.md),
+              TextField(
+                controller: _chapterCtrl,
+                decoration: const InputDecoration(
+                  labelText: '章节 / 分组',
+                  isDense: true,
+                ),
+              ),
+              const SizedBox(height: Gap.md),
+              TextField(
+                controller: _stemCtrl,
+                maxLines: 3,
+                minLines: 2,
+                decoration: InputDecoration(
+                  labelText: _kind == QuizQuestionKind.flashcard
+                      ? '问题 / 名词 *'
+                      : '题干内容 *',
+                  hintText: '输入清晰的题干或提问',
+                ),
+              ),
+              const SizedBox(height: Gap.md),
+              if (isObjectiveChoice) ...[
+                for (final key in const ['A', 'B', 'C', 'D']) ...[
+                  TextField(
+                    controller: _optCtrls[key],
+                    decoration: InputDecoration(
+                      labelText: '选项 $key${key == 'A' || key == 'B' ? ' *' : ''}',
+                      isDense: true,
+                    ),
+                  ),
+                  const SizedBox(height: Gap.sm),
+                ],
+                const SizedBox(height: Gap.xs),
+                Text(
+                  _kind == QuizQuestionKind.multi ? '正确答案（可多选）' : '正确答案',
+                  style: TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w600,
+                    color: cs.onSurfaceVariant,
+                  ),
+                ),
+                const SizedBox(height: 6),
+                Wrap(
+                  spacing: 8,
+                  children: [
+                    for (final key in const ['A', 'B', 'C', 'D'])
+                      FilterChip(
+                        label: Text(key),
+                        selected: _selectedKeys.contains(key),
+                        onSelected: (sel) {
+                          setState(() {
+                            if (_kind == QuizQuestionKind.single) {
+                              _selectedKeys
+                                ..clear()
+                                ..add(key);
+                            } else {
+                              if (sel) {
+                                _selectedKeys.add(key);
+                              } else {
+                                _selectedKeys.remove(key);
+                              }
+                            }
+                          });
+                        },
+                      ),
+                  ],
+                ),
+              ] else if (_kind == QuizQuestionKind.judge) ...[
+                Text(
+                  '正确答案',
+                  style: TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w600,
+                    color: cs.onSurfaceVariant,
+                  ),
+                ),
+                const SizedBox(height: 6),
+                SegmentedButton<String>(
+                  segments: const [
+                    ButtonSegment(value: 'T', label: Text('正确 (T)')),
+                    ButtonSegment(value: 'F', label: Text('错误 (F)')),
+                  ],
+                  selected: {_selectedKeys.contains('F') ? 'F' : 'T'},
+                  onSelectionChanged: (v) {
+                    setState(() {
+                      _selectedKeys
+                        ..clear()
+                        ..add(v.first);
+                    });
+                  },
+                ),
+              ] else ...[
+                TextField(
+                  controller: _answerCtrl,
+                  maxLines: 3,
+                  decoration: const InputDecoration(
+                    labelText: '参考答案 *',
+                    hintText: '输入背诵要点或完整解答',
+                  ),
+                ),
+              ],
+              const SizedBox(height: Gap.md),
+              TextField(
+                controller: _explanationCtrl,
+                maxLines: 2,
+                decoration: const InputDecoration(
+                  labelText: '答案解析（可选）',
+                  isDense: true,
+                ),
+              ),
+              if (_error != null) ...[
+                const SizedBox(height: Gap.sm),
+                Text(
+                  _error!,
+                  style: TextStyle(fontSize: 12.5, color: cs.error),
+                ),
+              ],
+            ],
+          ),
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: _saving ? null : () => Navigator.of(context).pop(),
+          child: const Text('取消'),
+        ),
+        FilledButton(
+          onPressed: _saving ? null : _submit,
+          child: Text(
+            _saving ? '保存中…' : (widget.existing == null ? '添加题目' : '保存修改'),
+          ),
+        ),
       ],
     );
   }
@@ -1179,7 +1747,7 @@ class _TaskEventRowCardState extends State<TaskEventRowCard> {
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
     final ws = WorkspaceColors.of(context);
-    final desktop = isDesktopLayout(MediaQuery.sizeOf(context).width);
+    final desktop = isDesktopSize(MediaQuery.sizeOf(context));
     final event = widget.event;
     final compact = widget.compact;
     final now = DateTime.now();

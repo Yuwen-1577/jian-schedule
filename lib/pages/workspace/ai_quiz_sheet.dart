@@ -38,7 +38,7 @@ class AiQuizGenerateSheet extends StatefulWidget {
     String? initialNoteId,
     String? initialMarkdown,
   }) {
-    final wide = isDesktopLayout(MediaQuery.sizeOf(context).width);
+    final wide = isDesktopSize(MediaQuery.sizeOf(context));
     final child = AiQuizGenerateSheet(
       subjectId: subjectId,
       subjectName: subjectName,
@@ -61,13 +61,16 @@ class AiQuizGenerateSheet extends StatefulWidget {
     return showModalBottomSheet<int>(
       context: context,
       isScrollControlled: true,
-      builder: (_) => Padding(
+      builder: (sheetCtx) => Padding(
         padding: EdgeInsets.only(
-          bottom: MediaQuery.viewInsetsOf(context).bottom,
+          bottom: MediaQuery.viewInsetsOf(sheetCtx).bottom,
         ),
-        child: SizedBox(
-          height: MediaQuery.sizeOf(context).height * 0.86,
-          child: child,
+        child: SafeArea(
+          top: false,
+          child: SizedBox(
+            height: MediaQuery.sizeOf(sheetCtx).height * 0.86,
+            child: child,
+          ),
         ),
       ),
     );
@@ -91,6 +94,8 @@ class _AiQuizGenerateSheetState extends State<AiQuizGenerateSheet> {
   int _count = 5;
 
   bool _generating = false;
+  bool _importing = false;
+  AiCancelToken? _activeCancelToken;
   String? _error;
   List<QuizQuestion>? _generated;
   final Set<String> _checkedIds = {};
@@ -112,6 +117,7 @@ class _AiQuizGenerateSheetState extends State<AiQuizGenerateSheet> {
 
   @override
   void dispose() {
+    _activeCancelToken?.cancel();
     _chapterCtrl.dispose();
     _materialCtrl.dispose();
     super.dispose();
@@ -131,6 +137,7 @@ class _AiQuizGenerateSheetState extends State<AiQuizGenerateSheet> {
   }
 
   Future<void> _generate() async {
+    if (_generating) return;
     final material = _materialCtrl.text.trim();
     if (material.length < 15) {
       setState(() => _error = '请先选择一篇速记或粘贴至少 15 字的复习提纲');
@@ -165,6 +172,10 @@ class _AiQuizGenerateSheetState extends State<AiQuizGenerateSheet> {
     );
     if (!consented || !mounted) return;
 
+    final cancelToken = AiCancelToken();
+    _activeCancelToken?.cancel();
+    _activeCancelToken = cancelToken;
+
     setState(() {
       _generating = true;
       _error = null;
@@ -182,8 +193,9 @@ class _AiQuizGenerateSheetState extends State<AiQuizGenerateSheet> {
         count: _count,
         chapterHint: _chapterCtrl.text.trim(),
         allowedKinds: _selectedKinds,
+        cancelToken: cancelToken,
       );
-      if (!mounted) return;
+      if (!mounted || cancelToken.isCancelled) return;
       setState(() {
         _generated = list;
         _checkedIds
@@ -191,28 +203,58 @@ class _AiQuizGenerateSheetState extends State<AiQuizGenerateSheet> {
           ..addAll(list.map((q) => q.id));
         _generating = false;
       });
+    } on AiCancelledException {
+      if (mounted) {
+        setState(() => _generating = false);
+      }
     } catch (e) {
-      if (!mounted) return;
+      if (!mounted || cancelToken.isCancelled) return;
       setState(() {
         _generating = false;
         _error = e.toString();
       });
+    } finally {
+      if (_activeCancelToken == cancelToken) {
+        _activeCancelToken = null;
+      }
     }
   }
 
   Future<void> _importSelected() async {
+    if (_importing) return;
     final list = _generated;
     if (list == null) return;
     final selected = list.where((q) => _checkedIds.contains(q.id)).toList();
     if (selected.isEmpty) return;
 
-    await context.read<WorkspaceProvider>().addQuizQuestions(
-      widget.subjectId,
-      selected,
-    );
-    if (!mounted) return;
-    Navigator.of(context).pop(selected.length);
-    AppToast.show(context, '已将 ${selected.length} 道 AI 生成题目收入「${widget.subjectName}」题库');
+    final nav = Navigator.of(context);
+    final rootContext = nav.context;
+    final overlay = Overlay.maybeOf(context, rootOverlay: true);
+    setState(() {
+      _importing = true;
+      _error = null;
+    });
+    try {
+      await context.read<WorkspaceProvider>().addQuizQuestions(
+        widget.subjectId,
+        selected,
+      );
+      if (!mounted) return;
+      nav.pop(selected.length);
+      if (rootContext.mounted) {
+        AppToast.show(
+          rootContext,
+          '已将 ${selected.length} 道 AI 生成题目收入「${widget.subjectName}」题库',
+          overlay: overlay,
+        );
+      }
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _importing = false;
+        _error = '导入题目失败：$e';
+      });
+    }
   }
 
   @override
@@ -267,7 +309,10 @@ class _AiQuizGenerateSheetState extends State<AiQuizGenerateSheet> {
                   tooltip: '关闭',
                   visualDensity: VisualDensity.compact,
                   icon: const Icon(Icons.close, size: 18),
-                  onPressed: () => Navigator.of(context).pop(),
+                  onPressed: () {
+                    _activeCancelToken?.cancel();
+                    Navigator.of(context).pop();
+                  },
                 ),
               ],
             ),
@@ -312,20 +357,33 @@ class _AiQuizGenerateSheetState extends State<AiQuizGenerateSheet> {
                 const SizedBox(width: Gap.md),
                 if (inPreview)
                   FilledButton.icon(
-                    onPressed: _checkedIds.isEmpty ? null : _importSelected,
-                    icon: const Icon(Icons.check, size: 16),
-                    label: Text('导入 ${_checkedIds.length} 道题'),
+                    onPressed: (_checkedIds.isEmpty || _importing)
+                        ? null
+                        : _importSelected,
+                    icon: _importing
+                        ? SizedBox(
+                            width: 14,
+                            height: 14,
+                            child: CircularProgressIndicator(
+                              strokeWidth: 2,
+                              color: cs.onPrimary,
+                            ),
+                          )
+                        : const Icon(Icons.check, size: 16),
+                    label: Text(
+                      _importing ? '导入中…' : '导入 ${_checkedIds.length} 道题',
+                    ),
                   )
                 else
                   FilledButton.icon(
                     onPressed: _generating ? null : _generate,
                     icon: _generating
-                        ? const SizedBox(
+                        ? SizedBox(
                             width: 14,
                             height: 14,
                             child: CircularProgressIndicator(
                               strokeWidth: 2,
-                              color: Colors.white,
+                              color: cs.onPrimary,
                             ),
                           )
                         : const Icon(Icons.auto_awesome, size: 16),

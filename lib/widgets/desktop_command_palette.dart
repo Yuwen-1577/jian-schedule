@@ -79,18 +79,31 @@ class DesktopCommandPalette extends StatefulWidget {
       context: context,
       barrierColor: Colors.black.withValues(alpha: 0.30),
       alignment: const Alignment(0, -0.32),
-      builder: (_) => Material(
-        color: Colors.transparent,
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 560, maxHeight: 480),
-          child: DesktopCommandPalette(
-            onSelectTab: onSelectTab,
-            onSelectSubject: onSelectSubject,
-            onOpenSettingsTab: onOpenSettingsTab,
-            onOpenAiAssistant: onOpenAiAssistant,
+      builder: (dialogCtx) {
+        final size = MediaQuery.sizeOf(dialogCtx);
+        final narrow = size.width < 600;
+        return Padding(
+          padding: EdgeInsets.symmetric(
+            horizontal: narrow ? 12 : 24,
+            vertical: narrow ? 16 : 0,
           ),
-        ),
-      ),
+          child: Material(
+            color: Colors.transparent,
+            child: ConstrainedBox(
+              constraints: BoxConstraints(
+                maxWidth: 560,
+                maxHeight: narrow ? size.height * 0.72 : 480,
+              ),
+              child: DesktopCommandPalette(
+                onSelectTab: onSelectTab,
+                onSelectSubject: onSelectSubject,
+                onOpenSettingsTab: onOpenSettingsTab,
+                onOpenAiAssistant: onOpenAiAssistant,
+              ),
+            ),
+          ),
+        );
+      },
     );
   }
 
@@ -103,6 +116,46 @@ class _DesktopCommandPaletteState extends State<DesktopCommandPalette> {
   final FocusNode _inputFocus = FocusNode();
   final ScrollController _listCtrl = ScrollController();
   int _activeIndex = 0;
+  String? _cachedQuery;
+  List<_PaletteAction> _cachedFiltered = const [];
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _cachedQuery = null;
+  }
+
+  List<_PaletteAction> _getFilteredActions(
+    BuildContext context,
+    String query,
+    ColorScheme cs,
+  ) {
+    if (_cachedQuery == query) {
+      return _cachedFiltered;
+    }
+    final all = _buildAllActions(context, query: query);
+    final filtered = all.where((a) => a.matches(query)).toList();
+    if (query.isNotEmpty && widget.onOpenAiAssistant != null) {
+      final nav = Navigator.of(context);
+      filtered.add(
+        _PaletteAction(
+          group: 'AI 助手',
+          title: '向 AI 助手提问或编排「$query」',
+          subtitle: '支持课程问答、调课、DDL、考试、大纲速记与错题复盘',
+          icon: Icons.auto_awesome,
+          accentColor: cs.primary,
+          shortcutHint: 'Enter',
+          onRun: () {
+            nav.pop();
+            widget.onOpenAiAssistant!(query);
+          },
+        ),
+      );
+    }
+    _cachedQuery = query;
+    _cachedFiltered = filtered;
+    return filtered;
+  }
 
   @override
   void initState() {
@@ -502,25 +555,7 @@ class _DesktopCommandPaletteState extends State<DesktopCommandPalette> {
     final cs = Theme.of(context).colorScheme;
     final ws = WorkspaceColors.of(context);
     final query = _queryCtrl.text.trim();
-    final all = _buildAllActions(context, query: query);
-    final filtered = all.where((a) => a.matches(query)).toList();
-    if (query.isNotEmpty && widget.onOpenAiAssistant != null) {
-      final nav = Navigator.of(context);
-      filtered.add(
-        _PaletteAction(
-          group: 'AI 助手',
-          title: '向 AI 助手提问或编排「$query」',
-          subtitle: '支持课程问答、调课、DDL、考试、大纲速记与错题复盘',
-          icon: Icons.auto_awesome,
-          accentColor: cs.primary,
-          shortcutHint: 'Enter',
-          onRun: () {
-            nav.pop();
-            widget.onOpenAiAssistant!(query);
-          },
-        ),
-      );
-    }
+    final filtered = _getFilteredActions(context, query, cs);
 
     if (_activeIndex >= filtered.length) {
       _activeIndex = filtered.isEmpty ? 0 : filtered.length - 1;

@@ -57,6 +57,7 @@ class AiChatProvider extends ChangeNotifier {
   List<AiChatConversation> _conversations = const [];
   String _searchQuery = '';
   String? _activeConversationId;
+  AiChatConversation? _cachedActiveConversation;
   List<AiChatMessage> _activeMessages = const [];
   List<AiChatCompaction> _activeCompactions = const [];
   int _contextUsageTokens = 0;
@@ -95,6 +96,9 @@ class AiChatProvider extends ChangeNotifier {
   final LinkedHashMap<String, List<AiAttachment>> _attachmentCacheByMessageId =
       LinkedHashMap<String, List<AiAttachment>>();
 
+  // 跨视图持久的会话级撤销快照映射（messageId -> AiUndoSnapshot），避免切屏/缩放丢失撤销
+  final Map<String, AiUndoSnapshot> _sessionUndoByMessageId = {};
+
   void _safeNotify() {
     if (!_disposed) {
       notifyListeners();
@@ -107,6 +111,7 @@ class AiChatProvider extends ChangeNotifier {
     _activeCancelToken?.cancel();
     _activeCompactionToken?.cancel();
     _attachmentCacheByMessageId.clear();
+    _sessionUndoByMessageId.clear();
     super.dispose();
   }
 
@@ -131,7 +136,42 @@ class AiChatProvider extends ChangeNotifier {
     for (final c in _conversations) {
       if (c.id == id) return c;
     }
+    if (_cachedActiveConversation?.id == id) {
+      return _cachedActiveConversation;
+    }
     return null;
+  }
+
+  AiUndoSnapshot? undoSnapshotForMessage(String messageId) =>
+      _sessionUndoByMessageId[messageId];
+
+  void recordMessageUndo(String messageId, AiUndoSnapshot snapshot) {
+    if (snapshot.isEmpty) return;
+    _sessionUndoByMessageId[messageId] = snapshot;
+    _safeNotify();
+  }
+
+  void clearMessageUndo(String messageId) {
+    if (_sessionUndoByMessageId.remove(messageId) != null) {
+      _safeNotify();
+    }
+  }
+
+  String? findMessageIdForUndoSnapshot(AiUndoSnapshot snapshot) {
+    for (final entry in _sessionUndoByMessageId.entries) {
+      if (snapshotsMatch(entry.value, snapshot)) {
+        return entry.key;
+      }
+    }
+    return null;
+  }
+
+  static bool snapshotsMatch(AiUndoSnapshot? a, AiUndoSnapshot? b) {
+    if (a == null || b == null) return false;
+    return identical(a, b) ||
+        (a.committedAtIso.isNotEmpty &&
+            a.committedAtIso == b.committedAtIso &&
+            a.summaryLabel == b.summaryLabel);
   }
 
   List<AiChatMessage> get activeMessages =>
@@ -172,9 +212,14 @@ class AiChatProvider extends ChangeNotifier {
     if (_initialized || lazyInit) return;
     await loadConversations();
     if (_activeConversationId != null && !_disposed) {
-      _activeCompactions = await _db.listAiCompactions(_activeConversationId!);
-      _recomputeContextUsageTokens();
-      _safeNotify();
+      try {
+        _activeCompactions =
+            await _db.listAiCompactions(_activeConversationId!);
+        _recomputeContextUsageTokens();
+        _safeNotify();
+      } catch (e, st) {
+        debugPrint('AiChatProvider.init compactions load failed: $e\n$st');
+      }
     }
     _initialized = true;
   }
@@ -186,12 +231,33 @@ class AiChatProvider extends ChangeNotifier {
       final list = _searchQuery.trim().isEmpty
           ? await _db.listAiConversations()
           : await _db.searchAiConversations(_searchQuery);
+      if (_disposed) return;
       _conversations = list;
+      _syncCachedActiveConversation(list);
       _initialized = true;
       _recomputeContextUsageTokens();
+    } catch (e, st) {
+      debugPrint('AiChatProvider.loadConversations failed: $e\n$st');
+      if (!_disposed) {
+        _errorMessage = '加载历史对话失败：$e';
+      }
     } finally {
       _loadingConversations = false;
       _safeNotify();
+    }
+  }
+
+  void _syncCachedActiveConversation(List<AiChatConversation> list) {
+    final id = _activeConversationId;
+    if (id == null) {
+      _cachedActiveConversation = null;
+      return;
+    }
+    for (final c in list) {
+      if (c.id == id) {
+        _cachedActiveConversation = c;
+        return;
+      }
     }
   }
 
@@ -301,6 +367,7 @@ class AiChatProvider extends ChangeNotifier {
     _selectGeneration++;
     await cancelActive();
     _activeConversationId = null;
+    _cachedActiveConversation = null;
     _activeMessages = const [];
     _activeCompactions = const [];
     _contextUsageTokens = 0;
@@ -320,6 +387,7 @@ class AiChatProvider extends ChangeNotifier {
     await cancelActive();
     if (gen != _selectGeneration || _disposed) return;
     _activeConversationId = conversationId;
+    _syncCachedActiveConversation(_conversations);
     _loadingMessages = true;
     _streamingText = '';
     _streamingReasoning = '';
@@ -354,6 +422,11 @@ class AiChatProvider extends ChangeNotifier {
     String newTitle,
   ) async {
     await _db.renameAiConversation(conversationId, newTitle);
+    if (_cachedActiveConversation?.id == conversationId) {
+      _cachedActiveConversation = _cachedActiveConversation!.copyWith(
+        title: newTitle.trim().isEmpty ? '新对话' : newTitle.trim(),
+      );
+    }
     await loadConversations();
   }
 
@@ -362,6 +435,11 @@ class AiChatProvider extends ChangeNotifier {
     bool isPinned,
   ) async {
     await _db.setAiConversationPinned(conversationId, isPinned);
+    if (_cachedActiveConversation?.id == conversationId) {
+      _cachedActiveConversation = _cachedActiveConversation!.copyWith(
+        isPinned: isPinned,
+      );
+    }
     await loadConversations();
   }
 
@@ -393,8 +471,10 @@ class AiChatProvider extends ChangeNotifier {
     if (_activeConversationId == conversationId) {
       for (final msg in _activeMessages) {
         _attachmentCacheByMessageId.remove(msg.id);
+        _sessionUndoByMessageId.remove(msg.id);
       }
       _activeConversationId = null;
+      _cachedActiveConversation = null;
       _activeMessages = const [];
       _activeCompactions = const [];
       _contextUsageTokens = 0;
@@ -483,6 +563,7 @@ class AiChatProvider extends ChangeNotifier {
     String? focusHint,
     AiGateway? gateway,
     SettingsProvider? settings,
+    bool consentGranted = false,
   }) async {
     if (_isStreaming || _isCompacting) return null;
 
@@ -510,6 +591,12 @@ class AiChatProvider extends ChangeNotifier {
       return null;
     }
 
+    final effectiveGateway = _resolveOptionalGatewayForCompaction(
+      gateway: gateway,
+      settings: settings,
+      consentGranted: consentGranted,
+    );
+
     clearError();
     final token = AiCancelToken();
     _isCompacting = true;
@@ -517,11 +604,6 @@ class AiChatProvider extends ChangeNotifier {
     _activeCompactionToken = token;
     _stageStatus = '正在压缩上下文摘要…';
     _safeNotify();
-
-    final effectiveGateway = _resolveOptionalGatewayForCompaction(
-      gateway: gateway,
-      settings: settings,
-    );
 
     final work = () async {
       try {
@@ -653,6 +735,7 @@ class AiChatProvider extends ChangeNotifier {
         focusHint: (hint == null || hint.isEmpty) ? null : hint,
         gateway: gateway,
         settings: settings,
+        consentGranted: consentGranted,
       );
       return null;
     }
@@ -704,6 +787,7 @@ class AiChatProvider extends ChangeNotifier {
         );
         await _db.upsertAiConversation(conv);
         convId = conv.id;
+        _cachedActiveConversation = conv;
         createdNewConv = true;
       }
 
@@ -1077,7 +1161,13 @@ class AiChatProvider extends ChangeNotifier {
         },
       );
 
-      if (runResult == null || isStaleOrCancelled()) return null;
+      if (runResult == null || isStaleOrCancelled()) {
+        await _cleanupIncompleteToolTail(
+          conversationId: conversationId,
+          userSeq: userMessage.seq,
+        );
+        return null;
+      }
 
       await _refreshConversationsSilently();
       if (_activeConversationId == conversationId) {
@@ -1096,6 +1186,10 @@ class AiChatProvider extends ChangeNotifier {
 
       return runResult.finalMessage;
     } on AiCancelledException {
+      await _cleanupIncompleteToolTail(
+        conversationId: conversationId,
+        userSeq: userMessage.seq,
+      );
       return null;
     } on AiGatewayException catch (e) {
       if (isStaleOrCancelled()) return null;
@@ -1269,14 +1363,41 @@ class AiChatProvider extends ChangeNotifier {
     return null;
   }
 
+  /// 取消或中断工具循环后归档未完成的半截 tool_call / tool_result 尾部，
+  /// 避免后续轮次发送孤立 `tool_call` 导致上游 API 返回 400。
+  Future<void> _cleanupIncompleteToolTail({
+    required String conversationId,
+    required int userSeq,
+  }) async {
+    if (userSeq <= 0 || _disposed) return;
+    try {
+      if (!await _db.aiConversationExists(conversationId)) return;
+      final archived = await _db.archiveTurnTail(
+        conversationId,
+        userSeq: userSeq,
+      );
+      if (archived > 0 && !_disposed && _activeConversationId == conversationId) {
+        _activeMessages = await _db.listAiMessages(conversationId);
+        _recomputeContextUsageTokens();
+        _safeNotify();
+      }
+    } catch (_) {}
+  }
+
   AiGateway? _resolveOptionalGatewayForCompaction({
     required AiGateway? gateway,
     required SettingsProvider? settings,
+    bool consentGranted = false,
   }) {
+    // 严格遵守 P1-20：传入 settings 时，未经隐私外发授权绝不向外部 AI 发送压缩摘要请求（降级为本地确定性摘要）
+    if (settings != null &&
+        !consentGranted &&
+        !settings.hasAiDataConsentFor(settings.aiRouteMode)) {
+      return null;
+    }
     if (gateway != null) return gateway;
     if (_gatewayOverride != null) return _gatewayOverride;
-    if (settings != null &&
-        settings.hasAiDataConsentFor(settings.aiRouteMode)) {
+    if (settings != null) {
       final config = settings.buildAiGatewayConfig();
       if (config.isReady) {
         return UnifiedAiGateway(config: config);
@@ -1309,6 +1430,7 @@ class AiChatProvider extends ChangeNotifier {
           : await _db.searchAiConversations(_searchQuery);
       if (!_disposed) {
         _conversations = list;
+        _syncCachedActiveConversation(list);
         _initialized = true;
       }
     } catch (_) {}

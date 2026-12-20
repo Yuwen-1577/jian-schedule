@@ -1276,6 +1276,37 @@ class DatabaseService {
     });
   }
 
+  Future<void> upsertQuizQuestion(QuizQuestion question) async {
+    await insertQuizQuestions([question]);
+  }
+
+  Future<void> softDeleteQuizQuestion(String id) async {
+    final db = await database;
+    final nowIso = DateTime.now().toUtc().toIso8601String();
+    await db.transaction((txn) async {
+      await txn.update(
+        'quiz_questions',
+        {
+          'deleted_at': nowIso,
+          'updated_at': nowIso,
+          'sync_status': SyncStatus.dirty.code,
+        },
+        where: 'id = ?',
+        whereArgs: [id],
+      );
+      await txn.update(
+        'quiz_attempts',
+        {
+          'deleted_at': nowIso,
+          'updated_at': nowIso,
+          'sync_status': SyncStatus.dirty.code,
+        },
+        where: 'question_id = ?',
+        whereArgs: [id],
+      );
+    });
+  }
+
   Future<void> recordQuizAttempt({
     required String questionId,
     required bool correct,

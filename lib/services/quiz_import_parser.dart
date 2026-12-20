@@ -76,6 +76,11 @@ class QuizImportParser {
 
       final kindRaw = (map['kind'] ?? map['type'] ?? '').toString().trim();
       final kind = _resolveKind(kindRaw, options, answer);
+      final normalized = _normalizeQuestionOptionsAndAnswer(
+        kind: kind,
+        options: options,
+        answer: answer,
+      );
       final chapterRaw = (map['chapter'] ?? '未分章').toString().trim();
 
       questions.add(
@@ -85,8 +90,8 @@ class QuizImportParser {
           chapter: chapterRaw.isEmpty ? '未分章' : chapterRaw,
           kind: kind,
           stem: stem,
-          options: options,
-          answer: answer,
+          options: normalized.options,
+          answer: normalized.answer,
           explanation: (map['explanation'] ?? '').toString().trim(),
         ),
       );
@@ -183,6 +188,11 @@ class QuizImportParser {
 
       if (stem.isEmpty || answer.isEmpty) continue;
       final kind = _resolveKind(kindRaw, options, answer);
+      final normalized = _normalizeQuestionOptionsAndAnswer(
+        kind: kind,
+        options: options,
+        answer: answer,
+      );
 
       questions.add(
         QuizQuestion(
@@ -191,8 +201,8 @@ class QuizImportParser {
           chapter: chapter.isEmpty ? '未分章' : chapter,
           kind: kind,
           stem: stem,
-          options: options,
-          answer: answer,
+          options: normalized.options,
+          answer: normalized.answer,
           explanation: explanation,
         ),
       );
@@ -253,6 +263,116 @@ class QuizImportParser {
     return null;
   }
 
+  /// 将各种判断题答案表述归一化为 `'T'`（正确）或 `'F'`（错误）；无法识别时返回 `null`。
+  static String? normalizeJudgeAnswer(String raw) {
+    final cleaned = raw.trim().toUpperCase();
+    switch (cleaned) {
+      case 'T':
+      case 'TRUE':
+      case '对':
+      case '正确':
+      case '是':
+      case '√':
+      case '✓':
+      case 'YES':
+      case 'Y':
+      case '1':
+        return 'T';
+      case 'F':
+      case 'FALSE':
+      case '错':
+      case '错误':
+      case '否':
+      case '×':
+      case '✕':
+      case '✗':
+      case 'NO':
+      case 'N':
+      case '0':
+        return 'F';
+      default:
+        return null;
+    }
+  }
+
+  /// 统一解析客观题（单选/多选/判断）在当前选项集合中对应的标准大写选项键集合。
+  static Set<String> resolveObjectiveExpectedKeys(QuizQuestion question) {
+    final rawAnswer = question.answer.trim();
+    final optionKeysUpper = question.options.keys
+        .map((k) => k.trim().toUpperCase())
+        .where((k) => k.isNotEmpty)
+        .toSet();
+
+    if (question.kind == QuizQuestionKind.judge) {
+      final upper = rawAnswer.toUpperCase();
+      // 若题库使用了自定义选项键（如 A=正确, B=错误）且答案直接是该键
+      if (optionKeysUpper.isNotEmpty && optionKeysUpper.contains(upper)) {
+        return {upper};
+      }
+      final norm = normalizeJudgeAnswer(rawAnswer);
+      if (norm != null) {
+        if (optionKeysUpper.isEmpty || optionKeysUpper.contains(norm)) {
+          return {norm};
+        }
+        // 反查选项值（例如 options: {A: 正确, B: 错误}, answer: TRUE / 对）
+        for (final entry in question.options.entries) {
+          if (normalizeJudgeAnswer(entry.value) == norm) {
+            return {entry.key.trim().toUpperCase()};
+          }
+        }
+        return {norm};
+      }
+      return upper.isEmpty ? const {} : {upper};
+    }
+
+    // 单选 / 多选：仅提取合法字母或数字选项键，不把 TRUE/FALSE 拆成字母
+    final extracted = RegExp(r'[A-Z0-9]')
+        .allMatches(rawAnswer.toUpperCase())
+        .map((m) => m.group(0)!)
+        .toSet();
+    if (optionKeysUpper.isNotEmpty) {
+      final matched = extracted.intersection(optionKeysUpper);
+      if (matched.isNotEmpty) return matched;
+    }
+    return extracted;
+  }
+
+  static ({Map<String, String> options, String answer})
+  _normalizeQuestionOptionsAndAnswer({
+    required QuizQuestionKind kind,
+    required Map<String, String> options,
+    required String answer,
+  }) {
+    final nextOptions = Map<String, String>.from(options);
+    var nextAnswer = answer.trim();
+    if (kind == QuizQuestionKind.judge) {
+      final norm = normalizeJudgeAnswer(nextAnswer);
+      if (nextOptions.isEmpty) {
+        nextOptions['T'] = '正确';
+        nextOptions['F'] = '错误';
+        if (norm != null) {
+          nextAnswer = norm;
+        }
+      } else {
+        final upperKeys = nextOptions.keys
+            .map((k) => k.trim().toUpperCase())
+            .toSet();
+        if (norm != null &&
+            (upperKeys.contains('T') || upperKeys.contains('F'))) {
+          nextAnswer = norm;
+        } else if (norm != null && !upperKeys.contains(nextAnswer.toUpperCase())) {
+          for (final entry in nextOptions.entries) {
+            if (normalizeJudgeAnswer(entry.value) == norm) {
+              nextAnswer = entry.key.trim().toUpperCase();
+              break;
+            }
+          }
+        }
+      }
+    }
+    return (options: nextOptions, answer: nextAnswer);
+  }
+
   static QuizQuestionKind _resolveKind(
     String kindRaw,
     Map<String, String> options,
@@ -288,15 +408,9 @@ class QuizImportParser {
     }
 
     if (options.isEmpty) {
-      final ansUpper = answer.trim().toUpperCase();
-      if (ansUpper == 'T' ||
-          ansUpper == 'F' ||
-          ansUpper == 'TRUE' ||
-          ansUpper == 'FALSE' ||
-          ansUpper == '对' ||
-          ansUpper == '错' ||
-          ansUpper == '正确' ||
-          ansUpper == '错误') {
+      if (normalizeJudgeAnswer(answer) != null &&
+          answer.trim() != '1' &&
+          answer.trim() != '0') {
         return QuizQuestionKind.judge;
       }
       return QuizQuestionKind.flashcard;

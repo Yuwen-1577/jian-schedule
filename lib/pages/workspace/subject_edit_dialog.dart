@@ -19,7 +19,7 @@ class SubjectEditDialog extends StatefulWidget {
     BuildContext context, {
     required Subject subject,
   }) {
-    final wide = isDesktopLayout(MediaQuery.sizeOf(context).width);
+    final wide = isDesktopSize(MediaQuery.sizeOf(context));
     final child = SubjectEditDialog(subject: subject);
     if (wide) {
       return showDialog<bool>(
@@ -36,11 +36,14 @@ class SubjectEditDialog extends StatefulWidget {
     return showModalBottomSheet<bool>(
       context: context,
       isScrollControlled: true,
-      builder: (_) => Padding(
+      builder: (sheetCtx) => Padding(
         padding: EdgeInsets.only(
-          bottom: MediaQuery.viewInsetsOf(context).bottom,
+          bottom: MediaQuery.viewInsetsOf(sheetCtx).bottom,
         ),
-        child: SingleChildScrollView(child: child),
+        child: SafeArea(
+          top: false,
+          child: SingleChildScrollView(child: child),
+        ),
       ),
     );
   }
@@ -113,34 +116,57 @@ class _SubjectEditDialogState extends State<SubjectEditDialog> {
   }
 
   Future<void> _save() async {
+    if (_saving) return;
     final name = _nameCtrl.text.trim();
     if (name.isEmpty) {
       setState(() => _nameError = '课程名称不能为空');
       return;
     }
+    final nav = Navigator.of(context);
+    final rootContext = nav.context;
+    final overlay = Overlay.maybeOf(context, rootOverlay: true);
     setState(() => _saving = true);
-    final ws = context.read<WorkspaceProvider>();
-    final schedule = context.read<ScheduleProvider>();
-    final updated = widget.subject.copyWith(
-      name: name,
-      teacher: _teacherCtrl.text.trim(),
-      colorValue: _colorValue,
-      note: _noteCtrl.text.trim(),
-    );
-    await ws.updateSubject(updated);
-    await schedule.loadData();
-    if (!mounted) return;
-    Navigator.of(context).pop(true);
-    AppToast.show(context, '已更新课程信息');
+    try {
+      final ws = context.read<WorkspaceProvider>();
+      final schedule = context.read<ScheduleProvider>();
+      final updated = widget.subject.copyWith(
+        name: name,
+        teacher: _teacherCtrl.text.trim(),
+        colorValue: _colorValue,
+        note: _noteCtrl.text.trim(),
+      );
+      await ws.updateSubject(updated);
+      await schedule.loadData();
+      if (!mounted) return;
+      nav.pop(true);
+      if (rootContext.mounted) {
+        AppToast.show(rootContext, '已更新课程信息', overlay: overlay);
+      }
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _saving = false);
+      AppToast.show(context, '更新课程失败：$e', isError: true);
+    }
   }
 
   Future<void> _deleteFromDialog() async {
-    final deleted = await SubjectEditDialog.confirmDelete(
-      context,
-      widget.subject,
-    );
-    if (deleted && mounted) {
-      Navigator.of(context).pop(true);
+    if (_saving) return;
+    setState(() => _saving = true);
+    try {
+      final deleted = await SubjectEditDialog.confirmDelete(
+        context,
+        widget.subject,
+      );
+      if (!mounted) return;
+      if (deleted) {
+        Navigator.of(context).pop(true);
+      } else {
+        setState(() => _saving = false);
+      }
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _saving = false);
+      AppToast.show(context, '删除课程失败：$e', isError: true);
     }
   }
 

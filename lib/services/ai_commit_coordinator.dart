@@ -33,8 +33,10 @@ class AiCommitCoordinator {
     if (result.createdSemesterId != null) {
       await schedule.loadData();
       await schedule.switchSet(result.createdSemesterId!);
+      await workspace.syncSemester(schedule.activeSetId, force: true);
     } else if (result.touchedScheduleTables) {
       await schedule.loadData();
+      await workspace.syncSemester(schedule.activeSetId, force: true);
     } else {
       await workspace.refresh();
     }
@@ -76,8 +78,10 @@ class AiCommitCoordinator {
       if (stillExists == null) {
         await schedule.switchSet(snapshot.previousActiveSemesterId!);
       }
+      await workspace.syncSemester(schedule.activeSetId, force: true);
     } else if (touchedSchedule) {
       await schedule.loadData();
+      await workspace.syncSemester(schedule.activeSetId, force: true);
     } else {
       await workspace.refresh();
     }

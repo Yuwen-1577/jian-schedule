@@ -402,6 +402,18 @@ class WorkspaceProvider extends ChangeNotifier {
     await refresh();
   }
 
+  Future<void> saveQuizQuestion(QuizQuestion question) async {
+    await _db.upsertQuizQuestion(question);
+    await loadSubjectDetail(question.subjectId, notify: false);
+    await refresh();
+  }
+
+  Future<void> deleteQuizQuestion(String subjectId, String questionId) async {
+    await _db.softDeleteQuizQuestion(questionId);
+    await loadSubjectDetail(subjectId, notify: false);
+    await refresh();
+  }
+
   Future<void> addQuizQuestions(
     String subjectId,
     List<QuizQuestion> questions,

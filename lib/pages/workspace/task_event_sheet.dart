@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:intl/intl.dart';
 
 import '../../models/workspace/workspace_models.dart';
@@ -33,7 +34,7 @@ class TaskEventEditorSheet extends StatefulWidget {
     TaskEvent? existing,
     Future<void> Function(TaskEvent event)? onSave,
   }) {
-    final width = MediaQuery.sizeOf(context).width;
+    final wide = isDesktopSize(MediaQuery.sizeOf(context));
     final editor = TaskEventEditorSheet(
       semesterId: semesterId,
       subjects: subjects,
@@ -41,7 +42,7 @@ class TaskEventEditorSheet extends StatefulWidget {
       existing: existing,
       onSave: onSave,
     );
-    if (isDesktopLayout(width)) {
+    if (wide) {
       return showDialog<TaskEvent>(
         context: context,
         builder: (_) => Dialog(
@@ -55,11 +56,11 @@ class TaskEventEditorSheet extends StatefulWidget {
     return showModalBottomSheet<TaskEvent>(
       context: context,
       isScrollControlled: true,
-      builder: (_) => Padding(
+      builder: (sheetCtx) => Padding(
         padding: EdgeInsets.only(
-          bottom: MediaQuery.viewInsetsOf(context).bottom,
+          bottom: MediaQuery.viewInsetsOf(sheetCtx).bottom,
         ),
-        child: editor,
+        child: SafeArea(top: false, child: editor),
       ),
     );
   }
@@ -185,7 +186,14 @@ class _TaskEventEditorSheetState extends State<TaskEventEditorSheet> {
     final dueLabel =
         '${DateFormat('M月d日').format(_dueAt)} ${weekdayNames[_dueAt.weekday - 1]} ${DateFormat('HH:mm').format(_dueAt)}';
 
-    return SingleChildScrollView(
+    return CallbackShortcuts(
+      bindings: {
+        const SingleActivator(LogicalKeyboardKey.enter, control: true): _submit,
+        const SingleActivator(LogicalKeyboardKey.escape): () {
+          if (!_saving) Navigator.of(context).pop();
+        },
+      },
+      child: SingleChildScrollView(
       padding: const EdgeInsets.fromLTRB(Gap.xl, Gap.lg, Gap.xl, Gap.xl),
       child: Column(
         mainAxisSize: MainAxisSize.min,
@@ -379,6 +387,7 @@ class _TaskEventEditorSheetState extends State<TaskEventEditorSheet> {
             ),
           ),
         ],
+      ),
       ),
     );
   }
