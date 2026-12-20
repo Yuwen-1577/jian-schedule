@@ -453,13 +453,15 @@ class _NoteEditorPageState extends State<NoteEditorPage> {
       padding: const EdgeInsets.only(top: 6),
       child: Row(
         children: [
-          Text(
-            '$charCount 字 · $lineCount 行'
-            '${readMin > 0 ? ' · 约 $readMin 分钟阅读' : ''}',
-            style: TextStyle(
-              fontSize: 11.5,
-              color: cs.onSurfaceVariant,
-              fontFeatures: tabularFigureFeatures,
+          Expanded(
+            child: Text(
+              '$charCount 字 · $lineCount 行'
+              '${readMin > 0 ? ' · 约 $readMin 分钟阅读' : ''}',
+              style: TextStyle(
+                fontSize: 11.5,
+                color: cs.onSurfaceVariant,
+                fontFeatures: tabularFigureFeatures,
+              ),
             ),
           ),
         ],

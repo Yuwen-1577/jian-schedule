@@ -46,7 +46,7 @@ class _QuizSessionPageState extends State<QuizSessionPage> {
   final Set<String> _roundWrongIds = {};
   bool _roundCompleted = false;
   bool _submitted = false;
-  bool _submittingObjective = false;
+  final Set<String> _submittingQuestionIds = {};
   bool _grading = false;
   bool _lastCorrect = false;
   bool _flashcardRevealed = false;
@@ -108,7 +108,7 @@ class _QuizSessionPageState extends State<QuizSessionPage> {
       _roundWrongIds.clear();
       _roundCompleted = false;
       _submitted = false;
-      _submittingObjective = false;
+      _submittingQuestionIds.clear();
       _flashcardRevealed = false;
       _selected = {};
     });
@@ -120,7 +120,11 @@ class _QuizSessionPageState extends State<QuizSessionPage> {
           : _deck[_index];
 
   Future<void> _submitObjective(QuizQuestion question) async {
-    if (_submitted || _submittingObjective || _selected.isEmpty) return;
+    if (_submitted ||
+        _submittingQuestionIds.contains(question.id) ||
+        _selected.isEmpty) {
+      return;
+    }
     final expected = QuizImportParser.resolveObjectiveExpectedKeys(question);
     final actual = _selected.map((s) => s.trim().toUpperCase()).toSet();
     final isCorrect =
@@ -130,7 +134,7 @@ class _QuizSessionPageState extends State<QuizSessionPage> {
 
     setState(() {
       _submitted = true;
-      _submittingObjective = true;
+      _submittingQuestionIds.add(question.id);
       _lastCorrect = isCorrect;
       if (isCorrect) {
         _correct++;
@@ -156,7 +160,7 @@ class _QuizSessionPageState extends State<QuizSessionPage> {
       }
     } finally {
       if (mounted) {
-        setState(() => _submittingObjective = false);
+        setState(() => _submittingQuestionIds.remove(question.id));
       }
     }
   }
@@ -930,7 +934,8 @@ class _QuizSessionPageState extends State<QuizSessionPage> {
         ] else if (q.isMultiple) ...[
           const SizedBox(height: Gap.md),
           FilledButton(
-            onPressed: (_selected.isEmpty || _submittingObjective)
+            onPressed: (_selected.isEmpty ||
+                    _submittingQuestionIds.contains(q.id))
                 ? null
                 : () => _submitObjective(q),
             child: const Text('提交多选答案'),
