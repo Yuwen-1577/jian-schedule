@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 简课表 V3 桌面小组件深色炭灰语义色板（WCAG AA >= 4.5:1） -->
+    <color name="widget_bg">#1C1B18</color>
+    <color name="widget_surface">#282622</color>
+    <color name="widget_border">#3A3631</color>
+    <color name="widget_text_primary">#F3EFEA</color>
+    <color name="widget_text_secondary">#C6BFB5</color>
+    <color name="widget_text_muted">#A49D93</color>
+    <color name="widget_accent">#E08263</color>
+    <color name="widget_today_highlight">#2EE08263</color>
+    <color name="widget_progress_track">#38342E</color>
+</resources>

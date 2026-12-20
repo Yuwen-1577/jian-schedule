@@ -25,6 +25,8 @@ object WidgetHelper {
     const val KEY_WEEK_START_DATE = "semesterStartDate"
     const val PREF_NAME = "HomeWidgetPreferences"
 
+    private const val MAX_LIST_ITEMS = 5
+
     private val WIDGET_REFRESH_ACTIONS = setOf(
         AppWidgetManager.ACTION_APPWIDGET_UPDATE,
         Intent.ACTION_DATE_CHANGED,
@@ -59,6 +61,15 @@ object WidgetHelper {
             }.onFailure { e ->
                 android.util.Log.w("WidgetHelper", "Widget refresh failed for ${clazz.simpleName}", e)
             }
+        }
+    }
+
+    private fun resolveColor(context: Context, resId: Int): Int {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            context.getColor(resId)
+        } else {
+            @Suppress("DEPRECATION")
+            context.resources.getColor(resId)
         }
     }
 
@@ -175,7 +186,6 @@ object WidgetHelper {
                     val o = arr.getJSONObject(i)
                     val startWeek = o.optInt("startWeek", 1)
                     val endWeek = o.optInt("endWeek", 20)
-
                     val weekType = o.optInt("weekType", 0)
 
                     courses.add(
@@ -191,7 +201,7 @@ object WidgetHelper {
                             startWeek = startWeek,
                             endWeek = endWeek,
                             weekType = weekType,
-                            colorValue = o.optInt("colorValue", 0xFF2196F3.toInt()),
+                            colorValue = o.optInt("colorValue", 0xFF8A4A35.toInt()),
                             startTime = o.optString("startTime", ""),
                             endTime = o.optString("endTime", "")
                         )
@@ -237,8 +247,15 @@ object WidgetHelper {
         val views = RemoteViews(context.packageName, R.layout.schedule_widget_list)
         views.setOnClickPendingIntent(R.id.widget_list_root, createLaunchPendingIntent(context))
 
+        val dayLabels = arrayOf("一", "二", "三", "四", "五", "六", "日")
+        val todayLabel = "周${dayLabels[(getTodayDayOfWeek() - 1).coerceIn(0, 6)]}"
+        val week = getCurrentTeachingWeek(context)
+        val subtitle = if (week != null) "第 $week 周 · $todayLabel" else todayLabel
+        views.setTextViewText(R.id.widget_list_subtitle, subtitle)
+
         if (courses.isEmpty()) {
             views.setViewVisibility(R.id.widget_course_list, View.GONE)
+            views.setViewVisibility(R.id.widget_more_hint, View.GONE)
             views.setViewVisibility(R.id.widget_empty, View.VISIBLE)
         } else {
             views.setViewVisibility(R.id.widget_course_list, View.VISIBLE)
@@ -246,10 +263,12 @@ object WidgetHelper {
             views.removeAllViews(R.id.widget_course_list)
 
             val sorted = courses.sortedBy { it.startPeriod }
-            for (course in sorted) {
+            val visible = sorted.take(MAX_LIST_ITEMS)
+            for (course in visible) {
                 val item = RemoteViews(context.packageName, R.layout.schedule_widget_list_item)
                 item.setInt(
-                    R.id.item_color_bar, "setBackgroundColor",
+                    R.id.item_color_bar,
+                    "setColorFilter",
                     Color.parseColor(toArgbHex(course.colorValue))
                 )
                 item.setTextViewText(R.id.item_course_name, course.name)
@@ -259,9 +278,17 @@ object WidgetHelper {
                     formatFallbackTimeRange(course.startPeriod, course.duration)
                 }
                 item.setTextViewText(R.id.item_course_time, timeText)
-                val room = if (course.room.isNotBlank()) course.room else ""
+                val room = if (course.room.isNotBlank()) "· ${course.room}" else ""
                 item.setTextViewText(R.id.item_course_room, room)
                 views.addView(R.id.widget_course_list, item)
+            }
+
+            val remaining = sorted.size - visible.size
+            if (remaining > 0) {
+                views.setViewVisibility(R.id.widget_more_hint, View.VISIBLE)
+                views.setTextViewText(R.id.widget_more_hint, "还有 $remaining 节课 · 点击查看全部")
+            } else {
+                views.setViewVisibility(R.id.widget_more_hint, View.GONE)
             }
         }
 
@@ -295,7 +322,10 @@ object WidgetHelper {
 
             for (course in sorted) {
                 val courseStart = parseMinutes(course.startTime, periodToMinute(course.startPeriod))
-                val courseEnd = parseMinutes(course.endTime, periodToMinute(course.startPeriod + course.duration - 1) + 45)
+                val courseEnd = parseMinutes(
+                    course.endTime,
+                    periodToMinute(course.startPeriod + course.duration - 1) + 45
+                )
                 if (currentMinuteOfDay in courseStart until courseEnd) {
                     active = course
                     activeStartTime = courseStart
@@ -309,10 +339,15 @@ object WidgetHelper {
 
             val course = active ?: next ?: sorted.last()
             val label = when {
-                active != null -> "当前课程"
+                active != null -> "正在上课"
                 next != null -> "下一节课"
                 else -> "今日课程已结束"
             }
+            views.setInt(
+                R.id.widget_compact_color_dot,
+                "setColorFilter",
+                Color.parseColor(toArgbHex(course.colorValue))
+            )
             views.setTextViewText(R.id.widget_compact_label, label)
             views.setTextViewText(R.id.widget_compact_name, course.name)
 
@@ -323,36 +358,22 @@ object WidgetHelper {
             }
             views.setTextViewText(R.id.widget_compact_time, timeText)
 
-            val room = if (course.room.isNotBlank()) course.room else ""
+            val room = if (course.room.isNotBlank()) "@${course.room}" else ""
             views.setTextViewText(R.id.widget_compact_room, room)
 
-            val bgColor = course.colorValue
-            views.setInt(
-                R.id.widget_compact_progress_bg, "setBackgroundColor",
-                Color.parseColor(toArgbHex(bgColor and 0x33FFFFFF))
-            )
-
-            val progress = if (active != null && activeEndTime > activeStartTime) {
+            if (active != null && activeEndTime > activeStartTime) {
                 val elapsed = currentMinuteOfDay - activeStartTime
                 val total = activeEndTime - activeStartTime
-                (elapsed * 100 / total).coerceIn(0, 100)
+                val progress = (elapsed * 100 / total).coerceIn(0, 100)
+                // 原生水平 ProgressBar，全 API（Android 7–15）均原生支持
+                views.setViewVisibility(R.id.widget_compact_progress, View.VISIBLE)
+                views.setProgressBar(R.id.widget_compact_progress, 100, progress, false)
+                views.setViewVisibility(R.id.widget_compact_progress_text, View.VISIBLE)
+                views.setTextViewText(R.id.widget_compact_progress_text, "$progress%")
             } else {
-                0
+                views.setViewVisibility(R.id.widget_compact_progress, View.GONE)
+                views.setViewVisibility(R.id.widget_compact_progress_text, View.GONE)
             }
-
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                val containerWidth = dpToPx(context, 48f)
-                val fgWidth = (containerWidth * progress / 100f).toInt().coerceIn(0, containerWidth)
-                views.setViewVisibility(R.id.widget_compact_progress_fg, View.VISIBLE)
-                views.setViewLayoutWidth(R.id.widget_compact_progress_fg, fgWidth.toFloat(), TypedValue.COMPLEX_UNIT_PX)
-            } else {
-                // API < 31 不支持 RemoteViews.setViewLayoutWidth，避免 Android 7–11 抛 NoSuchMethodError
-                views.setViewVisibility(R.id.widget_compact_progress_fg, View.GONE)
-            }
-            views.setInt(
-                R.id.widget_compact_progress_fg, "setBackgroundColor",
-                Color.parseColor(toArgbHex(bgColor))
-            )
         }
 
         appWidgetManager.updateAppWidget(appWidgetId, views)
@@ -367,6 +388,12 @@ object WidgetHelper {
         val views = RemoteViews(context.packageName, R.layout.schedule_widget_week)
         views.setOnClickPendingIntent(R.id.widget_week_root, createLaunchPendingIntent(context))
 
+        val week = getCurrentTeachingWeek(context)
+        views.setTextViewText(
+            R.id.widget_week_title,
+            if (week != null) "第 $week 周课表" else "本周课表"
+        )
+
         if (courses.isEmpty()) {
             views.setViewVisibility(R.id.widget_week_content, View.GONE)
             views.setViewVisibility(R.id.widget_week_empty, View.VISIBLE)
@@ -375,10 +402,15 @@ object WidgetHelper {
             views.setViewVisibility(R.id.widget_week_empty, View.GONE)
 
             val dayColors = mutableMapOf<Int, MutableList<Int>>()
-            for (c in courses) {
+            for (c in courses.sortedBy { it.startPeriod }) {
                 dayColors.getOrPut(c.day) { mutableListOf() }.add(c.colorValue)
             }
 
+            val headerIds = intArrayOf(
+                R.id.week_header_mon, R.id.week_header_tue, R.id.week_header_wed,
+                R.id.week_header_thu, R.id.week_header_fri, R.id.week_header_sat,
+                R.id.week_header_sun
+            )
             val cellIds = intArrayOf(
                 R.id.week_cell_mon, R.id.week_cell_tue, R.id.week_cell_wed,
                 R.id.week_cell_thu, R.id.week_cell_fri, R.id.week_cell_sat,
@@ -387,16 +419,25 @@ object WidgetHelper {
 
             val dayLabels = arrayOf("一", "二", "三", "四", "五", "六", "日")
             val todayDay = getTodayDayOfWeek()
+            val accentColor = resolveColor(context, R.color.widget_accent)
+            val secondaryTextColor = resolveColor(context, R.color.widget_text_secondary)
+            val todayHighlightBg = resolveColor(context, R.color.widget_today_highlight)
+
             for (dayIndex in 0 until 7) {
                 val cellId = cellIds[dayIndex]
+                val headerId = headerIds[dayIndex]
+                val isToday = dayIndex + 1 == todayDay
+
+                views.setTextColor(headerId, if (isToday) accentColor else secondaryTextColor)
                 views.removeAllViews(cellId)
                 val colors = dayColors[dayIndex + 1] ?: emptyList()
-                val count = colors.size.coerceAtMost(3)
+                val count = colors.size.coerceAtMost(4)
 
                 for (j in 0 until count) {
                     val block = RemoteViews(context.packageName, R.layout.widget_color_block)
                     block.setInt(
-                        R.id.color_block_view, "setBackgroundColor",
+                        R.id.color_block_view,
+                        "setColorFilter",
                         Color.parseColor(toArgbHex(colors[j]))
                     )
                     views.addView(cellId, block)
@@ -406,7 +447,7 @@ object WidgetHelper {
                 views.setInt(
                     cellId,
                     "setBackgroundColor",
-                    if (dayIndex + 1 == todayDay) 0x33000000 else Color.TRANSPARENT,
+                    if (isToday) todayHighlightBg else Color.TRANSPARENT,
                 )
             }
         }

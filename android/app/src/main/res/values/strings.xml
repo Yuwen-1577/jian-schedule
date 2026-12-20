@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="widget_compact_desc">实时显示当前正在上的课、上课进度或下一节课时间与教室</string>
+    <string name="widget_list_desc">在桌面一览今日全部课程、节次时间与教室安排</string>
+    <string name="widget_week_desc">以七天色块概览本周教学周与每日课程密度</string>
+</resources>

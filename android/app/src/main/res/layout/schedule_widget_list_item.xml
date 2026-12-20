@@ -1,22 +1,23 @@
 <?xml version="1.0" encoding="utf-8"?>
-<RelativeLayout xmlns:android="http://schemas.android.com/apk/res/android"
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="match_parent"
     android:layout_height="wrap_content"
-    android:paddingBottom="6dp">
+    android:orientation="horizontal"
+    android:gravity="center_vertical"
+    android:paddingBottom="7dp">
 
-    <View
+    <ImageView
         android:id="@+id/item_color_bar"
         android:layout_width="4dp"
-        android:layout_height="match_parent"
-        android:layout_alignParentStart="true"
-        android:layout_alignParentTop="true"
-        android:layout_alignParentBottom="true" />
+        android:layout_height="32dp"
+        android:contentDescription="@null"
+        android:src="@drawable/widget_color_pill" />
 
     <LinearLayout
-        android:layout_width="match_parent"
+        android:layout_width="0dp"
         android:layout_height="wrap_content"
-        android:layout_toEndOf="@id/item_color_bar"
-        android:layout_marginStart="8dp"
+        android:layout_weight="1"
+        android:layout_marginStart="9dp"
         android:orientation="vertical">
 
         <TextView
@@ -25,25 +26,36 @@
             android:layout_height="wrap_content"
             android:textSize="13sp"
             android:textStyle="bold"
-            android:textColor="#333333"
-            android:singleLine="true" />
+            android:textColor="@color/widget_text_primary"
+            android:singleLine="true"
+            android:ellipsize="end" />
 
-        <TextView
-            android:id="@+id/item_course_time"
+        <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:textSize="11sp"
-            android:textColor="#666666"
-            android:singleLine="true" />
+            android:orientation="horizontal"
+            android:paddingTop="1dp">
 
-        <TextView
-            android:id="@+id/item_course_room"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:textSize="11sp"
-            android:textColor="#666666"
-            android:singleLine="true" />
+            <TextView
+                android:id="@+id/item_course_time"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:textSize="11sp"
+                android:textColor="@color/widget_text_secondary"
+                android:singleLine="true" />
+
+            <TextView
+                android:id="@+id/item_course_room"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:layout_marginStart="6dp"
+                android:textSize="11sp"
+                android:textColor="@color/widget_text_muted"
+                android:singleLine="true"
+                android:ellipsize="end" />
+        </LinearLayout>
 
     </LinearLayout>
 
-</RelativeLayout>
+</LinearLayout>

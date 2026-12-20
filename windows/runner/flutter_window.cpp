@@ -151,7 +151,11 @@ std::optional<std::string> UnprotectSecretDpapi(const std::string& b64) {
   }
   std::string plain(reinterpret_cast<const char*>(output.pbData),
                     output.cbData);
+  ::SecureZeroMemory(output.pbData, output.cbData);
   ::LocalFree(output.pbData);
+  if (!cipher.empty()) {
+    ::SecureZeroMemory(cipher.data(), cipher.size());
+  }
   return plain;
 }
 
@@ -160,13 +164,50 @@ flutter::EncodableValue ReadClipboardImagePayload(HWND hwnd) {
     return flutter::EncodableValue();
   }
 
+  constexpr SIZE_T kMaxClipboardImageBytes = 24 * 1024 * 1024;
   flutter::EncodableValue result;
-  if (::IsClipboardFormatAvailable(CF_DIB)) {
-    HANDLE hdata = ::GetClipboardData(CF_DIB);
+
+  // 1. Prefer native Windows "PNG" clipboard format (much smaller than raw BMP).
+  static const UINT kCfPng = ::RegisterClipboardFormatW(L"PNG");
+  if (kCfPng != 0 && ::IsClipboardFormatAvailable(kCfPng)) {
+    HANDLE hdata = ::GetClipboardData(kCfPng);
+    if (hdata) {
+      const SIZE_T png_size = ::GlobalSize(hdata);
+      if (png_size >= 8 && png_size <= kMaxClipboardImageBytes) {
+        const auto* locked = static_cast<const uint8_t*>(::GlobalLock(hdata));
+        if (locked) {
+          static constexpr uint8_t kPngSig[8] = {
+              0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A};
+          if (std::memcmp(locked, kPngSig, sizeof(kPngSig)) == 0) {
+            std::vector<uint8_t> png(locked, locked + png_size);
+            flutter::EncodableMap map;
+            map[flutter::EncodableValue("bytes")] =
+                flutter::EncodableValue(std::move(png));
+            map[flutter::EncodableValue("mimeType")] =
+                flutter::EncodableValue("image/png");
+            map[flutter::EncodableValue("name")] =
+                flutter::EncodableValue("clipboard.png");
+            result = flutter::EncodableValue(std::move(map));
+          }
+          ::GlobalUnlock(hdata);
+        }
+      }
+    }
+  }
+
+  // 2. Fall back to CF_DIB / CF_DIBV5 bitmap (Dart transcodes BMP to compact PNG).
+  const UINT dib_format =
+      result.IsNull()
+          ? (::IsClipboardFormatAvailable(CF_DIB)
+                 ? CF_DIB
+                 : (::IsClipboardFormatAvailable(CF_DIBV5) ? CF_DIBV5 : 0))
+          : 0;
+  if (dib_format != 0) {
+    HANDLE hdata = ::GetClipboardData(dib_format);
     if (hdata) {
       const SIZE_T dib_size = ::GlobalSize(hdata);
-      constexpr SIZE_T kMaxDibBytes = 24 * 1024 * 1024;
-      if (dib_size >= sizeof(BITMAPINFOHEADER) && dib_size <= kMaxDibBytes) {
+      if (dib_size >= sizeof(BITMAPINFOHEADER) &&
+          dib_size <= kMaxClipboardImageBytes) {
         void* locked = ::GlobalLock(hdata);
         if (locked) {
           BITMAPINFOHEADER bih{};
@@ -236,7 +277,9 @@ flutter::EncodableValue ReadClipboardImagePayload(HWND hwnd) {
         }
       }
     }
-  } else if (::IsClipboardFormatAvailable(CF_HDROP)) {
+  }
+
+  if (result.IsNull() && ::IsClipboardFormatAvailable(CF_HDROP)) {
     HANDLE hdata = ::GetClipboardData(CF_HDROP);
     if (hdata) {
       HDROP hdrop = static_cast<HDROP>(::GlobalLock(hdata));
@@ -435,7 +478,7 @@ void FlutterWindow::SetupWindowChannel() {
           result->Success(flutter::EncodableValue(IsZoomed(hwnd) != FALSE));
         } else if (method == "setDarkMode") {
           if (const auto* dark = std::get_if<bool>(call.arguments())) {
-            Win32Window::SetDarkMode(hwnd, *dark);
+            ApplyExplicitDarkMode(*dark);
           }
           result->Success();
         } else if (method == "readClipboardImage") {
@@ -486,8 +529,10 @@ void FlutterWindow::SetupWindowChannel() {
           if (const auto* enabled = std::get_if<bool>(call.arguments())) {
             minimize_to_tray_ = *enabled;
             if (minimize_to_tray_) {
+              temporary_tray_icon_ = false;
               EnsureTrayIcon();
             } else if (::IsWindowVisible(hwnd)) {
+              temporary_tray_icon_ = false;
               RemoveTrayIcon();
             }
           }
@@ -507,45 +552,57 @@ void FlutterWindow::SetupWindowChannel() {
 }
 
 void FlutterWindow::RegisterFileDropTargets() {
-  drop_target_ = new WindowDropTarget(
-      [this]() {
-        if (!drag_active_) {
-          drag_active_ = true;
-          if (window_channel_) {
-            window_channel_->InvokeMethod("onFileDragEntered", nullptr);
+  auto make_target = [this]() -> IDropTarget* {
+    return new WindowDropTarget(
+        [this]() {
+          if (++drag_enter_count_ == 1) {
+            if (window_channel_) {
+              window_channel_->InvokeMethod("onFileDragEntered", nullptr);
+            }
           }
-        }
-      },
-      [this]() {
-        if (drag_active_) {
-          drag_active_ = false;
-          if (window_channel_) {
-            window_channel_->InvokeMethod("onFileDragExited", nullptr);
+        },
+        [this]() {
+          if (drag_enter_count_ > 0 && --drag_enter_count_ == 0) {
+            if (window_channel_) {
+              window_channel_->InvokeMethod("onFileDragExited", nullptr);
+            }
           }
-        }
-      },
-      [this](std::vector<std::string> paths) {
-        if (!window_channel_ || paths.empty()) return;
-        flutter::EncodableList list;
-        list.reserve(paths.size());
-        for (auto& p : paths) {
-          list.emplace_back(std::move(p));
-        }
-        window_channel_->InvokeMethod(
-            "onFilesDropped",
-            std::make_unique<flutter::EncodableValue>(std::move(list)));
-      });
+        },
+        [this](std::vector<std::string> paths) {
+          drag_enter_count_ = 0;
+          if (!window_channel_ || paths.empty()) return;
+          flutter::EncodableList list;
+          list.reserve(paths.size());
+          for (auto& p : paths) {
+            list.emplace_back(std::move(p));
+          }
+          window_channel_->InvokeMethod(
+              "onFilesDropped",
+              std::make_unique<flutter::EncodableValue>(std::move(list)));
+        });
+  };
 
   HWND parent = GetHandle();
-  if (parent && SUCCEEDED(::RegisterDragDrop(parent, drop_target_))) {
-    drop_parent_hwnd_ = parent;
+  if (parent) {
+    drop_target_parent_ = make_target();
+    if (SUCCEEDED(::RegisterDragDrop(parent, drop_target_parent_))) {
+      drop_parent_hwnd_ = parent;
+    } else {
+      drop_target_parent_->Release();
+      drop_target_parent_ = nullptr;
+    }
   }
   HWND child = flutter_controller_
                    ? flutter_controller_->view()->GetNativeWindow()
                    : nullptr;
-  if (child && child != parent &&
-      SUCCEEDED(::RegisterDragDrop(child, drop_target_))) {
-    drop_child_hwnd_ = child;
+  if (child && child != parent) {
+    drop_target_child_ = make_target();
+    if (SUCCEEDED(::RegisterDragDrop(child, drop_target_child_))) {
+      drop_child_hwnd_ = child;
+    } else {
+      drop_target_child_->Release();
+      drop_target_child_ = nullptr;
+    }
   }
 }
 
@@ -562,11 +619,15 @@ void FlutterWindow::RevokeFileDropTargets() {
     }
     drop_parent_hwnd_ = nullptr;
   }
-  if (drop_target_) {
-    drop_target_->Release();
-    drop_target_ = nullptr;
+  if (drop_target_child_) {
+    drop_target_child_->Release();
+    drop_target_child_ = nullptr;
   }
-  drag_active_ = false;
+  if (drop_target_parent_) {
+    drop_target_parent_->Release();
+    drop_target_parent_ = nullptr;
+  }
+  drag_enter_count_ = 0;
 }
 
 bool FlutterWindow::EnsureTrayIcon() {
@@ -605,11 +666,16 @@ void FlutterWindow::RemoveTrayIcon() {
     ::Shell_NotifyIconW(NIM_DELETE, &nid);
   }
   tray_icon_added_ = false;
+  temporary_tray_icon_ = false;
 }
 
 bool FlutterWindow::ShowTrayNotificationWide(const std::wstring& title_w,
                                              const std::wstring& body_w) {
+  const bool had_icon = tray_icon_added_;
   if (!EnsureTrayIcon()) return false;
+  if (!had_icon && !minimize_to_tray_) {
+    temporary_tray_icon_ = true;
+  }
   HWND hwnd = GetHandle();
   if (!hwnd) return false;
 
@@ -641,12 +707,16 @@ void FlutterWindow::RestoreFromTray() {
   HWND hwnd = GetHandle();
   if (!hwnd) return;
   if (!::IsWindowVisible(hwnd)) {
-    ::ShowWindow(hwnd, SW_SHOW);
-  }
-  if (::IsIconic(hwnd)) {
+    ::ShowWindow(hwnd,
+                 was_maximized_before_tray_ ? SW_SHOWMAXIMIZED : SW_SHOW);
+  } else if (::IsIconic(hwnd)) {
     ::ShowWindow(hwnd, SW_RESTORE);
   }
+  was_maximized_before_tray_ = false;
   ::SetForegroundWindow(hwnd);
+  if (temporary_tray_icon_ && !minimize_to_tray_) {
+    RemoveTrayIcon();
+  }
 }
 
 void FlutterWindow::ShowTrayContextMenu() {
@@ -711,9 +781,20 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
   }
 
   switch (message) {
+    case WM_QUERYENDSESSION:
+      force_quit_ = true;
+      SaveWindowPlacement();
+      return TRUE;
+    case WM_ENDSESSION:
+      if (wparam != 0) {
+        RemoveTrayIcon();
+      }
+      return 0;
     case WM_CLOSE:
       if (minimize_to_tray_ && !force_quit_) {
         if (EnsureTrayIcon()) {
+          was_maximized_before_tray_ = (::IsZoomed(hwnd) != FALSE);
+          SaveWindowPlacement();
           ::ShowWindow(hwnd, SW_HIDE);
           if (!tray_hide_hint_shown_) {
             tray_hide_hint_shown_ = true;
@@ -726,6 +807,13 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
       }
       break;
     case kWmTrayIcon:
+      if (lparam == NIN_BALLOONTIMEOUT || lparam == NIN_BALLOONHIDE) {
+        if (temporary_tray_icon_ && !minimize_to_tray_ &&
+            ::IsWindowVisible(hwnd)) {
+          RemoveTrayIcon();
+        }
+        return 0;
+      }
       if (lparam == WM_LBUTTONUP || lparam == WM_LBUTTONDBLCLK ||
           lparam == NIN_BALLOONUSERCLICK) {
         RestoreFromTray();

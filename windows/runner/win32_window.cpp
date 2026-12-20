@@ -414,7 +414,8 @@ Win32Window::MessageHandler(HWND hwnd,
       LONG newHeight = newRectSize->bottom - newRectSize->top;
 
       SetWindowPos(hwnd, nullptr, newRectSize->left, newRectSize->top, newWidth,
-                   newHeight, SWP_NOZORDER | SWP_NOACTIVATE);
+                   newHeight,
+                   SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
 
       return 0;
     }
@@ -435,7 +436,9 @@ Win32Window::MessageHandler(HWND hwnd,
       return 0;
 
     case WM_DWMCOLORIZATIONCOLORCHANGED:
-      UpdateTheme(hwnd);
+      if (!has_explicit_dark_mode_) {
+        UpdateTheme(hwnd);
+      }
       return 0;
   }
 
@@ -504,6 +507,11 @@ void Win32Window::UpdateTheme(HWND const window) {
   if (result == ERROR_SUCCESS) {
     SetDarkMode(window, light_mode == 0);
   }
+}
+
+void Win32Window::ApplyExplicitDarkMode(bool dark_mode) {
+  has_explicit_dark_mode_ = true;
+  SetDarkMode(window_handle_, dark_mode);
 }
 
 void Win32Window::SetDarkMode(HWND const window, bool dark_mode) {

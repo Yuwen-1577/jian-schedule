@@ -4,8 +4,8 @@
     android:layout_width="match_parent"
     android:layout_height="match_parent"
     android:orientation="vertical"
-    android:background="#F5F5F5"
-    android:padding="8dp">
+    android:background="@drawable/widget_card_bg"
+    android:padding="12dp">
 
     <TextView
         android:id="@+id/widget_week_title"
@@ -14,8 +14,9 @@
         android:text="本周课表"
         android:textSize="14sp"
         android:textStyle="bold"
-        android:textColor="#333333"
-        android:paddingBottom="8dp" />
+        android:textColor="@color/widget_text_primary"
+        android:paddingBottom="8dp"
+        android:singleLine="true" />
 
     <TableLayout
         android:id="@+id/widget_week_content"
@@ -27,7 +28,8 @@
 
         <TableRow
             android:layout_width="match_parent"
-            android:layout_height="wrap_content">
+            android:layout_height="wrap_content"
+            android:paddingBottom="4dp">
 
             <TextView
                 android:id="@+id/week_header_mon"
@@ -36,7 +38,7 @@
                 android:layout_weight="1"
                 android:text="一"
                 android:textSize="11sp"
-                android:textColor="#666666"
+                android:textColor="@color/widget_text_secondary"
                 android:gravity="center" />
 
             <TextView
@@ -46,7 +48,7 @@
                 android:layout_weight="1"
                 android:text="二"
                 android:textSize="11sp"
-                android:textColor="#666666"
+                android:textColor="@color/widget_text_secondary"
                 android:gravity="center" />
 
             <TextView
@@ -56,7 +58,7 @@
                 android:layout_weight="1"
                 android:text="三"
                 android:textSize="11sp"
-                android:textColor="#666666"
+                android:textColor="@color/widget_text_secondary"
                 android:gravity="center" />
 
             <TextView
@@ -66,7 +68,7 @@
                 android:layout_weight="1"
                 android:text="四"
                 android:textSize="11sp"
-                android:textColor="#666666"
+                android:textColor="@color/widget_text_secondary"
                 android:gravity="center" />
 
             <TextView
@@ -76,7 +78,7 @@
                 android:layout_weight="1"
                 android:text="五"
                 android:textSize="11sp"
-                android:textColor="#666666"
+                android:textColor="@color/widget_text_secondary"
                 android:gravity="center" />
 
             <TextView
@@ -86,7 +88,7 @@
                 android:layout_weight="1"
                 android:text="六"
                 android:textSize="11sp"
-                android:textColor="#666666"
+                android:textColor="@color/widget_text_secondary"
                 android:gravity="center" />
 
             <TextView
@@ -96,7 +98,7 @@
                 android:layout_weight="1"
                 android:text="日"
                 android:textSize="11sp"
-                android:textColor="#666666"
+                android:textColor="@color/widget_text_secondary"
                 android:gravity="center" />
 
         </TableRow>
@@ -111,63 +113,63 @@
                 android:layout_width="0dp"
                 android:layout_height="match_parent"
                 android:layout_weight="1"
-                android:gravity="center"
+                android:gravity="top|center_horizontal"
                 android:orientation="vertical"
-                android:padding="2dp" />
+                android:padding="3dp" />
 
             <LinearLayout
                 android:id="@+id/week_cell_tue"
                 android:layout_width="0dp"
                 android:layout_height="match_parent"
                 android:layout_weight="1"
-                android:gravity="center"
+                android:gravity="top|center_horizontal"
                 android:orientation="vertical"
-                android:padding="2dp" />
+                android:padding="3dp" />
 
             <LinearLayout
                 android:id="@+id/week_cell_wed"
                 android:layout_width="0dp"
                 android:layout_height="match_parent"
                 android:layout_weight="1"
-                android:gravity="center"
+                android:gravity="top|center_horizontal"
                 android:orientation="vertical"
-                android:padding="2dp" />
+                android:padding="3dp" />
 
             <LinearLayout
                 android:id="@+id/week_cell_thu"
                 android:layout_width="0dp"
                 android:layout_height="match_parent"
                 android:layout_weight="1"
-                android:gravity="center"
+                android:gravity="top|center_horizontal"
                 android:orientation="vertical"
-                android:padding="2dp" />
+                android:padding="3dp" />
 
             <LinearLayout
                 android:id="@+id/week_cell_fri"
                 android:layout_width="0dp"
                 android:layout_height="match_parent"
                 android:layout_weight="1"
-                android:gravity="center"
+                android:gravity="top|center_horizontal"
                 android:orientation="vertical"
-                android:padding="2dp" />
+                android:padding="3dp" />
 
             <LinearLayout
                 android:id="@+id/week_cell_sat"
                 android:layout_width="0dp"
                 android:layout_height="match_parent"
                 android:layout_weight="1"
-                android:gravity="center"
+                android:gravity="top|center_horizontal"
                 android:orientation="vertical"
-                android:padding="2dp" />
+                android:padding="3dp" />
 
             <LinearLayout
                 android:id="@+id/week_cell_sun"
                 android:layout_width="0dp"
                 android:layout_height="match_parent"
                 android:layout_weight="1"
-                android:gravity="center"
+                android:gravity="top|center_horizontal"
                 android:orientation="vertical"
-                android:padding="2dp" />
+                android:padding="3dp" />
 
         </TableRow>
 
@@ -179,9 +181,9 @@
         android:layout_height="0dp"
         android:layout_weight="1"
         android:gravity="center"
-        android:text="暂无课程"
-        android:textSize="14sp"
-        android:textColor="#999999"
+        android:text="本周暂无课程"
+        android:textSize="13sp"
+        android:textColor="@color/widget_text_muted"
         android:visibility="gone" />
 
 </LinearLayout>

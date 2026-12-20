@@ -41,12 +41,15 @@ class FlutterWindow : public Win32Window {
   std::unique_ptr<flutter::FlutterViewController> flutter_controller_;
   std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>>
       window_channel_;
-  IDropTarget* drop_target_ = nullptr;
+  IDropTarget* drop_target_parent_ = nullptr;
+  IDropTarget* drop_target_child_ = nullptr;
   HWND drop_parent_hwnd_ = nullptr;
   HWND drop_child_hwnd_ = nullptr;
-  bool drag_active_ = false;
+  int drag_enter_count_ = 0;
   bool last_maximized_ = false;
   bool tray_icon_added_ = false;
+  bool temporary_tray_icon_ = false;
+  bool was_maximized_before_tray_ = false;
   bool minimize_to_tray_ = false;
   bool force_quit_ = false;
   bool tray_hide_hint_shown_ = false;

@@ -3,78 +3,100 @@
     android:id="@+id/widget_compact_root"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
-    android:background="#F5F5F5"
-    android:padding="12dp">
+    android:background="@drawable/widget_card_bg"
+    android:padding="14dp">
 
     <LinearLayout
         android:id="@+id/widget_compact_content"
         android:layout_width="match_parent"
         android:layout_height="match_parent"
-        android:orientation="horizontal"
+        android:orientation="vertical"
         android:gravity="center_vertical"
         android:visibility="gone">
 
         <LinearLayout
-            android:id="@+id/widget_compact_info"
-            android:layout_width="0dp"
+            android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_weight="1"
-            android:orientation="vertical"
-            android:layout_marginEnd="12dp">
+            android:orientation="horizontal"
+            android:gravity="center_vertical">
+
+            <ImageView
+                android:id="@+id/widget_compact_color_dot"
+                android:layout_width="8dp"
+                android:layout_height="8dp"
+                android:layout_marginEnd="6dp"
+                android:contentDescription="@null"
+                android:src="@drawable/widget_color_pill" />
 
             <TextView
                 android:id="@+id/widget_compact_label"
-                android:layout_width="match_parent"
+                android:layout_width="0dp"
                 android:layout_height="wrap_content"
+                android:layout_weight="1"
                 android:textSize="11sp"
-                android:textColor="#999999"
-                android:singleLine="true" />
+                android:textStyle="bold"
+                android:textColor="@color/widget_accent"
+                android:singleLine="true"
+                android:ellipsize="end" />
 
             <TextView
-                android:id="@+id/widget_compact_name"
-                android:layout_width="match_parent"
+                android:id="@+id/widget_compact_progress_text"
+                android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:textSize="18sp"
+                android:textSize="11sp"
                 android:textStyle="bold"
-                android:textColor="#333333"
-                android:singleLine="true"
-                android:paddingTop="2dp" />
+                android:textColor="@color/widget_accent"
+                android:visibility="gone" />
+        </LinearLayout>
+
+        <TextView
+            android:id="@+id/widget_compact_name"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:textSize="16sp"
+            android:textStyle="bold"
+            android:textColor="@color/widget_text_primary"
+            android:singleLine="true"
+            android:ellipsize="end"
+            android:paddingTop="3dp" />
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="horizontal"
+            android:gravity="center_vertical"
+            android:paddingTop="2dp">
 
             <TextView
                 android:id="@+id/widget_compact_time"
-                android:layout_width="match_parent"
+                android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:textSize="12sp"
-                android:textColor="#666666"
-                android:singleLine="true"
-                android:paddingTop="2dp" />
+                android:textColor="@color/widget_text_secondary"
+                android:singleLine="true" />
 
             <TextView
                 android:id="@+id/widget_compact_room"
-                android:layout_width="match_parent"
+                android:layout_width="0dp"
                 android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:layout_marginStart="8dp"
                 android:textSize="12sp"
-                android:textColor="#666666"
-                android:singleLine="true" />
-
+                android:textColor="@color/widget_text_muted"
+                android:singleLine="true"
+                android:ellipsize="end" />
         </LinearLayout>
 
-        <FrameLayout
-            android:id="@+id/widget_compact_progress_container"
-            android:layout_width="48dp"
-            android:layout_height="48dp">
-
-            <View
-                android:id="@+id/widget_compact_progress_bg"
-                android:layout_width="48dp"
-                android:layout_height="48dp" />
-
-            <View
-                android:id="@+id/widget_compact_progress_fg"
-                android:layout_width="0dp"
-                android:layout_height="48dp" />
-
-        </FrameLayout>
+        <ProgressBar
+            android:id="@+id/widget_compact_progress"
+            style="?android:attr/progressBarStyleHorizontal"
+            android:layout_width="match_parent"
+            android:layout_height="4dp"
+            android:layout_marginTop="8dp"
+            android:max="100"
+            android:progress="0"
+            android:progressDrawable="@drawable/widget_compact_progress"
+            android:visibility="gone" />
 
     </LinearLayout>
 
@@ -83,9 +105,9 @@
         android:layout_width="match_parent"
         android:layout_height="match_parent"
         android:gravity="center"
-        android:text="暂无课程"
-        android:textSize="14sp"
-        android:textColor="#999999"
+        android:text="今日暂无课程"
+        android:textSize="13sp"
+        android:textColor="@color/widget_text_muted"
         android:visibility="gone" />
 
 </RelativeLayout>

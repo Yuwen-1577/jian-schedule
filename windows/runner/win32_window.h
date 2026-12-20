@@ -76,7 +76,9 @@ class Win32Window {
   // Called when Destroy is called.
   virtual void OnDestroy();
 
-  // Dynamically switch DWM dark/light frame attribute from Flutter.
+  // Dynamically switch DWM dark/light frame attribute from Flutter and lock
+  // against OS colorization broadcasts overwriting explicit in-app theme.
+  void ApplyExplicitDarkMode(bool dark_mode);
   static void SetDarkMode(HWND const window, bool dark_mode);
 
  private:
@@ -100,6 +102,7 @@ class Win32Window {
 
   bool quit_on_close_ = false;
   bool launch_maximized_ = false;
+  bool has_explicit_dark_mode_ = false;
 
   // window handle for top level window.
   HWND window_handle_ = nullptr;
