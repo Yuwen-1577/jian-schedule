@@ -6,6 +6,7 @@ import 'package:provider/provider.dart';
 
 import '../models/ai/ai_action_plan.dart';
 import '../models/ai/ai_chat_models.dart';
+import '../models/ai/ai_context_snapshot.dart';
 import '../providers/ai_chat_provider.dart';
 import '../providers/cloud_sync_provider.dart';
 import '../providers/schedule_provider.dart';
@@ -13,7 +14,6 @@ import '../providers/settings_provider.dart';
 import '../providers/workspace_provider.dart';
 import '../services/ai_commit_coordinator.dart';
 import '../services/ai_gateway_service.dart';
-import '../services/ai_orchestrator_service.dart';
 import '../services/database_service.dart';
 import '../services/server_contracts.dart';
 import '../theme/app_theme.dart';

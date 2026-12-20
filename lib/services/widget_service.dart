@@ -94,46 +94,6 @@ class WidgetService {
     );
   }
 
-  /// 同步当前课程进度到桌面小部件
-  /// 用于紧凑模式小部件显示当前正在上的课
-  static Future<void> syncCurrentProgress(
-    Course? currentCourse,
-    double progress,
-    List<TimeSlot> timeSlots,
-  ) async {
-    Map<String, dynamic>? progressData;
-
-    if (currentCourse != null) {
-      final slotsByPeriod = {for (final slot in timeSlots) slot.period: slot};
-
-      final startTime =
-          slotsByPeriod[currentCourse.startPeriod]?.startTime ?? '';
-      final endTime = slotsByPeriod[currentCourse.endPeriod]?.endTime ?? '';
-
-      progressData = {
-        'name': currentCourse.name,
-        'room': currentCourse.room,
-        'teacher': currentCourse.teacher,
-        'startTime': startTime,
-        'endTime': endTime,
-        'colorValue': currentCourse.colorValue,
-        'progress': progress,
-      };
-    }
-
-    await HomeWidget.saveWidgetData<String>(
-      'currentProgress',
-      jsonEncode(progressData),
-    );
-
-    // 更新紧凑模式小部件（使用全限定类名以兼容 .debug 包名后缀）
-    await HomeWidget.updateWidget(
-      name: 'ScheduleWidgetCompactProvider',
-      qualifiedAndroidName:
-          'com.suda.yzune.class_schedule.ScheduleWidgetCompactProvider',
-    );
-  }
-
   /// 同步周课表网格到桌面小部件
   /// 格式化本周7天的课程，按星期分组
   static Future<void> syncWeekGrid(

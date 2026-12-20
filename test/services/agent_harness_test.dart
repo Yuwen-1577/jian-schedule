@@ -3,6 +3,7 @@ import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:simple_schedule/models/ai/ai_context_snapshot.dart';
 import 'package:simple_schedule/models/course.dart';
 import 'package:simple_schedule/models/time_slot.dart';
 import 'package:simple_schedule/models/workspace/workspace_models.dart';
@@ -11,7 +12,6 @@ import 'package:simple_schedule/services/agent/agent_tools.dart';
 import 'package:simple_schedule/services/agent/ai_agent_runner.dart';
 import 'package:simple_schedule/services/agent/ai_plan_builder.dart';
 import 'package:simple_schedule/services/agent/context_window_builder.dart';
-import 'package:simple_schedule/services/ai_orchestrator_service.dart';
 import 'package:simple_schedule/services/database_schema.dart';
 import 'package:simple_schedule/services/database_service.dart';
 import 'package:simple_schedule/services/document_extract_service.dart';

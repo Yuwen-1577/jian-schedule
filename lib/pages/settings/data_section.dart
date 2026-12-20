@@ -6,9 +6,11 @@ import 'package:intl/intl.dart';
 import '../../providers/cloud_sync_provider.dart';
 import '../../providers/schedule_provider.dart';
 import '../../providers/workspace_provider.dart';
+import '../../services/ics_export_service.dart';
 import '../../services/schedule_backup_file_service.dart';
 import '../../services/schedule_data_validator.dart';
 import '../../services/wakeup_bin_import_helper.dart';
+import '../../widgets/app_toast.dart';
 import '../../widgets/restore_points_dialog.dart';
 import 'settings_widgets.dart';
 
@@ -28,9 +30,7 @@ class DataSection extends StatelessWidget {
       );
       if (!saved || !context.mounted) return;
 
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(SnackBar(content: Text('已保存：$fileName')));
+      AppToast.show(context, '已保存：$fileName');
     } catch (e) {
       if (!context.mounted) return;
       _showError(context, '导出失败: $e');
@@ -80,9 +80,7 @@ class DataSection extends StatelessWidget {
                   '${importResult['quizzesCount'] ?? 0} 道题'
             : '导入成功: ${importResult['coursesCount'] ?? 0} 门课程, '
                   '${importResult['setsCount'] ?? 0} 个课表集';
-        ScaffoldMessenger.of(
-          context,
-        ).showSnackBar(SnackBar(content: Text(msg)));
+        AppToast.show(context, msg);
       }
     } catch (e) {
       if (!context.mounted) return;
@@ -322,16 +320,14 @@ class DataSection extends StatelessWidget {
     if (confirmed == true) {
       await provider.clearAllCourses();
       if (context.mounted) {
-        ScaffoldMessenger.of(
-          context,
-        ).showSnackBar(SnackBar(content: Text('已清空“$setName”的课程')));
+        AppToast.show(context, '已清空「$setName」的课程');
       }
     }
   }
 
   void _showError(BuildContext context, String msg) {
     if (!context.mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
+    AppToast.show(context, msg, isError: true);
   }
 
   @override
@@ -351,6 +347,18 @@ class DataSection extends StatelessWidget {
                 subtitle: const Text('导出全部学期、课程、作息、DDL、笔记与题库为 JSON'),
                 trailing: const Icon(Icons.chevron_right),
                 onTap: () => _exportData(context, provider),
+              ),
+              const Divider(height: 1),
+              ListTile(
+                leading: const Icon(Icons.event_available_outlined),
+                title: const Text('导出系统日历 (.ics)'),
+                subtitle: const Text('导入 Apple 日历 / Google Calendar / Outlook'),
+                trailing: const Icon(Icons.chevron_right),
+                onTap: () => IcsExportService.exportInteractive(
+                  context,
+                  schedule: provider,
+                  workspace: _tryReadWorkspace(context),
+                ),
               ),
               const Divider(height: 1),
               ListTile(
@@ -409,13 +417,19 @@ class DataSection extends StatelessWidget {
               ),
               const Divider(height: 1),
               ListTile(
-                leading: const Icon(Icons.delete_outline, color: Colors.red),
-                title: const Text(
+                leading: Icon(
+                  Icons.delete_outline,
+                  color: Theme.of(context).colorScheme.error,
+                ),
+                title: Text(
                   '清空当前课表课程',
-                  style: TextStyle(color: Colors.red),
+                  style: TextStyle(color: Theme.of(context).colorScheme.error),
                 ),
                 subtitle: const Text('保留其他课表集和时间设置'),
-                trailing: const Icon(Icons.chevron_right, color: Colors.red),
+                trailing: Icon(
+                  Icons.chevron_right,
+                  color: Theme.of(context).colorScheme.error,
+                ),
                 onTap: () => _clearAllData(context, provider),
               ),
             ],

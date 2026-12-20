@@ -3,12 +3,12 @@ import 'dart:convert';
 import 'package:intl/intl.dart';
 
 import '../../models/ai/ai_action_plan.dart';
+import '../../models/ai/ai_context_snapshot.dart';
 import '../../models/course.dart';
 import '../../models/time_slot.dart';
 import '../../models/workspace/workspace_models.dart';
 import '../../providers/workspace_provider.dart';
 import '../../utils/constants.dart';
-import '../ai_orchestrator_service.dart';
 import '../ai_quiz_generator.dart';
 import '../ai_target_resolver.dart';
 import '../database_service.dart';

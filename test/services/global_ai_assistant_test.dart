@@ -9,6 +9,8 @@ import 'package:http/testing.dart';
 import 'package:provider/provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:simple_schedule/models/ai/ai_action_plan.dart';
+import 'package:simple_schedule/models/ai/ai_chat_models.dart';
+import 'package:simple_schedule/models/ai/ai_context_snapshot.dart';
 import 'package:simple_schedule/models/course.dart';
 import 'package:simple_schedule/models/time_slot.dart';
 import 'package:simple_schedule/models/workspace/workspace_models.dart';
@@ -17,8 +19,11 @@ import 'package:simple_schedule/providers/cloud_sync_provider.dart';
 import 'package:simple_schedule/providers/schedule_provider.dart';
 import 'package:simple_schedule/providers/settings_provider.dart';
 import 'package:simple_schedule/providers/workspace_provider.dart';
+import 'package:simple_schedule/services/agent/agent_tools.dart';
+import 'package:simple_schedule/services/agent/ai_plan_builder.dart';
+import 'package:simple_schedule/services/ai_commit_coordinator.dart';
 import 'package:simple_schedule/services/ai_gateway_service.dart';
-import 'package:simple_schedule/services/ai_orchestrator_service.dart';
+import 'package:simple_schedule/services/ai_quiz_generator.dart';
 import 'package:simple_schedule/services/ai_target_resolver.dart';
 import 'package:simple_schedule/services/database_schema.dart';
 import 'package:simple_schedule/services/database_service.dart';
@@ -28,7 +33,7 @@ import 'package:simple_schedule/services/secure_credential_storage.dart';
 import 'package:simple_schedule/services/server_contracts.dart';
 import 'package:simple_schedule/theme/app_theme.dart';
 import 'package:simple_schedule/utils/constants.dart';
-import 'package:simple_schedule/widgets/ai_assistant_sheet.dart';
+import 'package:simple_schedule/widgets/ai_chat/ai_plan_preview_card.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 import 'package:syncfusion_flutter_pdf/pdf.dart';
 
@@ -438,11 +443,51 @@ void main() {
       expect(plan.taskEvents[0].selected, isFalse);
     });
 
-    test('WF-1 syllabusInit converts week dates, runs quiz step B, commits atomically and rolls back cleanly', () async {
+    test('WF-1 syllabusInit converts week dates, merges quiz questions, commits atomically and rolls back cleanly', () async {
       final db = await _createInMemoryDb();
       final semesterStart = DateTime(2026, 9, 7); // 周一
       final gateway = _FakeAiGateway([
         jsonEncode({
+          'questions': [
+            {
+              'chapter': '词法分析',
+              'kind': 'single',
+              'stem': '将 NFA 转换为等价 DFA 常用的经典算法是？',
+              'options': {'A': '子集构造法', 'B': '拓扑排序', 'C': 'KMP', 'D': '回溯法'},
+              'answer': 'A',
+              'explanation': '子集构造法把 NFA 状态集合映射为 DFA 状态。',
+            },
+          ],
+        }),
+      ]);
+
+      final syllabusAtt = await DocumentExtractService.extractFromBytes(
+        bytes: Uint8List.fromList(
+          utf8.encode('# 编译原理教学大纲\n教师：王明教授\n第8周周五提交词法分析器实验。重点：NFA 转 DFA。'),
+        ),
+        fileName: '编译原理大纲.md',
+      );
+      final ctx = AiContextSnapshot(
+        semesterId: defaultSetId,
+        semesterName: '2026 秋季学期',
+        semesterStart: semesterStart,
+        timeSlots: defaultTimeSlots,
+        subjects: const [],
+        courses: const [],
+        pendingTasks: const [],
+        now: DateTime(2026, 9, 10),
+      );
+      final generatedQuizzes = await AiQuizGenerator.generateFromMarkdown(
+        gateway: gateway,
+        subjectId: '__pending__',
+        subjectName: '编译原理',
+        markdownSource: syllabusAtt.extractedText,
+        count: 2,
+        chapterHint: '词法分析',
+      );
+
+      final plan = AiPlanBuilder.buildFromDecodedJson(
+        decoded: {
           'workflowKind': 'syllabus_init',
           'summary': '已提取《编译原理》大纲、置顶速记与第 8 周实验 DDL',
           'subjects': [
@@ -466,49 +511,13 @@ void main() {
               'isPinned': true,
             },
           ],
-          'quizTopics': [
-            {'subjectName': '编译原理', 'chapter': '词法分析', 'focus': 'NFA转DFA', 'count': 2},
-          ],
-        }),
-        jsonEncode({
-          'questions': [
-            {
-              'chapter': '词法分析',
-              'kind': 'single',
-              'stem': '将 NFA 转换为等价 DFA 常用的经典算法是？',
-              'options': {'A': '子集构造法', 'B': '拓扑排序', 'C': 'KMP', 'D': '回溯法'},
-              'answer': 'A',
-              'explanation': '子集构造法把 NFA 状态集合映射为 DFA 状态。',
-            },
-          ],
-        }),
-      ]);
-
-      final orchestrator = AiOrchestratorService(gateway: gateway, db: db);
-      final syllabusAtt = await DocumentExtractService.extractFromBytes(
-        bytes: Uint8List.fromList(
-          utf8.encode('# 编译原理教学大纲\n教师：王明教授\n第8周周五提交词法分析器实验。重点：NFA 转 DFA。'),
-        ),
-        fileName: '编译原理大纲.md',
-      );
-
-      final plan = await orchestrator.analyzeAndPlan(
-        request: AiOrchestrationRequest(
-          prompt: '解析大纲并出题',
-          attachments: [syllabusAtt],
-          generateQuizzes: true,
-          quizCount: 4,
-        ),
-        context: AiContextSnapshot(
-          semesterId: defaultSetId,
-          semesterName: '2026 秋季学期',
-          semesterStart: semesterStart,
-          timeSlots: defaultTimeSlots,
-          subjects: const [],
-          courses: const [],
-          pendingTasks: const [],
-          now: DateTime(2026, 9, 10),
-        ),
+        },
+        workflowKind: AiWorkflowKind.syllabusInit,
+        context: ctx,
+        stepBQuestions: [
+          for (final q in generatedQuizzes)
+            (subjectName: '编译原理', sourceFile: syllabusAtt.name, question: q),
+        ],
       );
 
       expect(plan.workflowKind, AiWorkflowKind.syllabusInit);
@@ -560,8 +569,8 @@ void main() {
       await db.upsertScheduleSlot(origSlot);
 
       final existingCourses = await db.getCoursesBySet(defaultSetId);
-      final gateway = _FakeAiGateway([
-        jsonEncode({
+      final plan = AiPlanBuilder.buildFromDecodedJson(
+        decoded: {
           'workflowKind': 'notice_schedule_ddl',
           'summary': '第 9 周操作系统调至教二 305',
           'scheduleSlots': [
@@ -577,15 +586,8 @@ void main() {
               'moveWeeks': [9],
             },
           ],
-        }),
-      ]);
-
-      final orchestrator = AiOrchestratorService(gateway: gateway, db: db);
-      final plan = await orchestrator.analyzeAndPlan(
-        request: const AiOrchestrationRequest(
-          prompt: '操统第9周周三1-2节调到教二305',
-          generateQuizzes: false,
-        ),
+        },
+        workflowKind: AiWorkflowKind.noticeScheduleDdl,
         context: AiContextSnapshot(
           semesterId: defaultSetId,
           semesterName: '测试学期',
@@ -614,258 +616,182 @@ void main() {
       expect(slotsRolledBack.first.activeWeeks, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
     });
 
-    test('WF-5 wrongQuizReview queries SQLite wrong questions directly', () async {
+    test('WF-5 query_study_data queries SQLite wrong questions directly and isolates per subject', () async {
       final db = await _createInMemoryDb();
-      final subj = Subject(
+      final subHistory = Subject(
+        id: 'sub-history',
+        semesterId: defaultSetId,
+        name: '中国近现代史纲要',
+        colorValue: presetColors[0],
+      );
+      final subDsa = Subject(
         id: 'sub-dsa',
         semesterId: defaultSetId,
         name: '数据结构与算法',
-        colorValue: presetColors[0],
+        colorValue: presetColors[1],
       );
-      await db.upsertSubject(subj);
-      final q = QuizQuestion(
-        id: 'q-wrong-1',
-        subjectId: subj.id,
-        chapter: '排序',
+      final subNet = Subject(
+        id: 'sub-net',
+        semesterId: defaultSetId,
+        name: '计算机网络',
+        colorValue: presetColors[2],
+      );
+      await db.upsertSubject(subHistory);
+      await db.upsertSubject(subDsa);
+      await db.upsertSubject(subNet);
+
+      final qHist = QuizQuestion(
+        id: 'q-wrong-hist',
+        subjectId: subHistory.id,
+        chapter: '辛亥革命',
+        kind: QuizQuestionKind.single,
+        stem: '中国历史上第一部具有资产阶级共和国宪法性质的法典是？',
+        options: const {'A': '中华民国临时约法', 'B': '钦定宪法大纲'},
+        answer: 'A',
+      );
+      final qDsa = QuizQuestion(
+        id: 'q-wrong-dsa',
+        subjectId: subDsa.id,
+        chapter: '排序与查找',
         kind: QuizQuestionKind.single,
         stem: 'Floyd 自底向上建堆的时间复杂度是？',
         options: const {'A': 'O(n)', 'B': 'O(n log n)'},
         answer: 'A',
       );
-      await db.insertQuizQuestions([q]);
-      await db.recordQuizAttempt(questionId: q.id, correct: false);
+      final qNet = QuizQuestion(
+        id: 'q-wrong-net',
+        subjectId: subNet.id,
+        chapter: '传输层 TCP/UDP',
+        kind: QuizQuestionKind.single,
+        stem: 'TCP Reno 收到 3 个冗余 ACK 时如何调整 cwnd？',
+        options: const {'A': '降至 1 MSS', 'B': '减半并快恢复'},
+        answer: 'B',
+      );
+      await db.insertQuizQuestions([qHist, qDsa, qNet]);
+      await db.recordQuizAttempt(questionId: qHist.id, correct: false);
+      await db.recordQuizAttempt(questionId: qDsa.id, correct: false);
+      await db.recordQuizAttempt(questionId: qNet.id, correct: false);
 
       final gateway = _FakeAiGateway([
         jsonEncode({
-          'workflowKind': 'wrong_quiz_review',
-          'summary': '已生成错题复习指南',
-          'courseNotes': [
+          'questions': [
             {
-              'subjectName': '数据结构与算法',
-              'title': '排序易错点复盘',
-              'markdown': '# 建堆复杂度\n精确复杂度为 O(n)。',
+              'chapter': '辛亥革命',
+              'kind': 'single',
+              'stem': '《中华民国临时约法》确立的政治体制原则包括？',
+              'options': {'A': '主权在民与三权分立', 'B': '君主立宪', 'C': '议行合一', 'D': '联省自治'},
+              'answer': 'A',
+              'explanation': '临时约法确立了资产阶级民主共和制与三权分立。',
             },
           ],
-          'taskEvents': [
+        }),
+        jsonEncode({
+          'questions': [
             {
-              'subjectName': '数据结构与算法',
-              'kind': 'ddl',
-              'title': '周六晚复习排序错题',
-              'dueAt': '2026-11-28 20:00',
+              'chapter': '排序与查找',
+              'kind': 'flashcard',
+              'stem': '为什么 Floyd 自底向上建堆复杂度是 O(n)？',
+              'options': {},
+              'answer': '高层节点少、底层节点下沉高度小，按层求和收敛为线性 O(n)。',
+              'explanation': '',
+            },
+          ],
+        }),
+        jsonEncode({
+          'questions': [
+            {
+              'chapter': '传输层 TCP/UDP',
+              'kind': 'single',
+              'stem': 'TCP Reno 收到 3 个冗余 ACK 进入哪种状态？',
+              'options': {'A': '快重传与快恢复', 'B': '慢启动重置为 1 MSS', 'C': '连接复位', 'D': '零窗口探测'},
+              'answer': 'A',
+              'explanation': '3 个冗余 ACK 触发快重传与快恢复。',
             },
           ],
         }),
       ]);
 
-      final orchestrator = AiOrchestratorService(gateway: gateway, db: db);
-      final plan = await orchestrator.analyzeAndPlan(
-        request: const AiOrchestrationRequest(
-          prompt: '把数构最近的错题整理成考前复习指南并安排周六复习',
-          generateQuizzes: false,
-        ),
-        context: AiContextSnapshot(
-          semesterId: defaultSetId,
-          semesterName: '测试学期',
-          semesterStart: DateTime(2026, 9, 7),
-          timeSlots: defaultTimeSlots,
-          subjects: [subj],
-          courses: const [],
-          pendingTasks: const [],
-          now: DateTime(2026, 11, 25),
-        ),
+      final snapshot = AiContextSnapshot(
+        semesterId: defaultSetId,
+        semesterName: '测试学期',
+        semesterStart: DateTime(2026, 9, 7),
+        timeSlots: defaultTimeSlots,
+        subjects: [subHistory, subDsa, subNet],
+        courses: const [],
+        pendingTasks: const [],
+        now: DateTime(2026, 11, 25),
+      );
+      final state = AgentRunState(
+        db: db,
+        gateway: gateway,
+        includeWorkspaceContext: true,
+        contextSnapshot: snapshot,
       );
 
-      expect(
-        gateway.capturedUserPrompts.first,
-        contains('Floyd 自底向上建堆的时间复杂度是？'),
+      final rawStudy = await AgentToolExecutor.execute(
+        name: 'query_study_data',
+        arguments: const {'dataType': 'wrong_quizzes'},
+        state: state,
       );
-      expect(plan.courseNotes.length, 1);
-      expect(plan.taskEvents.length, 1);
+      expect(rawStudy, contains('Floyd 自底向上建堆的时间复杂度是？'));
+
+      // 分科调用 generate_quizzes：确保每科隔离且正确归属到对应 subjectId
+      await AgentToolExecutor.execute(
+        name: 'generate_quizzes',
+        arguments: const {
+          'subjectName': '中国近现代史纲要',
+          'chapter': '辛亥革命',
+          'focus': '临时约法历史意义',
+          'count': 2,
+          'sourceMaterial': '辛亥革命与《中华民国临时约法》确立三权分立民主共和制度。',
+        },
+        state: state,
+      );
+      await AgentToolExecutor.execute(
+        name: 'generate_quizzes',
+        arguments: const {
+          'subjectName': '数据结构与算法',
+          'chapter': '排序与查找',
+          'focus': 'Floyd 建堆复杂度',
+          'count': 2,
+          'sourceMaterial': 'Floyd 自底向上建堆时间复杂度为 O(n)，逐层下沉求和收敛。',
+        },
+        state: state,
+      );
+      await AgentToolExecutor.execute(
+        name: 'generate_quizzes',
+        arguments: const {
+          'subjectName': '计算机网络',
+          'chapter': '传输层 TCP/UDP',
+          'focus': 'Reno 拥塞控制',
+          'count': 2,
+          'sourceMaterial': 'TCP Reno 收到 3 个冗余 ACK 触发快重传与快恢复，cwnd 减半。',
+        },
+        state: state,
+      );
+
+      final plan = state.stagedPlan!;
+      expect(plan.quizQuestions.length, 3);
+      final byStem = {
+        for (final op in plan.quizQuestions) op.question.stem: op,
+      };
+      final histOp = byStem.entries
+          .firstWhere((e) => e.key.contains('临时约法'))
+          .value;
+      final dsaOp = byStem.entries
+          .firstWhere((e) => e.key.contains('Floyd'))
+          .value;
+      final netOp = byStem.entries
+          .firstWhere((e) => e.key.contains('TCP Reno'))
+          .value;
+
+      expect(histOp.subjectName, '中国近现代史纲要');
+      expect(histOp.question.subjectId, subHistory.id);
+      expect(dsaOp.subjectName, '数据结构与算法');
+      expect(dsaOp.question.subjectId, subDsa.id);
+      expect(netOp.subjectName, '计算机网络');
+      expect(netOp.question.subjectId, subNet.id);
     });
-
-    test(
-      'WF-5 multi-subject wrongQuizReview isolates Step B quiz generation per subject without mislabeling',
-      () async {
-        final db = await _createInMemoryDb();
-        final subHistory = Subject(
-          id: 'sub-history',
-          semesterId: defaultSetId,
-          name: '中国近现代史纲要',
-          colorValue: presetColors[0],
-        );
-        final subDsa = Subject(
-          id: 'sub-dsa',
-          semesterId: defaultSetId,
-          name: '数据结构与算法',
-          colorValue: presetColors[1],
-        );
-        final subNet = Subject(
-          id: 'sub-net',
-          semesterId: defaultSetId,
-          name: '计算机网络',
-          colorValue: presetColors[2],
-        );
-        await db.upsertSubject(subHistory);
-        await db.upsertSubject(subDsa);
-        await db.upsertSubject(subNet);
-
-        final qHist = QuizQuestion(
-          id: 'q-wrong-hist',
-          subjectId: subHistory.id,
-          chapter: '辛亥革命',
-          kind: QuizQuestionKind.single,
-          stem: '中国历史上第一部具有资产阶级共和国宪法性质的法典是？',
-          options: const {'A': '中华民国临时约法', 'B': '钦定宪法大纲'},
-          answer: 'A',
-        );
-        final qDsa = QuizQuestion(
-          id: 'q-wrong-dsa',
-          subjectId: subDsa.id,
-          chapter: '排序与查找',
-          kind: QuizQuestionKind.single,
-          stem: 'Floyd 自底向上建堆的时间复杂度是？',
-          options: const {'A': 'O(n)', 'B': 'O(n log n)'},
-          answer: 'A',
-        );
-        final qNet = QuizQuestion(
-          id: 'q-wrong-net',
-          subjectId: subNet.id,
-          chapter: '传输层 TCP/UDP',
-          kind: QuizQuestionKind.single,
-          stem: 'TCP Reno 收到 3 个冗余 ACK 时如何调整 cwnd？',
-          options: const {'A': '降至 1 MSS', 'B': '减半并快恢复'},
-          answer: 'B',
-        );
-        await db.insertQuizQuestions([qHist, qDsa, qNet]);
-        await db.recordQuizAttempt(questionId: qHist.id, correct: false);
-        await db.recordQuizAttempt(questionId: qDsa.id, correct: false);
-        await db.recordQuizAttempt(questionId: qNet.id, correct: false);
-
-        final gateway = _FakeAiGateway([
-          // Step A 规划：返回跨 3 门课的 quizTopics（中国近现代史纲要排在第一）
-          jsonEncode({
-            'workflowKind': 'wrong_quiz_review',
-            'summary': '已整理三科高频错题并拆分为分科变式题计划',
-            'quizTopics': [
-              {
-                'subjectName': '中国近现代史纲要',
-                'chapter': '辛亥革命',
-                'focus': '临时约法历史意义',
-                'count': 2,
-              },
-              {
-                'subjectName': '数据结构与算法',
-                'chapter': '排序与查找',
-                'focus': 'Floyd 建堆复杂度',
-                'count': 2,
-              },
-              {
-                'subjectName': '计算机网络',
-                'chapter': '传输层 TCP/UDP',
-                'focus': 'Reno 拥塞控制',
-                'count': 2,
-              },
-            ],
-          }),
-          // Step B 第 1 科：中国近现代史纲要
-          jsonEncode({
-            'questions': [
-              {
-                'chapter': '辛亥革命',
-                'kind': 'single',
-                'stem': '《中华民国临时约法》确立的政治体制原则包括？',
-                'options': {'A': '主权在民与三权分立', 'B': '君主立宪', 'C': '议行合一', 'D': '联省自治'},
-                'answer': 'A',
-                'explanation': '临时约法确立了资产阶级民主共和制与三权分立。',
-              },
-            ],
-          }),
-          // Step B 第 2 科：数据结构与算法
-          jsonEncode({
-            'questions': [
-              {
-                'chapter': '排序与查找',
-                'kind': 'flashcard',
-                'stem': '为什么 Floyd 自底向上建堆复杂度是 O(n)？',
-                'options': {},
-                'answer': '高层节点少、底层节点下沉高度小，按层求和收敛为线性 O(n)。',
-                'explanation': '',
-              },
-            ],
-          }),
-          // Step B 第 3 科：计算机网络
-          jsonEncode({
-            'questions': [
-              {
-                'chapter': '传输层 TCP/UDP',
-                'kind': 'single',
-                'stem': 'TCP Reno 收到 3 个冗余 ACK 进入哪种状态？',
-                'options': {'A': '快重传与快恢复', 'B': '慢启动重置为 1 MSS', 'C': '连接复位', 'D': '零窗口探测'},
-                'answer': 'A',
-                'explanation': '3 个冗余 ACK 触发快重传与快恢复。',
-              },
-            ],
-          }),
-        ]);
-
-        final orchestrator = AiOrchestratorService(gateway: gateway, db: db);
-        final plan = await orchestrator.analyzeAndPlan(
-          request: const AiOrchestrationRequest(
-            prompt: '整理最近错题本中的高频错因，出几道针对性变式题',
-            workflowHint: AiWorkflowKind.wrongQuizReview,
-            generateQuizzes: true,
-            quizCount: 6,
-          ),
-          context: AiContextSnapshot(
-            semesterId: defaultSetId,
-            semesterName: '测试学期',
-            semesterStart: DateTime(2026, 9, 7),
-            timeSlots: defaultTimeSlots,
-            subjects: [subHistory, subDsa, subNet],
-            courses: const [],
-            pendingTasks: const [],
-            now: DateTime(2026, 11, 25),
-          ),
-        );
-
-        // Step A (1 次) + Step B 分 3 科独立出题 (3 次) = 4 次调用
-        expect(gateway.capturedUserPrompts.length, 4);
-        // 严格隔离：中国近现代史纲要的出题材料绝不能混入 Floyd 或 TCP
-        expect(gateway.capturedUserPrompts[1], contains('中国近现代史纲要'));
-        expect(gateway.capturedUserPrompts[1], isNot(contains('Floyd')));
-        expect(gateway.capturedUserPrompts[1], isNot(contains('TCP Reno')));
-        // 数据结构出题材料不含辛亥革命或 TCP
-        expect(gateway.capturedUserPrompts[2], contains('数据结构与算法'));
-        expect(gateway.capturedUserPrompts[2], isNot(contains('临时约法')));
-        expect(gateway.capturedUserPrompts[2], isNot(contains('TCP Reno')));
-        // 计算机网络出题材料不含辛亥革命或 Floyd
-        expect(gateway.capturedUserPrompts[3], contains('计算机网络'));
-        expect(gateway.capturedUserPrompts[3], isNot(contains('临时约法')));
-        expect(gateway.capturedUserPrompts[3], isNot(contains('Floyd')));
-
-        // 归属校验：每道题精确落回各自真实课程，不再全部贴成「中国近现代史纲要」
-        expect(plan.quizQuestions.length, 3);
-        final byStem = {
-          for (final op in plan.quizQuestions) op.question.stem: op,
-        };
-        final histOp = byStem.entries
-            .firstWhere((e) => e.key.contains('临时约法'))
-            .value;
-        final dsaOp = byStem.entries
-            .firstWhere((e) => e.key.contains('Floyd'))
-            .value;
-        final netOp = byStem.entries
-            .firstWhere((e) => e.key.contains('TCP Reno'))
-            .value;
-
-        expect(histOp.subjectName, '中国近现代史纲要');
-        expect(histOp.question.subjectId, subHistory.id);
-        expect(dsaOp.subjectName, '数据结构与算法');
-        expect(dsaOp.question.subjectId, subDsa.id);
-        expect(netOp.subjectName, '计算机网络');
-        expect(netOp.question.subjectId, subNet.id);
-      },
-    );
   });
 
   group('Task reminders & SecureCredentialStorage', () {
@@ -980,22 +906,7 @@ void main() {
           theme: buildLightTheme(s.settings.seedColor),
           home: MediaQuery(
             data: MediaQueryData(size: size),
-            child: gatewayOverride == null
-                ? const HomePage()
-                : Builder(
-                    builder: (context) => Scaffold(
-                      body: Center(
-                        child: FilledButton(
-                          onPressed: () => AiAssistantSheet.show(
-                            context,
-                            gatewayOverride: gatewayOverride,
-                            dbOverride: s.db,
-                          ),
-                          child: const Text('OPEN_AI'),
-                        ),
-                      ),
-                    ),
-                  ),
+            child: const HomePage(),
           ),
         ),
       );
@@ -1027,11 +938,59 @@ void main() {
       expect(find.text('向 AI 助手提问或编排「把明天高数课改到教三201」'), findsOneWidget);
     });
 
-    testWidgets('Desktop AiAssistantSheet enforces disambiguation before commit', (
+    testWidgets('Desktop AiPlanPreviewCard enforces disambiguation before commit', (
       tester,
     ) async {
-      final fakeGateway = _FakeAiGateway([
-        jsonEncode({
+      tester.view.physicalSize = const Size(1280, 800);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.reset);
+
+      final setup = await tester.runAsync(() async {
+        SharedPreferences.setMockInitialValues({});
+        final raw = await databaseFactoryFfi.openDatabase(
+          inMemoryDatabasePath,
+          options: OpenDatabaseOptions(
+            version: WorkspaceDatabaseSchema.version,
+            singleInstance: false,
+            onConfigure: (db) async => db.execute('PRAGMA foreign_keys = ON'),
+            onCreate: (db, _) async {
+              await WorkspaceDatabaseSchema.createV5Tables(db);
+              await WorkspaceDatabaseSchema.seedDefaultWorkspace(db);
+            },
+          ),
+        );
+        final db = DatabaseService.withDatabase(raw);
+        final s1 = Subject(
+          id: 's-math-1',
+          semesterId: defaultSetId,
+          name: '高等数学(一)',
+          colorValue: presetColors[0],
+        );
+        final s2 = Subject(
+          id: 's-math-2',
+          semesterId: defaultSetId,
+          name: '高等数学(二)',
+          colorValue: presetColors[1],
+        );
+        await db.upsertSubject(s1);
+        await db.upsertSubject(s2);
+        final schedule = ScheduleProvider(db: db);
+        await schedule.loadData();
+        final workspace = WorkspaceProvider(db: db);
+        await workspace.syncSemester(schedule.activeSetId, force: true);
+        return (
+          raw: raw,
+          db: db,
+          schedule: schedule,
+          workspace: workspace,
+          subjects: [s1, s2],
+        );
+      });
+      final s = setup!;
+      addTearDown(() async => tester.runAsync(s.raw.close));
+
+      final plan = AiPlanBuilder.buildFromDecodedJson(
+        decoded: {
           'workflowKind': 'notice_schedule_ddl',
           'summary': '识别出 1 条高数作业 DDL',
           'taskEvents': [
@@ -1042,46 +1001,56 @@ void main() {
               'dueAt': '2026-11-28 23:59',
             },
           ],
-        }),
-      ]);
-
-      tester.view.physicalSize = const Size(1280, 800);
-      tester.view.devicePixelRatio = 1.0;
-      addTearDown(tester.view.reset);
-
-      final app = await buildTestApp(
-        tester,
-        size: const Size(1280, 800),
-        gatewayOverride: fakeGateway,
-        seed: (db) async {
-          await db.upsertSubject(
-            Subject(
-              id: 's-math-1',
-              semesterId: defaultSetId,
-              name: '高等数学(一)',
-              colorValue: presetColors[0],
-            ),
-          );
-          await db.upsertSubject(
-            Subject(
-              id: 's-math-2',
-              semesterId: defaultSetId,
-              name: '高等数学(二)',
-              colorValue: presetColors[1],
-            ),
-          );
         },
+        workflowKind: AiWorkflowKind.noticeScheduleDdl,
+        context: AiContextSnapshot(
+          semesterId: defaultSetId,
+          semesterName: '测试学期',
+          semesterStart: DateTime(2026, 9, 7),
+          timeSlots: defaultTimeSlots,
+          subjects: s.subjects,
+          courses: const [],
+          pendingTasks: const [],
+          now: DateTime(2026, 11, 20),
+        ),
       );
-      addTearDown(() async => tester.runAsync(app.raw.close));
 
-      await tester.pumpWidget(app.widget);
-      await tester.pumpAndSettle();
-
-      await tester.tap(find.text('OPEN_AI'));
-      await tester.pumpAndSettle();
-
-      await tester.enterText(find.byType(TextField).first, '高数作业三 11月28日截止');
-      await tester.tap(find.text('开始分析预览'));
+      var commitStatus = AiChatCommitStatus.pending;
+      AiUndoSnapshot? undoSnap;
+      await tester.pumpWidget(
+        MultiProvider(
+          providers: [
+            ChangeNotifierProvider<ScheduleProvider>.value(value: s.schedule),
+            ChangeNotifierProvider<WorkspaceProvider>.value(value: s.workspace),
+          ],
+          child: MaterialApp(
+            theme: buildLightTheme(intToColor(presetColors[0])),
+            home: StatefulBuilder(
+              builder: (ctx, setState) => Scaffold(
+                body: SingleChildScrollView(
+                  child: AiPlanPreviewCard(
+                    plan: plan,
+                    commitStatus: commitStatus,
+                    matchingUndoSnapshot: undoSnap,
+                    onPlanChanged: (_) => setState(() {}),
+                    onCommit: () async {
+                      final res = await AiCommitCoordinator.commit(
+                        context: ctx,
+                        plan: plan,
+                        db: s.db,
+                      );
+                      setState(() {
+                        commitStatus = AiChatCommitStatus.committed;
+                        undoSnap = res.undoSnapshot;
+                      });
+                    },
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
       await tester.pumpAndSettle();
 
       // 存在高数(一)/(二)歧义 -> 写入按钮锁定为提示文案
@@ -1093,27 +1062,16 @@ void main() {
 
       expect(find.text('确认写入 (1 项)'), findsOneWidget);
       await tester.tap(find.text('确认写入 (1 项)'));
-      for (var i = 0; i < 20; i++) {
-        await tester.pump(const Duration(milliseconds: 50));
-        if (find.text('全局 AI 工作台').evaluate().isEmpty) break;
-        await tester.runAsync(
-          () => Future<void>.delayed(const Duration(milliseconds: 50)),
-        );
-      }
-      await tester.pump(const Duration(milliseconds: 250));
+      await tester.pumpAndSettle();
 
       final savedTasks = await tester.runAsync(
-        () => app.db.getTaskEvents(semesterId: defaultSetId),
+        () => s.db.getTaskEvents(semesterId: defaultSetId),
       );
       expect(savedTasks, isNotNull);
       expect(savedTasks!.length, 1);
       expect(savedTasks.first.title, '完成微积分作业三');
       expect(savedTasks.first.subjectId, 's-math-2');
-      expect(find.text('撤销'), findsOneWidget);
-
-      // 消耗 AppToast 6 秒自动关闭计时器，避免 testWidgets 遗留未完成 Timer
-      await tester.pump(const Duration(seconds: 7));
-      await tester.pump(const Duration(milliseconds: 300));
+      expect(find.textContaining('撤销'), findsAtLeastNWidgets(1));
     });
 
     testWidgets('Android phone width (<840px) exposes AI tab and quick overlay cleanly', (

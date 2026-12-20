@@ -8,6 +8,7 @@ import '../models/workspace/workspace_models.dart';
 import '../providers/schedule_provider.dart';
 import '../providers/settings_provider.dart';
 import '../providers/workspace_provider.dart';
+import '../services/ics_export_service.dart';
 import '../services/ocr_import_helper.dart';
 import '../services/wakeup_bin_import_helper.dart';
 import '../theme/app_theme.dart';
@@ -526,6 +527,10 @@ class _SchedulePageState extends State<SchedulePage> {
                         child: Text('复制本周课表文本'),
                       ),
                       const PopupMenuItem(
+                        value: 'export_ics',
+                        child: Text('导出系统日历 (.ics)'),
+                      ),
+                      const PopupMenuItem(
                         value: 'import_wakeup_bin',
                         child: Text('导入 WakeUp (.bin)'),
                       ),
@@ -663,6 +668,14 @@ class _SchedulePageState extends State<SchedulePage> {
                   contentPadding: EdgeInsets.zero,
                   leading: Icon(Icons.copy_all_outlined),
                   title: Text('复制本周课表文本'),
+                ),
+              ),
+              PopupMenuItem(
+                value: 'export_ics',
+                child: ListTile(
+                  contentPadding: EdgeInsets.zero,
+                  leading: Icon(Icons.event_available_outlined),
+                  title: Text('导出系统日历 (.ics)'),
                 ),
               ),
               PopupMenuDivider(),
@@ -995,6 +1008,18 @@ class _SchedulePageState extends State<SchedulePage> {
         );
       case 'copy_week_text':
         await _copyWeekScheduleText(provider, viewedWeek);
+      case 'export_ics':
+        WorkspaceProvider? ws;
+        try {
+          ws = context.read<WorkspaceProvider>();
+        } on ProviderNotFoundException {
+          ws = null;
+        }
+        await IcsExportService.exportInteractive(
+          context,
+          schedule: provider,
+          workspace: ws,
+        );
       case 'import_wakeup_bin':
         await WakeupBinImportHelper.importFromWakeupBin(context, provider);
       case 'import_ocr':
@@ -1030,6 +1055,19 @@ class _SchedulePageState extends State<SchedulePage> {
     switch (value) {
       case 'copy_week_text':
         await _copyWeekScheduleText(provider, viewedWeek);
+        return;
+      case 'export_ics':
+        WorkspaceProvider? ws;
+        try {
+          ws = context.read<WorkspaceProvider>();
+        } on ProviderNotFoundException {
+          ws = null;
+        }
+        await IcsExportService.exportInteractive(
+          context,
+          schedule: provider,
+          workspace: ws,
+        );
         return;
       case 'import_wakeup_bin':
         await WakeupBinImportHelper.importFromWakeupBin(context, provider);

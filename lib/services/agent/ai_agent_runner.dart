@@ -6,7 +6,7 @@ import 'package:uuid/uuid.dart';
 
 import '../../models/ai/ai_action_plan.dart';
 import '../../models/ai/ai_chat_models.dart';
-import '../ai_orchestrator_service.dart';
+import '../../models/ai/ai_context_snapshot.dart';
 import '../database_service.dart';
 import '../document_extract_service.dart';
 import '../server_contracts.dart';

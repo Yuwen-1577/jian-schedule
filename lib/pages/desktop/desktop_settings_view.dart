@@ -15,6 +15,7 @@ import '../../providers/settings_provider.dart';
 import '../../providers/workspace_provider.dart';
 import '../../services/ai_gateway_service.dart';
 import '../../services/desktop_reminder_scheduler.dart';
+import '../../services/ics_export_service.dart';
 import '../../services/notification_service.dart';
 import '../../services/schedule_backup_file_service.dart';
 import '../../services/schedule_data_validator.dart';
@@ -1558,6 +1559,26 @@ class _DataPane extends StatelessWidget {
               trailing: OutlinedButton(
                 onPressed: () => _exportJson(context, provider),
                 child: const Text('导出 JSON'),
+              ),
+            ),
+            _PrefRow(
+              title: '导出系统日历 (.ics)',
+              subtitle: '标准 RFC 5545 日历，支持课程与 DDL/考试一键导入 Apple / Google / Outlook 日历',
+              trailing: OutlinedButton(
+                onPressed: () {
+                  WorkspaceProvider? ws;
+                  try {
+                    ws = context.read<WorkspaceProvider>();
+                  } on ProviderNotFoundException {
+                    ws = null;
+                  }
+                  IcsExportService.exportInteractive(
+                    context,
+                    schedule: provider,
+                    workspace: ws,
+                  );
+                },
+                child: const Text('导出 .ics'),
               ),
             ),
             _PrefRow(

@@ -14,6 +14,7 @@ import '../providers/cloud_sync_provider.dart';
 import '../providers/schedule_provider.dart';
 import '../providers/settings_provider.dart';
 import '../providers/workspace_provider.dart';
+import '../services/ics_export_service.dart';
 import '../services/ocr_import_helper.dart';
 import '../services/wakeup_bin_import_helper.dart';
 import '../theme/app_theme.dart';
@@ -305,6 +306,21 @@ class _DesktopCommandPaletteState extends State<DesktopCommandPalette> {
         onRun: () {
           nav.pop();
           OcrImportHelper.importFromOcr(rootContext, schedule, settings);
+        },
+      ),
+      _PaletteAction(
+        group: '快捷操作',
+        title: '导出系统日历 (.ics)',
+        subtitle: '将当前学期课程与未完成 DDL/考试导出为 Apple / Google / Outlook 日历',
+        icon: Icons.event_available_outlined,
+        keywords: 'ics ical calendar export rili daochu 导出 日历',
+        onRun: () {
+          nav.pop();
+          IcsExportService.exportInteractive(
+            rootContext,
+            schedule: schedule,
+            workspace: workspace,
+          );
         },
       ),
       _PaletteAction(

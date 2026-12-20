@@ -6,12 +6,12 @@ import 'package:uuid/uuid.dart';
 
 import '../models/ai/ai_action_plan.dart';
 import '../models/ai/ai_chat_models.dart';
+import '../models/ai/ai_context_snapshot.dart';
 import '../services/agent/agent_tools.dart';
 import '../services/agent/ai_agent_runner.dart';
 import '../services/agent/context_window_builder.dart';
 import '../services/agent/token_estimator.dart';
 import '../services/ai_gateway_service.dart';
-import '../services/ai_orchestrator_service.dart';
 import '../services/database_service.dart';
 import '../services/document_extract_service.dart';
 import '../services/server_contracts.dart';

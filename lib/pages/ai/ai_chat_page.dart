@@ -10,6 +10,7 @@ import 'package:uuid/uuid.dart';
 
 import '../../models/ai/ai_action_plan.dart';
 import '../../models/ai/ai_chat_models.dart';
+import '../../models/ai/ai_context_snapshot.dart';
 import '../../models/workspace/workspace_models.dart';
 import '../../providers/ai_chat_provider.dart';
 import '../../providers/cloud_sync_provider.dart';
@@ -19,7 +20,6 @@ import '../../providers/workspace_provider.dart';
 import '../../services/agent/agent_tools.dart';
 import '../../services/ai_commit_coordinator.dart';
 import '../../services/ai_gateway_service.dart';
-import '../../services/ai_orchestrator_service.dart';
 import '../../services/database_service.dart';
 import '../../services/document_extract_service.dart';
 import '../../services/server_contracts.dart';

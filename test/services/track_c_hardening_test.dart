@@ -7,13 +7,16 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:provider/provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:simple_schedule/models/ai/ai_action_plan.dart';
-import 'package:simple_schedule/models/course.dart';
+import 'package:simple_schedule/models/ai/ai_context_snapshot.dart';
 import 'package:simple_schedule/models/time_slot.dart';
 import 'package:simple_schedule/models/workspace/workspace_models.dart';
+import 'package:simple_schedule/pages/ai/ai_chat_page.dart';
+import 'package:simple_schedule/providers/ai_chat_provider.dart';
 import 'package:simple_schedule/providers/schedule_provider.dart';
 import 'package:simple_schedule/providers/settings_provider.dart';
 import 'package:simple_schedule/providers/workspace_provider.dart';
-import 'package:simple_schedule/services/ai_orchestrator_service.dart';
+import 'package:simple_schedule/services/agent/agent_tools.dart';
+import 'package:simple_schedule/services/agent/ai_plan_builder.dart';
 import 'package:simple_schedule/services/ai_quiz_generator.dart';
 import 'package:simple_schedule/services/ai_target_resolver.dart';
 import 'package:simple_schedule/services/database_schema.dart';
@@ -23,7 +26,6 @@ import 'package:simple_schedule/services/server_contracts.dart';
 import 'package:simple_schedule/services/wakeup_bin_parser.dart';
 import 'package:simple_schedule/theme/app_theme.dart';
 import 'package:simple_schedule/utils/constants.dart';
-import 'package:simple_schedule/widgets/ai_assistant_sheet.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 import 'package:syncfusion_flutter_pdf/pdf.dart';
 
@@ -272,13 +274,10 @@ void main() {
     );
 
     test(
-      'orchestrator refuses fabricated dueAt/weeks and flags intra-plan conflicts & duplicates',
+      'AiPlanBuilder refuses fabricated dueAt/weeks and flags intra-plan conflicts & duplicates',
       () async {
-        final ctx = await _openInMemoryDb();
-        addTearDown(ctx.raw.close);
-
-        final gateway = _RecordingAiGateway([
-          jsonEncode({
+        final plan = AiPlanBuilder.buildFromDecodedJson(
+          decoded: {
             'workflowKind': 'notice_schedule_ddl',
             'summary': '边界测试',
             'subjects': [
@@ -337,18 +336,8 @@ void main() {
                 'dueAt': '2026-10-16 12:00',
               },
             ],
-          }),
-        ]);
-
-        final orchestrator = AiOrchestratorService(
-          gateway: gateway,
-          db: ctx.db,
-        );
-        final plan = await orchestrator.analyzeAndPlan(
-          request: const AiOrchestrationRequest(
-            prompt: '解析通知',
-            generateQuizzes: false,
-          ),
+          },
+          workflowKind: AiWorkflowKind.noticeScheduleDdl,
           context: AiContextSnapshot(
             semesterId: defaultSetId,
             semesterName: '2026秋',
@@ -638,7 +627,7 @@ void main() {
     );
 
     test(
-      'orchestrator omits local courses, tasks, and wrong quizzes when includeWorkspaceContext is false',
+      'AgentToolRegistry and AgentToolExecutor block local data queries when includeWorkspaceContext is false',
       () async {
         final ctx = await _openInMemoryDb();
         addTearDown(ctx.raw.close);
@@ -668,90 +657,40 @@ void main() {
           correct: false,
         );
 
-        final gateway = _RecordingAiGateway([
-          jsonEncode({'workflowKind': 'wrong_quiz_review', 'summary': 'ok'}),
-          jsonEncode({'workflowKind': 'wrong_quiz_review', 'summary': 'ok'}),
-        ]);
-        final orchestrator = AiOrchestratorService(gateway: gateway, db: ctx.db);
-
-        final snapshot = AiContextSnapshot(
-          semesterId: defaultSetId,
-          semesterName: '秘密学期名ABC',
-          semesterStart: DateTime(2026, 9, 7),
-          timeSlots: defaultTimeSlots,
-          subjects: [
-            Subject(
-              id: 'sub-secret',
-              semesterId: defaultSetId,
-              name: '机密课程XYZ',
-              teacher: '机密教师',
-              colorValue: presetColors[0],
-            ),
-          ],
-          courses: [
-            Course(
-              id: 'c-secret',
-              name: '机密课程XYZ',
-              room: '秘密教室404',
-              teacher: '机密教师',
-              day: 1,
-              startPeriod: 1,
-              duration: 2,
-              activeWeeks: const [1, 2],
-              colorValue: presetColors[0],
-              scheduleSetId: defaultSetId,
-            ),
-          ],
-          pendingTasks: [
-            TaskEvent(
-              id: 't-secret',
-              semesterId: defaultSetId,
-              subjectId: 'sub-secret',
-              kind: TaskEventKind.ddl,
-              title: 'SECRET_TASK_TITLE_777',
-              dueAt: DateTime(2026, 10, 20, 23, 59),
-            ),
-          ],
-          now: DateTime(2026, 10, 1),
+        final minimalTools = AgentToolRegistry.definitionsFor(
+          includeWorkspaceContext: false,
+        );
+        expect(
+          minimalTools.map((t) => t.name),
+          isNot(anyElement(isIn(['query_schedule', 'query_tasks', 'query_study_data']))),
         );
 
-        // 关闭上下文共享
-        await orchestrator.analyzeAndPlan(
-          request: const AiOrchestrationRequest(
-            prompt: '帮我做错题复盘',
-            workflowHint: AiWorkflowKind.wrongQuizReview,
-            generateQuizzes: false,
-            includeWorkspaceContext: false,
-          ),
-          context: snapshot,
+        final fullTools = AgentToolRegistry.definitionsFor(
+          includeWorkspaceContext: true,
         );
-        final redactedPrompt = gateway.capturedUserPrompts.first;
-        expect(redactedPrompt, isNot(contains('秘密学期名ABC')));
-        expect(redactedPrompt, isNot(contains('机密课程XYZ')));
-        expect(redactedPrompt, isNot(contains('秘密教室404')));
-        expect(redactedPrompt, isNot(contains('SECRET_TASK_TITLE_777')));
-        expect(redactedPrompt, isNot(contains('SECRET_WRONG_QUIZ_STEM_999')));
+        expect(
+          fullTools.map((t) => t.name),
+          containsAll(['query_schedule', 'query_tasks', 'query_study_data']),
+        );
 
-        // 开启上下文共享
-        await orchestrator.analyzeAndPlan(
-          request: const AiOrchestrationRequest(
-            prompt: '帮我做错题复盘',
-            workflowHint: AiWorkflowKind.wrongQuizReview,
-            generateQuizzes: false,
-            includeWorkspaceContext: true,
-          ),
-          context: snapshot,
+        final gateway = _RecordingAiGateway(['ok']);
+        final minimalState = AgentRunState(
+          db: ctx.db,
+          gateway: gateway,
+          includeWorkspaceContext: false,
         );
-        final fullPrompt = gateway.capturedUserPrompts[1];
-        expect(fullPrompt, contains('秘密学期名ABC'));
-        expect(fullPrompt, contains('机密课程XYZ'));
-        expect(fullPrompt, contains('SECRET_TASK_TITLE_777'));
-        expect(fullPrompt, contains('SECRET_WRONG_QUIZ_STEM_999'));
+        final blockedResult = await AgentToolExecutor.execute(
+          name: 'query_study_data',
+          arguments: const {'kind': 'wrong_quizzes'},
+          state: minimalState,
+        );
+        expect(blockedResult, contains('"ok":false'));
+        expect(blockedResult, isNot(contains('SECRET_WRONG_QUIZ_STEM_999')));
       },
     );
 
     testWidgets(
-      'AiAssistantSheet blocks network call until user confirms consent dialog',
+      'AiChatPage blocks network call until user confirms P1-20 consent dialog',
       (tester) async {
         final setup = await tester.runAsync(() async {
           SharedPreferences.setMockInitialValues({});
@@ -762,31 +701,23 @@ void main() {
           await schedule.loadData();
           final workspace = WorkspaceProvider(db: ctx.db);
           await workspace.syncSemester(schedule.activeSetId, force: true);
+          final chat = AiChatProvider(db: ctx.db, lazyInit: true);
           return (
             raw: ctx.raw,
             db: ctx.db,
             settings: settings,
             schedule: schedule,
             workspace: workspace,
+            chat: chat,
           );
         });
         final s = setup!;
-        addTearDown(() async => tester.runAsync(s.raw.close));
+        addTearDown(() async {
+          s.chat.dispose();
+          await tester.runAsync(s.raw.close);
+        });
 
-        final gateway = _RecordingAiGateway([
-          jsonEncode({
-            'workflowKind': 'notice_schedule_ddl',
-            'summary': '识别 1 条任务',
-            'taskEvents': [
-              {
-                'subjectName': '高等数学',
-                'kind': 'ddl',
-                'title': '作业一',
-                'dueAt': '2026-10-20 23:59',
-              },
-            ],
-          }),
-        ]);
+        final gateway = _RecordingAiGateway(['已收到高数作业一提醒。']);
 
         tester.view.physicalSize = const Size(1280, 800);
         tester.view.devicePixelRatio = 1.0;
@@ -798,14 +729,14 @@ void main() {
               ChangeNotifierProvider.value(value: s.settings),
               ChangeNotifierProvider.value(value: s.schedule),
               ChangeNotifierProvider.value(value: s.workspace),
+              ChangeNotifierProvider.value(value: s.chat),
             ],
             child: MaterialApp(
               theme: buildLightTheme(s.settings.seedColor),
               home: Scaffold(
-                body: AiAssistantSheet(
+                body: AiChatPage(
                   gatewayOverride: gateway,
                   dbOverride: s.db,
-                  forceConsentCheck: true,
                 ),
               ),
             ),
@@ -813,11 +744,11 @@ void main() {
         );
         await tester.pumpAndSettle();
 
-        expect(find.textContaining('发送至：'), findsOneWidget);
-        expect(find.textContaining('附带当前学期课表'), findsOneWidget);
-
-        await tester.enterText(find.byType(TextField).first, '高数作业一 10月20日交');
-        await tester.tap(find.text('开始分析预览'));
+        await tester.enterText(
+          find.byKey(const Key('ai_chat_input')),
+          '高数作业一 10月20日交',
+        );
+        await tester.tap(find.byKey(const Key('ai_chat_send_btn')));
         await tester.pumpAndSettle();
 
         // 弹出首次外发告知确认弹窗
@@ -830,16 +761,26 @@ void main() {
         expect(gateway.callCount, 0);
         expect(s.settings.hasAiDataConsentFor(s.settings.aiRouteMode), isFalse);
 
-        // 再次点击并同意授权：记录授权并成功进入预览页
-        await tester.tap(find.text('开始分析预览'));
+        // 再次点击并同意授权：记录授权并成功发出请求
+        await tester.tap(find.byKey(const Key('ai_chat_send_btn')));
         await tester.pumpAndSettle();
         expect(find.text('AI 数据外发告知与确认'), findsOneWidget);
         await tester.tap(find.text('知晓并授权发送'));
+        for (var i = 0; i < 30; i++) {
+          await tester.pump(const Duration(milliseconds: 40));
+          if (find.text('已收到高数作业一提醒。').evaluate().isNotEmpty &&
+              !s.chat.isStreaming) {
+            break;
+          }
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 30)),
+          );
+        }
         await tester.pumpAndSettle();
 
         expect(s.settings.hasAiDataConsentFor(s.settings.aiRouteMode), isTrue);
         expect(gateway.callCount, 1);
-        expect(find.text('作业一'), findsOneWidget);
+        expect(find.text('已收到高数作业一提醒。'), findsOneWidget);
       },
     );
   });

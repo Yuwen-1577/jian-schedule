@@ -1,11 +1,14 @@
 import 'dart:async';
-import 'dart:convert';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:provider/provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:simple_schedule/models/ai/ai_action_plan.dart';
+import 'package:simple_schedule/models/ai/ai_chat_models.dart';
+import 'package:simple_schedule/models/ai/ai_context_snapshot.dart';
 import 'package:simple_schedule/models/course.dart';
+import 'package:simple_schedule/models/time_slot.dart';
 import 'package:simple_schedule/models/workspace/workspace_models.dart';
 import 'package:simple_schedule/pages/workspace/note_editor_page.dart';
 import 'package:simple_schedule/pages/workspace/quiz_session_page.dart';
@@ -13,12 +16,12 @@ import 'package:simple_schedule/pages/workspace/task_event_sheet.dart';
 import 'package:simple_schedule/providers/schedule_provider.dart';
 import 'package:simple_schedule/providers/settings_provider.dart';
 import 'package:simple_schedule/providers/workspace_provider.dart';
+import 'package:simple_schedule/services/agent/ai_plan_builder.dart';
 import 'package:simple_schedule/services/database_schema.dart';
 import 'package:simple_schedule/services/database_service.dart';
-import 'package:simple_schedule/services/server_contracts.dart';
 import 'package:simple_schedule/theme/app_theme.dart';
 import 'package:simple_schedule/utils/constants.dart';
-import 'package:simple_schedule/widgets/ai_assistant_sheet.dart';
+import 'package:simple_schedule/widgets/ai_chat/ai_plan_preview_card.dart';
 import 'package:simple_schedule/widgets/course_card.dart';
 import 'package:simple_schedule/widgets/week_grid.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
@@ -57,22 +60,6 @@ class _SlowRecordWorkspaceProvider extends WorkspaceProvider {
     recordCalls++;
     await gate.future;
   }
-}
-
-class _StaticAiGateway implements AiGateway {
-  _StaticAiGateway(this._response);
-  final String _response;
-
-  @override
-  Future<String> complete({
-    required String systemPrompt,
-    required String userPrompt,
-    List<int>? imageBytes,
-    String? imageMimeType,
-    List<AiImagePayload>? extraImages,
-    AiCancelToken? cancelToken,
-    ValueChanged<String>? onDelta,
-  }) async => _response;
 }
 
 void main() {
@@ -508,30 +495,10 @@ void main() {
     );
 
     testWidgets(
-      'AiAssistantSheet deduplicates repeated show() calls and avoids preview footer overflow at 320dp + 1.4x font',
+      'AiPlanPreviewCard avoids preview footer overflow at 320dp + 1.4x font',
       (tester) async {
-        final setup = await tester.runAsync(() async {
-          SharedPreferences.setMockInitialValues({});
-          final ctx = await _openInMemoryDb();
-          final settings = SettingsProvider();
-          await settings.init();
-          final schedule = ScheduleProvider(db: ctx.db);
-          await schedule.loadData();
-          final workspace = WorkspaceProvider(db: ctx.db);
-          await workspace.syncSemester(schedule.activeSetId, force: true);
-          return (
-            raw: ctx.raw,
-            db: ctx.db,
-            settings: settings,
-            schedule: schedule,
-            workspace: workspace,
-          );
-        });
-        final s = setup!;
-        addTearDown(() async => tester.runAsync(s.raw.close));
-
-        final gateway = _StaticAiGateway(
-          jsonEncode({
+        final plan = AiPlanBuilder.buildFromDecodedJson(
+          decoded: {
             'workflowKind': 'notice_schedule_ddl',
             'summary': '识别 1 条任务',
             'taskEvents': [
@@ -542,66 +509,47 @@ void main() {
                 'dueAt': '2026-10-20 23:59',
               },
             ],
-          }),
+          },
+          workflowKind: AiWorkflowKind.noticeScheduleDdl,
+          context: AiContextSnapshot(
+            semesterId: defaultSetId,
+            semesterName: '2026秋',
+            semesterStart: DateTime(2026, 9, 7),
+            timeSlots: defaultTimeSlots,
+            subjects: const [],
+            courses: const [],
+            pendingTasks: const [],
+            now: DateTime(2026, 10, 1),
+          ),
         );
 
         tester.view.physicalSize = const Size(320, 680);
         tester.view.devicePixelRatio = 1.0;
         addTearDown(tester.view.reset);
 
-        late BuildContext hostContext;
         await tester.pumpWidget(
-          MultiProvider(
-            providers: [
-              ChangeNotifierProvider.value(value: s.settings),
-              ChangeNotifierProvider.value(value: s.schedule),
-              ChangeNotifierProvider.value(value: s.workspace),
-            ],
-            child: MaterialApp(
-              theme: buildLightTheme(s.settings.seedColor),
-              builder: (context, child) => MediaQuery(
-                data: MediaQuery.of(context).copyWith(
-                  textScaler: const TextScaler.linear(1.4),
-                ),
-                child: child!,
+          MaterialApp(
+            theme: buildLightTheme(intToColor(presetColors[0])),
+            builder: (context, child) => MediaQuery(
+              data: MediaQuery.of(context).copyWith(
+                textScaler: const TextScaler.linear(1.4),
               ),
-              home: Builder(
-                builder: (ctx) {
-                  hostContext = ctx;
-                  return const Scaffold(body: SizedBox.shrink());
-                },
+              child: child!,
+            ),
+            home: Scaffold(
+              body: SingleChildScrollView(
+                padding: const EdgeInsets.all(8),
+                child: AiPlanPreviewCard(
+                  plan: plan,
+                  commitStatus: AiChatCommitStatus.pending,
+                  onCommit: () {},
+                ),
               ),
             ),
           ),
         );
         await tester.pumpAndSettle();
 
-        // 第一次打开 AI 工作台
-        unawaited(
-          AiAssistantSheet.show(
-            hostContext,
-            initialPrompt: '第一段提示',
-            gatewayOverride: gateway,
-            dbOverride: s.db,
-          ),
-        );
-        await tester.pumpAndSettle();
-        expect(find.byType(AiAssistantSheet), findsOneWidget);
-
-        // 第二次重复调用 show()：绝不叠加第二个 Sheet，而是将文本合入当前工作台
-        await AiAssistantSheet.show(
-          hostContext,
-          initialPrompt: '追加分享文本',
-          gatewayOverride: gateway,
-          dbOverride: s.db,
-        );
-        await tester.pumpAndSettle();
-        expect(find.byType(AiAssistantSheet), findsOneWidget);
-        expect(find.textContaining('追加分享文本'), findsOneWidget);
-
-        // 进入预览阶段验证 320dp + 1.4x 字体下头部与底栏零溢出
-        await tester.tap(find.text('开始分析预览'));
-        await tester.pumpAndSettle();
         expect(find.textContaining('确认写入'), findsOneWidget);
         expect(tester.takeException(), isNull);
       },
