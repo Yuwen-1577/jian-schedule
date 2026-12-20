@@ -4,6 +4,7 @@ import 'package:intl/intl.dart';
 import 'package:provider/provider.dart';
 
 import '../../models/workspace/course_note.dart';
+import '../../models/workspace/sync_metadata.dart';
 import '../../providers/workspace_provider.dart';
 import '../../theme/app_theme.dart';
 import '../../theme/responsive.dart';
@@ -12,10 +13,11 @@ import '../../widgets/app_toast.dart';
 import '../../widgets/desktop_window_bar.dart';
 import 'ai_quiz_sheet.dart';
 
-/// 课程 Markdown 速记编辑器 2.0：
-/// - 复用全功能 `AiMarkdownBody`（支持 GFM 表格、斜体、链接、复选框、带复制按钮代码块）；
-/// - 内置 Markdown 快捷格式工具栏、4 套高频学生模板与实时字数/阅读时长统计；
-/// - 桌面端双栏实时预览 + `Ctrl+S`/`Esc`，移动端编辑/阅读一键切换。
+/// 课程 Markdown 速记页面（阅读优先 · Reader-First 2.1）：
+/// - 打开已有速记默认进入清爽的**沉浸阅读视图**（单栏杂志排版，不再左右重复显示两遍）；
+/// - 顶栏提供醒目的「编辑」按钮（桌面端支持 `Ctrl+E`）一键进入**专注单栏编辑模式**；
+/// - 新建速记直接进入编辑模式，内置 Markdown 快捷格式栏、4 套学生模板、实时字数统计；
+/// - 桌面端编辑模式下支持按需开启「分栏预览」（默认关闭，避免冗余干扰），`Ctrl+S` 保存。
 class NoteEditorPage extends StatefulWidget {
   const NoteEditorPage({
     super.key,
@@ -29,7 +31,7 @@ class NoteEditorPage extends StatefulWidget {
   final String subjectName;
   final CourseNote? existing;
 
-  /// 若提供 `onSave`，将在关闭编辑页前先落库，持久化失败时保留页面和草稿（P2-4.2）。
+  /// 若提供 `onSave`，将在保存/关闭前先落库，持久化失败时保留页面和草稿（P2-4.2）。
   final Future<void> Function(CourseNote note)? onSave;
 
   @override
@@ -44,20 +46,32 @@ class _NoteEditorPageState extends State<NoteEditorPage> {
     (id: 'lab', label: '实验报告', icon: Icons.science_outlined),
   ];
 
+  CourseNote? _persistedNote;
   late final TextEditingController _titleController;
   late final TextEditingController _bodyController;
   late final FocusNode _bodyFocus;
-  late final String _initialTitle;
-  late final String _initialBody;
-  late final bool _initialPinned;
+  late String _savedTitle;
+  late String _savedBody;
+  late bool _savedPinned;
   late bool _isPinned;
-  late bool _previewMode;
+
+  /// 新建笔记直接进入编辑模式；打开已有笔记默认进入沉浸阅读模式。
+  late bool _isEditing;
+
+  /// 桌面端编辑模式下的可选分栏实时预览（默认关闭，按需开启）。
+  bool _splitPreview = false;
+
+  /// 移动端编辑新建笔记时的临时预览开关。
+  bool _mobilePreviewInEdit = false;
+
   bool _allowPop = false;
   bool _saving = false;
+  bool _togglingPin = false;
 
   @override
   void initState() {
     super.initState();
+    _persistedNote = widget.existing;
     _titleController = TextEditingController(
       text: widget.existing?.title ?? '',
     );
@@ -66,18 +80,18 @@ class _NoteEditorPageState extends State<NoteEditorPage> {
     );
     _bodyFocus = FocusNode();
     _isPinned = widget.existing?.isPinned ?? false;
-    _initialTitle = _titleController.text;
-    _initialBody = _bodyController.text;
-    _initialPinned = _isPinned;
-    // 打开已有长笔记默认进清爽阅读模式，新建笔记直接进编辑模式
-    _previewMode =
-        widget.existing != null && widget.existing!.markdown.trim().isNotEmpty;
+    _savedTitle = _titleController.text;
+    _savedBody = _bodyController.text;
+    _savedPinned = _isPinned;
+    _isEditing = widget.existing == null;
   }
 
   bool get _isDirty =>
-      _titleController.text != _initialTitle ||
-      _bodyController.text != _initialBody ||
-      _isPinned != _initialPinned;
+      _titleController.text != _savedTitle ||
+      _bodyController.text != _savedBody ||
+      _isPinned != _savedPinned;
+
+  bool get _isExistingNote => _persistedNote != null;
 
   @override
   void dispose() {
@@ -85,6 +99,17 @@ class _NoteEditorPageState extends State<NoteEditorPage> {
     _bodyController.dispose();
     _bodyFocus.dispose();
     super.dispose();
+  }
+
+  void _enterEditMode() {
+    if (_isEditing) return;
+    setState(() {
+      _isEditing = true;
+      _mobilePreviewInEdit = false;
+    });
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _bodyFocus.requestFocus();
+    });
   }
 
   /// 在光标处包裹或插入 Markdown 片段并恢复合理选区。
@@ -214,50 +239,187 @@ class _NoteEditorPageState extends State<NoteEditorPage> {
     } else {
       _insertBlockSnippet('\n$content');
     }
-    if (_previewMode) {
-      _previewMode = false;
-    }
+    _isEditing = true;
+    _mobilePreviewInEdit = false;
     setState(() {});
   }
 
-  Future<void> _saveAndClose() async {
-    if (_saving) return;
+  CourseNote _buildDraftNote() {
     final title = _titleController.text.trim();
     final body = _bodyController.text.trimRight();
-    if (title.isEmpty && body.isEmpty) {
-      Navigator.of(context).pop();
-      return;
-    }
     final effectiveTitle = title.isNotEmpty
         ? title
         : body.split('\n').first.replaceAll(RegExp(r'^#+\s*'), '').trim();
-    final existing = widget.existing;
-    final note = existing != null
-        ? existing.copyWith(
-            title: effectiveTitle.isEmpty ? '无标题速记' : effectiveTitle,
-            markdown: body,
-            isPinned: _isPinned,
-          )
-        : CourseNote(
-            subjectId: widget.subjectId,
-            title: effectiveTitle.isEmpty ? '无标题速记' : effectiveTitle,
-            markdown: body,
-            isPinned: _isPinned,
-          );
+    final base = _persistedNote;
+    if (base != null) {
+      return base.copyWith(
+        title: effectiveTitle.isEmpty ? '无标题速记' : effectiveTitle,
+        markdown: body,
+        isPinned: _isPinned,
+        sync: SyncMetadata.now(ownerId: base.sync.ownerId),
+      );
+    }
+    return CourseNote(
+      subjectId: widget.subjectId,
+      title: effectiveTitle.isEmpty ? '无标题速记' : effectiveTitle,
+      markdown: body,
+      isPinned: _isPinned,
+    );
+  }
+
+  /// 保存速记：
+  /// - 若 `closeAfterSave` 为 true（新建笔记或离开前保存），保存后关闭页面并返回笔记；
+  /// - 若为已有笔记点击「保存」，保存成功后平滑回到沉浸阅读视图，方便继续浏览。
+  Future<bool> _save({required bool closeAfterSave}) async {
+    if (_saving) return false;
+    final title = _titleController.text.trim();
+    final body = _bodyController.text.trimRight();
+    if (title.isEmpty && body.isEmpty) {
+      if (closeAfterSave) {
+        _allowPop = true;
+        Navigator.of(context).pop();
+      } else {
+        AppToast.show(context, '请先输入标题或正文内容', isError: true);
+      }
+      return false;
+    }
+
+    final note = _buildDraftNote();
     if (widget.onSave != null) {
       setState(() => _saving = true);
       try {
         await widget.onSave!(note);
       } catch (e) {
-        if (!mounted) return;
+        if (!mounted) return false;
         setState(() => _saving = false);
         AppToast.show(context, '保存失败，草稿已保留：$e', isError: true);
+        return false;
+      }
+      if (!mounted) return false;
+    }
+
+    _persistedNote = note;
+    _titleController.text = note.title;
+    _bodyController.text = note.markdown;
+    _savedTitle = note.title;
+    _savedBody = note.markdown;
+    _savedPinned = note.isPinned;
+
+    if (closeAfterSave) {
+      setState(() {
+        _saving = false;
+        _allowPop = true;
+      });
+      Navigator.of(context).pop(note);
+      return true;
+    }
+
+    setState(() {
+      _saving = false;
+      _isEditing = false;
+      _splitPreview = false;
+      _mobilePreviewInEdit = false;
+    });
+    AppToast.show(context, '已保存修改');
+    return true;
+  }
+
+  /// 阅读模式下直接切换置顶状态并即时落库，无需进入编辑模式。
+  Future<void> _togglePinInReadMode() async {
+    if (_togglingPin || _saving) return;
+    final nextPinned = !_isPinned;
+    setState(() {
+      _isPinned = nextPinned;
+      _togglingPin = true;
+    });
+    final updated = _buildDraftNote();
+    if (widget.onSave != null) {
+      try {
+        await widget.onSave!(updated);
+      } catch (e) {
+        if (!mounted) return;
+        setState(() {
+          _isPinned = !nextPinned;
+          _togglingPin = false;
+        });
+        AppToast.show(context, '更新置顶状态失败：$e', isError: true);
         return;
       }
-      if (!mounted) return;
     }
-    _allowPop = true;
-    Navigator.of(context).pop(note);
+    if (!mounted) return;
+    setState(() {
+      _persistedNote = updated;
+      _savedPinned = nextPinned;
+      _togglingPin = false;
+    });
+    AppToast.show(context, nextPinned ? '已置顶到课程顶部' : '已取消置顶');
+  }
+
+  /// 退出编辑模式回到阅读视图（仅已有笔记）；若有未保存改动则确认。
+  Future<void> _cancelEditToReadMode() async {
+    if (!_isExistingNote) {
+      await _attemptClose();
+      return;
+    }
+    if (!_isDirty) {
+      setState(() {
+        _isEditing = false;
+        _splitPreview = false;
+        _mobilePreviewInEdit = false;
+      });
+      return;
+    }
+    final action = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('放弃本次编辑？'),
+        content: const Text('当前速记有尚未保存的修改。'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, 'cancel'),
+            child: const Text('继续编辑'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, 'discard'),
+            child: const Text('放弃修改'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, 'save'),
+            child: const Text('保存并返回阅读'),
+          ),
+        ],
+      ),
+    );
+    if (!mounted || action == null || action == 'cancel') return;
+    if (action == 'save') {
+      await _save(closeAfterSave: false);
+    } else if (action == 'discard') {
+      setState(() {
+        _titleController.text = _savedTitle;
+        _bodyController.text = _savedBody;
+        _isPinned = _savedPinned;
+        _isEditing = false;
+        _splitPreview = false;
+        _mobilePreviewInEdit = false;
+      });
+    }
+  }
+
+  Future<void> _copyMarkdown() async {
+    final title = _titleController.text.trim();
+    final body = _bodyController.text.trim();
+    final content = [
+      if (title.isNotEmpty) '# $title',
+      if (body.isNotEmpty) body,
+    ].join('\n\n');
+    if (content.isEmpty) {
+      AppToast.show(context, '当前速记为空', isError: true);
+      return;
+    }
+    await Clipboard.setData(ClipboardData(text: content));
+    if (mounted) {
+      AppToast.show(context, '已复制 Markdown 全文');
+    }
   }
 
   Future<void> _attemptClose() async {
@@ -293,7 +455,7 @@ class _NoteEditorPageState extends State<NoteEditorPage> {
     );
     if (!mounted || action == null || action == 'cancel') return;
     if (action == 'save') {
-      _saveAndClose();
+      await _save(closeAfterSave: true);
     } else if (action == 'discard') {
       setState(() => _allowPop = true);
       WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -443,20 +605,24 @@ class _NoteEditorPageState extends State<NoteEditorPage> {
     );
   }
 
-  Widget _buildStatsFooter(BuildContext context) {
-    final cs = Theme.of(context).colorScheme;
+  String _formatStatsText() {
     final body = _bodyController.text;
     final charCount = body.replaceAll(RegExp(r'\s+'), '').length;
     final lineCount = body.isEmpty ? 0 : body.split('\n').length;
     final readMin = charCount == 0 ? 0 : (charCount / 320).ceil();
+    return '$charCount 字 · $lineCount 行'
+        '${readMin > 0 ? ' · 约 $readMin 分钟阅读' : ''}';
+  }
+
+  Widget _buildStatsFooter(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
     return Padding(
       padding: const EdgeInsets.only(top: 6),
       child: Row(
         children: [
           Expanded(
             child: Text(
-              '$charCount 字 · $lineCount 行'
-              '${readMin > 0 ? ' · 约 $readMin 分钟阅读' : ''}',
+              _formatStatsText(),
               style: TextStyle(
                 fontSize: 11.5,
                 color: cs.onSurfaceVariant,
@@ -469,36 +635,205 @@ class _NoteEditorPageState extends State<NoteEditorPage> {
     );
   }
 
-  Widget _buildPreviewBody(BuildContext context) {
+  /// 沉浸阅读视图（用于查看已有笔记，以及按需预览）。
+  Widget _buildReadingView(
+    BuildContext context, {
+    bool showEmptyEditAction = true,
+    EdgeInsetsGeometry? padding,
+  }) {
     final cs = Theme.of(context).colorScheme;
     final ws = WorkspaceColors.of(context);
     final title = _titleController.text.trim();
     final markdown = _bodyController.text;
+    final updatedAt = _persistedNote?.sync.updatedAt.toLocal();
+
     if (title.isEmpty && markdown.trim().isEmpty) {
       return Center(
-        child: Text(
-          '空白速记，开始输入 Markdown 即可实时预览',
-          style: TextStyle(fontSize: 13.5, color: cs.onSurfaceVariant),
+        child: Padding(
+          padding: const EdgeInsets.all(Gap.xl),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(
+                Icons.description_outlined,
+                size: 40,
+                color: cs.onSurfaceVariant.withValues(alpha: 0.55),
+              ),
+              const SizedBox(height: Gap.sm),
+              Text(
+                showEmptyEditAction
+                    ? '这篇速记暂时没有内容'
+                    : '空白速记，开始输入 Markdown 即可实时预览',
+                style: TextStyle(fontSize: 13.5, color: cs.onSurfaceVariant),
+              ),
+              if (showEmptyEditAction && !_isEditing) ...[
+                const SizedBox(height: Gap.md),
+                FilledButton.tonalIcon(
+                  onPressed: _enterEditMode,
+                  icon: const Icon(Icons.edit_outlined, size: 16),
+                  label: const Text('开始编辑'),
+                ),
+              ],
+            ],
+          ),
         ),
       );
     }
+
+    final charCount = markdown.replaceAll(RegExp(r'\s+'), '').length;
+    final readMin = charCount == 0 ? 0 : (charCount / 320).ceil();
+
     return ListView(
+      padding: padding ?? EdgeInsets.zero,
       children: [
         if (title.isNotEmpty) ...[
           SelectableText(
             title,
-            style: const TextStyle(
-              fontSize: 23,
+            style: AppTypography.displayStyle(
+              fontSize: 26,
               fontWeight: FontWeight.w700,
               letterSpacing: -0.4,
+              height: 1.3,
+              color: cs.onSurface,
             ),
+          ),
+          const SizedBox(height: 10),
+          Wrap(
+            spacing: 10,
+            runSpacing: 6,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              if (_isPinned)
+                Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 8,
+                    vertical: 2,
+                  ),
+                  decoration: BoxDecoration(
+                    color: cs.primary.withValues(alpha: 0.12),
+                    borderRadius: BorderRadius.circular(5),
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(Icons.push_pin, size: 11.5, color: cs.primary),
+                      const SizedBox(width: 4),
+                      Text(
+                        '已置顶',
+                        style: TextStyle(
+                          fontSize: 11.5,
+                          fontWeight: FontWeight.w600,
+                          color: cs.primary,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              if (updatedAt != null)
+                Text(
+                  '更新于 ${DateFormat('M月d日 HH:mm').format(updatedAt)}',
+                  style: TextStyle(
+                    fontSize: 12,
+                    color: cs.onSurfaceVariant,
+                    fontFeatures: tabularFigureFeatures,
+                  ),
+                ),
+              if (charCount > 0)
+                Text(
+                  '$charCount 字 · 约 $readMin 分钟阅读',
+                  style: TextStyle(
+                    fontSize: 12,
+                    color: cs.onSurfaceVariant,
+                    fontFeatures: tabularFigureFeatures,
+                  ),
+                ),
+            ],
           ),
           const SizedBox(height: Gap.md),
           Divider(color: ws.subtleBorder),
           const SizedBox(height: Gap.lg),
         ],
         if (markdown.trim().isNotEmpty)
-          AiMarkdownBody(markdown: markdown, fontSize: 15),
+          AiMarkdownBody(markdown: markdown, fontSize: 15.5)
+        else if (showEmptyEditAction && !_isEditing)
+          Padding(
+            padding: const EdgeInsets.only(top: Gap.lg),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  '这篇速记还没有正文内容。',
+                  style: TextStyle(fontSize: 14, color: cs.onSurfaceVariant),
+                ),
+                const SizedBox(height: Gap.md),
+                FilledButton.tonalIcon(
+                  onPressed: _enterEditMode,
+                  icon: const Icon(Icons.edit_outlined, size: 16),
+                  label: const Text('开始补充正文'),
+                ),
+              ],
+            ),
+          ),
+      ],
+    );
+  }
+
+  /// 专注单栏编辑列（桌面/移动复用，排版克制清爽）。
+  Widget _buildEditorColumn(
+    BuildContext context, {
+    required double titleFontSize,
+    required double bodyFontSize,
+  }) {
+    final ws = WorkspaceColors.of(context);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        TextField(
+          controller: _titleController,
+          onChanged: (_) => setState(() {}),
+          style: TextStyle(
+            fontSize: titleFontSize,
+            fontWeight: FontWeight.w700,
+            letterSpacing: -0.3,
+          ),
+          decoration: const InputDecoration(
+            hintText: '标题（例如：第 3 章重点 / 期末提纲）',
+            border: InputBorder.none,
+            enabledBorder: InputBorder.none,
+            focusedBorder: InputBorder.none,
+            filled: false,
+            contentPadding: EdgeInsets.zero,
+          ),
+        ),
+        const SizedBox(height: 8),
+        _buildMarkdownToolbar(context),
+        const SizedBox(height: Gap.sm),
+        Expanded(
+          child: TextField(
+            controller: _bodyController,
+            focusNode: _bodyFocus,
+            onChanged: (_) => setState(() {}),
+            maxLines: null,
+            expands: true,
+            textAlignVertical: TextAlignVertical.top,
+            style: TextStyle(fontSize: bodyFontSize, height: 1.72),
+            decoration: const InputDecoration(
+              hintText:
+                  '支持完整 Markdown 语法：\n'
+                  '# 一级标题 / ## 二级标题 / 表格 | A | B |\n'
+                  '- 要点列表 / 1. 有序列表 / - [ ] 待办\n'
+                  '> 引用重点 / **加粗** / *斜体* / `行内代码`\n'
+                  '点击上方「模板」可一键套用课堂速记、复习提纲或错题复盘…',
+              border: InputBorder.none,
+              enabledBorder: InputBorder.none,
+              focusedBorder: InputBorder.none,
+              filled: false,
+              contentPadding: EdgeInsets.zero,
+            ),
+          ),
+        ),
+        Divider(color: ws.subtleBorder),
+        _buildStatsFooter(context),
       ],
     );
   }
@@ -508,9 +843,16 @@ class _NoteEditorPageState extends State<NoteEditorPage> {
     final cs = Theme.of(context).colorScheme;
     final ws = WorkspaceColors.of(context);
     final desktop = isDesktopSize(MediaQuery.sizeOf(context));
+    final switchDuration = AppMotion.duration(
+      context,
+      AppMotion.defaultEffectsDuration,
+    );
 
-    // Windows 横屏：左右实时分栏（左源码+格式工具栏 / 右全功能 AiMarkdownBody 预览 + Ctrl+S / Esc）
     if (desktop) {
+      final modeLabel = !_isEditing
+          ? '速记阅读'
+          : (_isExistingNote ? '编辑速记' : '新建速记');
+
       return PopScope(
         canPop: _allowPop || !_isDirty,
         onPopInvokedWithResult: (didPop, result) {
@@ -518,9 +860,19 @@ class _NoteEditorPageState extends State<NoteEditorPage> {
         },
         child: CallbackShortcuts(
           bindings: {
-            const SingleActivator(LogicalKeyboardKey.keyS, control: true):
-                _saveAndClose,
-            const SingleActivator(LogicalKeyboardKey.escape): _attemptClose,
+            if (_isEditing)
+              const SingleActivator(LogicalKeyboardKey.keyS, control: true):
+                  () => _save(closeAfterSave: !_isExistingNote),
+            if (!_isEditing)
+              const SingleActivator(LogicalKeyboardKey.keyE, control: true):
+                  _enterEditMode,
+            const SingleActivator(LogicalKeyboardKey.escape): () {
+              if (_isEditing && _isExistingNote) {
+                _cancelEditToReadMode();
+              } else {
+                _attemptClose();
+              }
+            },
           },
           child: Scaffold(
             body: Column(
@@ -539,14 +891,14 @@ class _NoteEditorPageState extends State<NoteEditorPage> {
                         style: TextStyle(color: cs.onSurfaceVariant),
                       ),
                     ),
-                    const Text(
-                      'Markdown 速记工作台',
-                      style: TextStyle(
+                    Text(
+                      modeLabel,
+                      style: const TextStyle(
                         fontSize: 13.5,
                         fontWeight: FontWeight.w600,
                       ),
                     ),
-                    if (_isDirty) ...[
+                    if (_isEditing && _isDirty) ...[
                       const SizedBox(width: 8),
                       Container(
                         padding: const EdgeInsets.symmetric(
@@ -583,112 +935,204 @@ class _NoteEditorPageState extends State<NoteEditorPage> {
                     ],
                   ],
                   trailing: [
-                    SizedBox(
-                      height: 28,
-                      child: OutlinedButton.icon(
-                        onPressed: _openAiQuizFromDraft,
-                        icon: Icon(
-                          Icons.auto_awesome,
-                          size: 14,
-                          color: cs.primary,
+                    if (!_isEditing) ...[
+                      SizedBox(
+                        height: 28,
+                        child: OutlinedButton.icon(
+                          onPressed: _openAiQuizFromDraft,
+                          icon: Icon(
+                            Icons.auto_awesome,
+                            size: 14,
+                            color: cs.primary,
+                          ),
+                          label: const Text('AI 出题'),
                         ),
-                        label: const Text('AI 出题'),
                       ),
-                    ),
-                    const SizedBox(width: Gap.xs),
-                    IconButton(
-                      tooltip: _isPinned ? '取消置顶' : '置顶到课程顶部',
-                      visualDensity: VisualDensity.compact,
-                      iconSize: 18,
-                      icon: Icon(
-                        _isPinned ? Icons.push_pin : Icons.push_pin_outlined,
-                        color: _isPinned ? cs.primary : cs.onSurfaceVariant,
+                      const SizedBox(width: Gap.xs),
+                      IconButton(
+                        tooltip: '复制 Markdown 全文',
+                        visualDensity: VisualDensity.compact,
+                        iconSize: 17,
+                        icon: Icon(
+                          Icons.copy_outlined,
+                          color: cs.onSurfaceVariant,
+                        ),
+                        onPressed: _copyMarkdown,
                       ),
-                      onPressed: () => setState(() => _isPinned = !_isPinned),
-                    ),
-                    const SizedBox(width: Gap.xs),
-                    SizedBox(
-                      height: 28,
-                      child: FilledButton(
-                        onPressed: _saving ? null : _saveAndClose,
-                        child: Text(_saving ? '保存中…' : '保存 (Ctrl+S)'),
+                      IconButton(
+                        tooltip: _isPinned ? '取消置顶' : '置顶到课程顶部',
+                        visualDensity: VisualDensity.compact,
+                        iconSize: 18,
+                        icon: Icon(
+                          _isPinned ? Icons.push_pin : Icons.push_pin_outlined,
+                          color: _isPinned ? cs.primary : cs.onSurfaceVariant,
+                        ),
+                        onPressed: _togglingPin ? null : _togglePinInReadMode,
                       ),
-                    ),
-                  ],
-                ),
-                Expanded(
-                  child: Row(
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: [
-                      // 左栏：标题 + 格式工具栏 + 源码编辑 + 字数统计
-                      Expanded(
-                        child: Padding(
-                          padding: const EdgeInsets.fromLTRB(28, 20, 24, 16),
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.stretch,
-                            children: [
-                              TextField(
-                                controller: _titleController,
-                                onChanged: (_) => setState(() {}),
-                                style: const TextStyle(
-                                  fontSize: 20,
-                                  fontWeight: FontWeight.w700,
-                                  letterSpacing: -0.3,
-                                ),
-                                decoration: const InputDecoration(
-                                  hintText: '标题（例如：第 3 章重点 / 期末提纲）',
-                                  border: InputBorder.none,
-                                  enabledBorder: InputBorder.none,
-                                  focusedBorder: InputBorder.none,
-                                  filled: false,
-                                  contentPadding: EdgeInsets.zero,
-                                ),
-                              ),
-                              const SizedBox(height: 8),
-                              _buildMarkdownToolbar(context),
-                              const SizedBox(height: Gap.sm),
-                              Expanded(
-                                child: TextField(
-                                  controller: _bodyController,
-                                  focusNode: _bodyFocus,
-                                  onChanged: (_) => setState(() {}),
-                                  maxLines: null,
-                                  expands: true,
-                                  textAlignVertical: TextAlignVertical.top,
-                                  style: const TextStyle(
-                                    fontSize: 14,
-                                    height: 1.7,
+                      const SizedBox(width: Gap.xs),
+                      SizedBox(
+                        height: 28,
+                        child: FilledButton.icon(
+                          onPressed: _enterEditMode,
+                          icon: const Icon(Icons.edit_outlined, size: 14),
+                          label: const Text('编辑 (Ctrl+E)'),
+                        ),
+                      ),
+                    ] else ...[
+                      SizedBox(
+                        height: 28,
+                        child: OutlinedButton.icon(
+                          onPressed: () =>
+                              setState(() => _splitPreview = !_splitPreview),
+                          style: _splitPreview
+                              ? OutlinedButton.styleFrom(
+                                  backgroundColor: cs.primary.withValues(
+                                    alpha: 0.10,
                                   ),
-                                  decoration: const InputDecoration(
-                                    hintText:
-                                        '支持完整 Markdown 语法：\n'
-                                        '# 一级标题 / ## 二级标题 / 表格 | A | B |\n'
-                                        '- 要点列表 / 1. 有序列表 / - [ ] 待办\n'
-                                        '> 引用重点 / **加粗** / *斜体* / `行内代码`',
-                                    border: InputBorder.none,
-                                    enabledBorder: InputBorder.none,
-                                    focusedBorder: InputBorder.none,
-                                    filled: false,
-                                    contentPadding: EdgeInsets.zero,
+                                  side: BorderSide(
+                                    color: cs.primary.withValues(alpha: 0.45),
                                   ),
-                                ),
-                              ),
-                              Divider(color: ws.subtleBorder),
-                              _buildStatsFooter(context),
-                            ],
+                                  foregroundColor: cs.primary,
+                                )
+                              : null,
+                          icon: Icon(
+                            _splitPreview
+                                ? Icons.view_sidebar
+                                : Icons.view_sidebar_outlined,
+                            size: 14,
+                          ),
+                          label: Text(_splitPreview ? '关闭分栏' : '分栏预览'),
+                        ),
+                      ),
+                      const SizedBox(width: Gap.xs),
+                      SizedBox(
+                        height: 28,
+                        child: OutlinedButton.icon(
+                          onPressed: _openAiQuizFromDraft,
+                          icon: Icon(
+                            Icons.auto_awesome,
+                            size: 14,
+                            color: cs.primary,
+                          ),
+                          label: const Text('AI 出题'),
+                        ),
+                      ),
+                      const SizedBox(width: Gap.xs),
+                      IconButton(
+                        tooltip: _isPinned ? '取消置顶' : '置顶到课程顶部',
+                        visualDensity: VisualDensity.compact,
+                        iconSize: 18,
+                        icon: Icon(
+                          _isPinned ? Icons.push_pin : Icons.push_pin_outlined,
+                          color: _isPinned ? cs.primary : cs.onSurfaceVariant,
+                        ),
+                        onPressed: () => setState(() => _isPinned = !_isPinned),
+                      ),
+                      if (_isExistingNote) ...[
+                        const SizedBox(width: Gap.xs),
+                        SizedBox(
+                          height: 28,
+                          child: TextButton(
+                            onPressed: _saving ? null : _cancelEditToReadMode,
+                            child: const Text('取消'),
                           ),
                         ),
-                      ),
-                      VerticalDivider(width: 1, color: ws.subtleBorder),
-                      // 右栏：全功能 AiMarkdownBody 实时渲染预览
-                      Expanded(
-                        child: Container(
-                          color: ws.cardBg,
-                          padding: const EdgeInsets.fromLTRB(28, 22, 28, 24),
-                          child: _buildPreviewBody(context),
+                      ],
+                      const SizedBox(width: Gap.xs),
+                      SizedBox(
+                        height: 28,
+                        child: FilledButton(
+                          onPressed: _saving
+                              ? null
+                              : () => _save(closeAfterSave: !_isExistingNote),
+                          child: Text(_saving ? '保存中…' : '保存 (Ctrl+S)'),
                         ),
                       ),
                     ],
+                  ],
+                ),
+                Expanded(
+                  child: AnimatedSwitcher(
+                    duration: switchDuration,
+                    child: !_isEditing
+                        ? KeyedSubtree(
+                            key: const ValueKey('desktop-read'),
+                            child: Container(
+                              color: cs.surface,
+                              child: ReadableWidth(
+                                maxWidth: 800,
+                                child: _buildReadingView(
+                                  context,
+                                  padding: const EdgeInsets.fromLTRB(
+                                    36,
+                                    28,
+                                    36,
+                                    48,
+                                  ),
+                                ),
+                              ),
+                            ),
+                          )
+                        : _splitPreview
+                        ? KeyedSubtree(
+                            key: const ValueKey('desktop-split'),
+                            child: Row(
+                              crossAxisAlignment: CrossAxisAlignment.stretch,
+                              children: [
+                                Expanded(
+                                  child: Padding(
+                                    padding: const EdgeInsets.fromLTRB(
+                                      28,
+                                      20,
+                                      24,
+                                      16,
+                                    ),
+                                    child: _buildEditorColumn(
+                                      context,
+                                      titleFontSize: 20,
+                                      bodyFontSize: 14.5,
+                                    ),
+                                  ),
+                                ),
+                                VerticalDivider(
+                                  width: 1,
+                                  color: ws.subtleBorder,
+                                ),
+                                Expanded(
+                                  child: Container(
+                                    color: ws.cardBg,
+                                    padding: const EdgeInsets.fromLTRB(
+                                      28,
+                                      22,
+                                      28,
+                                      24,
+                                    ),
+                                    child: _buildReadingView(
+                                      context,
+                                      showEmptyEditAction: false,
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          )
+                        : KeyedSubtree(
+                            key: const ValueKey('desktop-focus-edit'),
+                            child: ReadableWidth(
+                              maxWidth: 800,
+                              padding: const EdgeInsets.fromLTRB(
+                                36,
+                                24,
+                                36,
+                                18,
+                              ),
+                              child: _buildEditorColumn(
+                                context,
+                                titleFontSize: 23,
+                                bodyFontSize: 15,
+                              ),
+                            ),
+                          ),
                   ),
                 ),
               ],
@@ -697,6 +1141,13 @@ class _NoteEditorPageState extends State<NoteEditorPage> {
         ),
       );
     }
+
+    // 移动端：已有笔记默认沉浸阅读，点「编辑」进单栏编辑；新建笔记直接进编辑。
+    final mobileTitle = !_isEditing
+        ? '速记阅读'
+        : (_mobilePreviewInEdit
+              ? '预览速记'
+              : (_isExistingNote ? '编辑速记' : '新建速记'));
 
     return PopScope(
       canPop: _allowPop || !_isDirty,
@@ -718,7 +1169,7 @@ class _NoteEditorPageState extends State<NoteEditorPage> {
                 style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant),
               ),
               Text(
-                _previewMode ? '阅读速记' : '编辑速记',
+                mobileTitle,
                 style: const TextStyle(
                   fontSize: 16,
                   fontWeight: FontWeight.w600,
@@ -727,88 +1178,73 @@ class _NoteEditorPageState extends State<NoteEditorPage> {
             ],
           ),
           actions: [
-            IconButton(
-              tooltip: '用当前速记 AI 出题',
-              icon: Icon(Icons.auto_awesome_outlined, color: cs.primary),
-              onPressed: _openAiQuizFromDraft,
-            ),
-            IconButton(
-              tooltip: _isPinned ? '取消置顶' : '置顶到课程顶部',
-              icon: Icon(
-                _isPinned ? Icons.push_pin : Icons.push_pin_outlined,
-                color: _isPinned ? cs.primary : cs.onSurfaceVariant,
+            if (!_isEditing) ...[
+              IconButton(
+                tooltip: '用当前速记 AI 出题',
+                icon: Icon(Icons.auto_awesome_outlined, color: cs.primary),
+                onPressed: _openAiQuizFromDraft,
               ),
-              onPressed: () => setState(() => _isPinned = !_isPinned),
-            ),
-            IconButton(
-              tooltip: _previewMode ? '切换到编辑' : '切换到 Markdown 预览',
-              icon: Icon(
-                _previewMode ? Icons.edit_outlined : Icons.visibility_outlined,
+              IconButton(
+                tooltip: _isPinned ? '取消置顶' : '置顶到课程顶部',
+                icon: Icon(
+                  _isPinned ? Icons.push_pin : Icons.push_pin_outlined,
+                  color: _isPinned ? cs.primary : cs.onSurfaceVariant,
+                ),
+                onPressed: _togglingPin ? null : _togglePinInReadMode,
               ),
-              onPressed: () => setState(() => _previewMode = !_previewMode),
-            ),
-            Padding(
-              padding: const EdgeInsets.only(right: Gap.md),
-              child: FilledButton(
-                onPressed: _saving ? null : _saveAndClose,
-                child: Text(_saving ? '保存中…' : '保存'),
+              Padding(
+                padding: const EdgeInsets.only(right: Gap.md),
+                child: FilledButton.tonalIcon(
+                  onPressed: _enterEditMode,
+                  icon: const Icon(Icons.edit_outlined, size: 16),
+                  label: const Text('编辑'),
+                ),
               ),
-            ),
+            ] else ...[
+              IconButton(
+                tooltip: _mobilePreviewInEdit ? '返回编辑' : '预览效果',
+                icon: Icon(
+                  _mobilePreviewInEdit
+                      ? Icons.edit_outlined
+                      : Icons.visibility_outlined,
+                ),
+                onPressed: () => setState(
+                  () => _mobilePreviewInEdit = !_mobilePreviewInEdit,
+                ),
+              ),
+              IconButton(
+                tooltip: _isPinned ? '取消置顶' : '置顶到课程顶部',
+                icon: Icon(
+                  _isPinned ? Icons.push_pin : Icons.push_pin_outlined,
+                  color: _isPinned ? cs.primary : cs.onSurfaceVariant,
+                ),
+                onPressed: () => setState(() => _isPinned = !_isPinned),
+              ),
+              Padding(
+                padding: const EdgeInsets.only(right: Gap.md),
+                child: FilledButton(
+                  onPressed: _saving
+                      ? null
+                      : () => _save(closeAfterSave: !_isExistingNote),
+                  child: Text(_saving ? '保存中…' : '保存'),
+                ),
+              ),
+            ],
           ],
         ),
         body: SafeArea(
           child: ReadableWidth(
             maxWidth: 760,
             padding: const EdgeInsets.fromLTRB(Gap.lg, Gap.md, Gap.lg, Gap.lg),
-            child: _previewMode
-                ? _buildPreviewBody(context)
-                : Column(
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: [
-                      TextField(
-                        controller: _titleController,
-                        onChanged: (_) => setState(() {}),
-                        style: const TextStyle(
-                          fontSize: 21,
-                          fontWeight: FontWeight.w700,
-                          letterSpacing: -0.3,
-                        ),
-                        decoration: const InputDecoration(
-                          hintText: '标题（例如：第 3 章重点 / 期末提纲）',
-                          border: InputBorder.none,
-                          enabledBorder: InputBorder.none,
-                          focusedBorder: InputBorder.none,
-                          filled: false,
-                          contentPadding: EdgeInsets.zero,
-                        ),
-                      ),
-                      const SizedBox(height: 8),
-                      _buildMarkdownToolbar(context),
-                      const SizedBox(height: Gap.sm),
-                      Expanded(
-                        child: TextField(
-                          controller: _bodyController,
-                          focusNode: _bodyFocus,
-                          onChanged: (_) => setState(() {}),
-                          maxLines: null,
-                          expands: true,
-                          textAlignVertical: TextAlignVertical.top,
-                          style: const TextStyle(fontSize: 15, height: 1.7),
-                          decoration: const InputDecoration(
-                            hintText:
-                                '支持完整 Markdown（# 标题、表格、- [ ] 待办、> 引用、``` 代码块、**加粗**）\n'
-                                '点击上方「模板」可一键套用课堂速记、复习提纲或错题复盘…',
-                            border: InputBorder.none,
-                            enabledBorder: InputBorder.none,
-                            focusedBorder: InputBorder.none,
-                            filled: false,
-                            contentPadding: EdgeInsets.zero,
-                          ),
-                        ),
-                      ),
-                      Divider(color: ws.subtleBorder),
-                      _buildStatsFooter(context),
-                    ],
+            child: (!_isEditing || _mobilePreviewInEdit)
+                ? _buildReadingView(
+                    context,
+                    showEmptyEditAction: !_isEditing,
+                  )
+                : _buildEditorColumn(
+                    context,
+                    titleFontSize: 21,
+                    bodyFontSize: 15,
                   ),
           ),
         ),

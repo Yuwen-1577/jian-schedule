@@ -395,5 +395,74 @@ void main() {
       expect(find.textContaining('分钟阅读'), findsOneWidget);
       expect(tester.takeException(), isNull);
     });
+
+    testWidgets(
+      'NoteEditorPage desktop opens existing note in Reading Mode, enters Focus Edit on demand, and returns to Reading Mode on save',
+      (tester) async {
+        tester.view.physicalSize = const Size(1280, 800);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(() {
+          tester.view.resetPhysicalSize();
+          tester.view.resetDevicePixelRatio();
+        });
+
+        CourseNote? savedNote;
+        final existing = CourseNote(
+          id: 'note-read-first-1',
+          subjectId: 'sub-history',
+          title: '重大历史转折会议与时间线速记',
+          markdown: '# 纲要高频转折会议速查\n\n- **1935.1 遵义会议**：生死攸关的转折点。',
+        );
+
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: buildDarkTheme(defaultTerracottaSeed),
+            home: NoteEditorPage(
+              subjectId: 'sub-history',
+              subjectName: '中国近现代史纲要',
+              existing: existing,
+              onSave: (note) async {
+                savedNote = note;
+              },
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        // 1. Existing note opens directly in Reading Mode (single rendered view, 0 TextFields).
+        expect(find.text('速记阅读'), findsOneWidget);
+        expect(find.text('重大历史转折会议与时间线速记'), findsOneWidget);
+        expect(find.text('编辑 (Ctrl+E)'), findsOneWidget);
+        expect(find.byType(TextField), findsNothing);
+
+        // 2. Clicking '编辑 (Ctrl+E)' enters single-column Focus Edit (no duplicate side-by-side preview by default).
+        await tester.tap(find.text('编辑 (Ctrl+E)'));
+        await tester.pumpAndSettle();
+        expect(find.text('编辑速记'), findsOneWidget);
+        expect(find.text('分栏预览'), findsOneWidget);
+        expect(find.byType(TextField), findsNWidgets(2));
+
+        // 3. Edit markdown and save -> persists and returns smoothly to Reading Mode with updated text.
+        await tester.enterText(
+          find.byType(TextField).at(1),
+          '# 纲要高频转折会议速查\n\n- **1978.12 十一届三中全会**：开启改革开放。',
+        );
+        await tester.pumpAndSettle();
+        expect(find.text('未保存'), findsOneWidget);
+
+        await tester.tap(find.text('保存 (Ctrl+S)'));
+        await tester.pumpAndSettle();
+
+        expect(savedNote, isNotNull);
+        expect(savedNote!.markdown, contains('十一届三中全会'));
+        expect(find.text('速记阅读'), findsOneWidget);
+        expect(find.byType(TextField), findsNothing);
+        expect(find.textContaining('十一届三中全会'), findsOneWidget);
+
+        // Drain toast auto-dismiss timer cleanly.
+        await tester.pump(const Duration(seconds: 4));
+        await tester.pump(const Duration(milliseconds: 300));
+      },
+    );
   });
 }

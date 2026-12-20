@@ -285,7 +285,10 @@ void main() {
         await tester.sendKeyEvent(LogicalKeyboardKey.enter);
         await tester.pumpAndSettle();
 
-        expect(find.text('Markdown 速记工作台'), findsOneWidget);
+        // 打开已有速记默认进入清爽沉浸阅读模式，不重复显示左右两栏编辑框
+        expect(find.text('速记阅读'), findsOneWidget);
+        expect(find.text('编辑 (Ctrl+E)'), findsOneWidget);
+        expect(find.byType(TextField), findsNothing);
       } finally {
         tester.view.resetPhysicalSize();
         ws.dispose();
