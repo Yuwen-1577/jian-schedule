@@ -877,113 +877,117 @@ class _SchedulePageState extends State<SchedulePage> {
                   ],
                 ),
                 const SizedBox(height: 12),
-                GridView.builder(
-                  shrinkWrap: true,
-                  physics: const NeverScrollableScrollPhysics(),
-                  gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-                    crossAxisCount: 5,
-                    mainAxisSpacing: 8,
-                    crossAxisSpacing: 8,
-                    childAspectRatio: 1.05,
-                  ),
-                  itemCount: maxWeekCount,
-                  itemBuilder: (_, idx) {
-                    final week = idx + 1;
-                    final selected = week == viewedWeek;
-                    final isActual = week == actualTeachingWeek;
-                    var courseCount = 0;
-                    for (final c in provider.courses) {
-                      if (c.isActiveInWeek(week)) courseCount++;
-                    }
-                    final dotCount = courseCount == 0
-                        ? 0
-                        : (courseCount <= 4 ? 1 : (courseCount <= 9 ? 2 : 3));
-                    return Semantics(
-                      button: true,
-                      selected: selected,
-                      label:
-                          '第$week周，共$courseCount节课${isActual ? '，当前教学周' : ''}',
-                      child: Material(
-                        color: selected
-                            ? cs.primary
-                            : (isActual
-                                  ? cs.primary.withValues(alpha: 0.10)
-                                  : wsColors.cardBg),
-                        borderRadius: BorderRadius.circular(8),
-                        child: InkWell(
+                Flexible(
+                  child: GridView.builder(
+                    shrinkWrap: true,
+                    gridDelegate:
+                        const SliverGridDelegateWithFixedCrossAxisCount(
+                          crossAxisCount: 5,
+                          mainAxisSpacing: 8,
+                          crossAxisSpacing: 8,
+                          childAspectRatio: 1.05,
+                        ),
+                    itemCount: maxWeekCount,
+                    itemBuilder: (_, idx) {
+                      final week = idx + 1;
+                      final selected = week == viewedWeek;
+                      final isActual = week == actualTeachingWeek;
+                      var courseCount = 0;
+                      for (final c in provider.courses) {
+                        if (c.isActiveInWeek(week)) courseCount++;
+                      }
+                      final dotCount = courseCount == 0
+                          ? 0
+                          : (courseCount <= 4
+                                ? 1
+                                : (courseCount <= 9 ? 2 : 3));
+                      return Semantics(
+                        button: true,
+                        selected: selected,
+                        label:
+                            '第$week周，共$courseCount节课${isActual ? '，当前教学周' : ''}',
+                        child: Material(
+                          color: selected
+                              ? cs.primary
+                              : (isActual
+                                    ? cs.primary.withValues(alpha: 0.10)
+                                    : wsColors.cardBg),
                           borderRadius: BorderRadius.circular(8),
-                          onTap: () {
-                            Navigator.pop(ctx);
-                            _goToWeek(provider, week);
-                          },
-                          child: Container(
-                            decoration: BoxDecoration(
-                              borderRadius: BorderRadius.circular(8),
-                              border: Border.all(
-                                color: selected
-                                    ? cs.primary
-                                    : (isActual
-                                          ? cs.primary.withValues(alpha: 0.45)
-                                          : wsColors.subtleBorder),
-                                width: isActual || selected ? 1.2 : 0.75,
+                          child: InkWell(
+                            borderRadius: BorderRadius.circular(8),
+                            onTap: () {
+                              Navigator.pop(ctx);
+                              _goToWeek(provider, week);
+                            },
+                            child: Container(
+                              decoration: BoxDecoration(
+                                borderRadius: BorderRadius.circular(8),
+                                border: Border.all(
+                                  color: selected
+                                      ? cs.primary
+                                      : (isActual
+                                            ? cs.primary.withValues(alpha: 0.45)
+                                            : wsColors.subtleBorder),
+                                  width: isActual || selected ? 1.2 : 0.75,
+                                ),
                               ),
-                            ),
-                            child: Column(
-                              mainAxisAlignment: MainAxisAlignment.center,
-                              children: [
-                                Text(
-                                  '$week',
-                                  style: TextStyle(
-                                    fontSize: 14,
-                                    fontWeight: FontWeight.w700,
-                                    color: selected
-                                        ? cs.onPrimary
-                                        : (isActual
-                                              ? cs.primary
-                                              : cs.onSurface),
-                                    fontFeatures: tabularFigureFeatures,
+                              child: Column(
+                                mainAxisAlignment: MainAxisAlignment.center,
+                                children: [
+                                  Text(
+                                    '$week',
+                                    style: TextStyle(
+                                      fontSize: 14,
+                                      fontWeight: FontWeight.w700,
+                                      color: selected
+                                          ? cs.onPrimary
+                                          : (isActual
+                                                ? cs.primary
+                                                : cs.onSurface),
+                                      fontFeatures: tabularFigureFeatures,
+                                    ),
                                   ),
-                                ),
-                                const SizedBox(height: 3),
-                                Row(
-                                  mainAxisAlignment: MainAxisAlignment.center,
-                                  children: [
-                                    if (dotCount == 0)
-                                      Text(
-                                        '空',
-                                        style: TextStyle(
-                                          fontSize: 9.5,
-                                          color: selected
-                                              ? cs.onPrimary.withValues(
-                                                  alpha: 0.8,
-                                                )
-                                              : cs.onSurfaceVariant,
-                                        ),
-                                      )
-                                    else
-                                      for (int d = 0; d < dotCount; d++)
-                                        Container(
-                                          width: 4,
-                                          height: 4,
-                                          margin: const EdgeInsets.symmetric(
-                                            horizontal: 1.5,
-                                          ),
-                                          decoration: BoxDecoration(
+                                  const SizedBox(height: 3),
+                                  Row(
+                                    mainAxisAlignment: MainAxisAlignment.center,
+                                    children: [
+                                      if (dotCount == 0)
+                                        Text(
+                                          '空',
+                                          style: TextStyle(
+                                            fontSize: 9.5,
                                             color: selected
-                                                ? cs.onPrimary
-                                                : cs.primary,
-                                            shape: BoxShape.circle,
+                                                ? cs.onPrimary.withValues(
+                                                    alpha: 0.8,
+                                                  )
+                                                : cs.onSurfaceVariant,
                                           ),
-                                        ),
-                                  ],
-                                ),
-                              ],
+                                        )
+                                      else
+                                        for (int d = 0; d < dotCount; d++)
+                                          Container(
+                                            width: 4,
+                                            height: 4,
+                                            margin: const EdgeInsets.symmetric(
+                                              horizontal: 1.5,
+                                            ),
+                                            decoration: BoxDecoration(
+                                              color: selected
+                                                  ? cs.onPrimary
+                                                  : cs.primary,
+                                              shape: BoxShape.circle,
+                                            ),
+                                          ),
+                                    ],
+                                  ),
+                                ],
+                              ),
                             ),
                           ),
                         ),
-                      ),
-                    );
-                  },
+                      );
+                    },
+                  ),
                 ),
               ],
             ),

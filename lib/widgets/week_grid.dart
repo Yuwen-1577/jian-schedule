@@ -179,7 +179,8 @@ class _WeekGridState extends State<WeekGrid> with WidgetsBindingObserver {
                       ],
                     ),
                   ),
-                  if (!hasVisibleCourses)
+                  if (!hasVisibleCourses &&
+                      (constraints.maxHeight - dayHeaderHeight) >= 110)
                     Positioned(
                       left: 16,
                       right: 16,
