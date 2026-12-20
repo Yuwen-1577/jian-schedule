@@ -1,9 +1,9 @@
 # 简课表 (Simple Schedule)
 
-简课表 V3 是一个 **Local-First（本地优先）** 的大学生课程与学习工作台。当前已发布 **Windows x64 `v3.0.0` 正式版**（含安装向导 `Setup.exe` 与免安装便携 `.zip`，离线 + BYOK 开箱即用）；Android V3 与官方托管云服务将在后续小版本陆续补齐。
+简课表 V3 是一个 **Local-First（本地优先）** 的大学生课程与学习工作台。当前已发布 **Windows x64 与 Android `v3.1.0` 双端正式版**（Windows 提供安装向导 `Setup.exe` 与免安装便携 `.zip`，Android 提供正式签名 `.apk`，离线 + BYOK 开箱即用）。
 
-- 当前版本：`3.0.0`
-- Windows x64 正式版下载：[GitHub Releases](../../releases)
+- 当前版本：`3.1.0`
+- Windows & Android 正式版下载：[GitHub Releases](../../releases)
 - 未登录、未配置云端时，核心课表、学习工作台与 BYOK AI 助手完全离线/直连可用。
 - 云同步和官方托管 AI 均为可选能力；客户端不会默认上传课程、笔记或错题。
 
@@ -14,8 +14,9 @@
 - 周课表、今日课程、当前节次进度、课程重叠展示。
 - 多学期/课表集管理，每学期独立学期开始日期和上课时间表。
 - 任意周次课程、单双周、课程颜色、教室、教师和提醒。
-- 课程空间：DDL/考试、Markdown 速记、单选/多选/判断/闪卡题库（支持 JSON & TSV 批量导入）、自动错题本。
-- 纯 Dart 轻量 Agent Harness：独立 AI 对话工作台 + 悬浮快问面板，5 个原生工具（查课表/待办/学习数据/暂存写入/单科隔离出题），内嵌声明式交互卡片与图表（Generative UI），SQLite v7 Append-Only 对话账本 + DeepSeek KV Prefix Cache 友好派生窗口 + 自动/手动 `/compact` 压缩。
+- 课程空间：DDL/考试、阅读优先 Markdown 速记 2.1（沉浸阅读视图、按需单栏/分栏编辑、快捷格式栏与 4 套学生模板）、单选/多选/判断/闪卡题库（支持 JSON & TSV 批量导入、逐题编辑与本轮错题复刷）、自动错题本。
+- 纯 Dart 轻量 Agent Harness：独立 AI 对话工作台 + 悬浮快问面板，5 个原生工具（查课表/待办/学习数据/暂存写入/单科隔离出题），内嵌声明式交互卡片与图表（Generative UI），SQLite v7 Append-Only 对话账本 + DeepSeek KV Prefix Cache 友好派生窗口 + 自动/手动 `/compact` 压缩，支持回复一键「存为速记」与消息编辑重发。
+- 标准 RFC 5545 `.ics` 系统日历导出（含课程 `activeWeeks`、`LOCATION`、`VALARM` 课前提醒与 DDL/考试）、一键复制本周课表文本与一键零额度服务器健康诊断面板。
 - AI 写入先预览再原子提交，支持版本保护的一键撤销与冲突跳过提示。
 - Windows 桌面原生体验：无边框融合标题栏、系统托盘与关闭最小化到托盘、Windows 本地课前与 DDL/考试提醒、`Ctrl+K` 全局检索（课程/DDL/Markdown 笔记正文/跨课程题库直达刷题）、文件拖放与剪贴板贴图、同步冲突恢复 UI、本地安全恢复点管理。
 - 商业级开源混排字体与高帧率动效：内置 SIL OFL 1.1 开源 `Inter` + 思源黑体四字重 + 思源宋体 + `CascadiaMono`，默认启用「温润书卷体」（支持「现代极简黑体 / 系统原生字体」0ms 秒切）；引入 Google 官方 `animations` 与 M3 Expressive 物理弹簧 + GPU `RasterCache` 纹理缓存级丝滑转场。
@@ -36,8 +37,8 @@
 
 | 平台 | 状态 |
 |---|---|
-| Windows | 当前主推平台；支持便携 `.zip` 与 Inno Setup 安装向导（`tools/package_windows.ps1`） |
-| Android | Windows `v3.0.0` 已 GA；Android V3 正按收口流水线推进（P1-19 原生加固、R8/小组件/通知审查修复、V3 验收文档与正式签名构建验收）；总验收通过前暂不标为 Android GA |
+| Windows | 正式版 GA（`v3.1.0`）；支持便携 `.zip` 与 Inno Setup 安装向导（`tools/package_windows.ps1`） |
+| Android | 正式版 GA（`v3.1.0`）；支持正式签名 `.apk`、亮/暗自适应桌面小组件、状态栏单色通知图标与横竖屏无障碍适配 |
 | iOS / macOS | 实验性，原生权限、通知和打包仍需完整验证 |
 | Linux | 实验性 |
 | Web | 暂不建议发布，数据层和文件导入仍依赖 `dart:io` / SQLite |
@@ -68,6 +69,7 @@ lib/
 ├── providers/
 │   ├── schedule_provider.dart
 │   ├── workspace_provider.dart
+│   ├── ai_chat_provider.dart
 │   ├── settings_provider.dart
 │   └── cloud_sync_provider.dart
 ├── pages/
@@ -80,12 +82,14 @@ lib/
 │   ├── settings/
 │   └── workspace/
 ├── services/
+│   ├── agent/
 │   ├── database_service.dart
 │   ├── database_schema.dart
 │   ├── notification_service.dart
 │   ├── widget_service.dart
+│   ├── ics_export_service.dart
+│   ├── server_health_service.dart
 │   ├── ai_gateway_service.dart
-│   ├── ai_orchestrator_service.dart
 │   ├── ai_commit_coordinator.dart
 │   ├── document_extract_service.dart
 │   ├── secure_credential_storage.dart
@@ -126,7 +130,7 @@ flutter pub get
 flutter build apk --release
 ```
 
-期望产物文件名：`JianSchedule_v3.0.0.apk`（由 `android/app/build.gradle.kts` 按 `versionName` 重命名），常见输出目录：`build/app/outputs/flutter-apk/`。
+期望产物文件名：`JianSchedule_v3.1.0.apk`（由 `android/app/build.gradle.kts` 按 `versionName` 重命名），常见输出目录：`build/app/outputs/flutter-apk/`。
 
 > 正式发布使用本机 `android/app/release.keystore` + `android/key.properties`（或环境变量）签名；密钥、密码与 `deploy/.env` 严禁提交仓库或进入 CI。
 
@@ -202,6 +206,24 @@ GitHub Actions 覆盖：
 当前发布门禁以 Windows V3 与后端稳定为优先；Android job 保留用于回归，但 Android V3 Release 暂缓。
 
 ## 更新日志
+
+### v3.1.0 (2026-12-21) [Windows & Android 双端正式版]
+
+- **核心可靠性、云同步与后端诊断全面加固**：
+  - 修复 Windows/Android 冷启动与通知初始化竞态（移动端延迟至首帧渲染后初始化），隔离课程/任务通知 ID 位空间，支持前台恢复自动重算周次与冷启动点击路由；新增 Android 状态栏纯白单色矢量图标 `@drawable/ic_stat_schedule` 与设置页通知权限诊断。
+  - SQLite 完整性自检与坏库隔离扩展至 Android 全平台；云同步 `sync_push_batch` 改为 500 行分片推送，补齐 401 令牌刷新重试与冲突快照持久化。
+  - 新增 **一键零额度服务器健康与延迟诊断面板**（`ServerHealthService`），并发探测 `/health`、`/auth/v1/health` 与 `/functions/v1/ai-proxy/health`。
+  - 修复 WakeUp `.bin` 节数 `step` / 单双周 `type` 解析、`.xlsx` 稀疏列坐标对齐与 Windows 截图 BMP→PNG 无损转码。
+- **WCAG AA 无障碍、响应式与课表旗舰体验**：
+  - 暗黑主色升级 `#E08263` / `#1F120E`（对比度 `6.55:1`），12 套莫兰迪预设经 `ensureAccessibleAccent` 全亮/暗模式达 ≥ `4.5:1`，全站严格遵守减弱动效与移动端 48dp 触控规范。
+  - 响应式断点升级 `isDesktopSize`（`>=840×500`）防止横屏手机误切桌面侧栏；优化周课表交互：新增可滚动 **5×5 周次课量矩阵选择器**、空白格单击幽灵新建、拖拽调课 Undo Toast、浮动「← 回第 X 周」药丸、一键复制本周课表文本与今日实时倒计时。
+- **学习工作区、阅读优先笔记 2.1 与 AI Harness 升级**：
+  - **阅读优先 Markdown 速记 2.1**：打开已有速记默认进入居中单栏沉浸阅读视图（不再左右重复展示），支持复制 Markdown、阅读态即时置顶与一键「编辑 (`Ctrl+E`)」；新建笔记直入专注单栏编辑（桌面端支持按需开关「分栏预览」），内置快捷格式工具栏、4 套学生模板与实时字数/阅读时长统计。
+  - **刷题与题库闭环**：修复判断题中英文/符号答案归一化与快切提交锁；新增本轮结算页与「仅复刷本轮错题」，单科空间支持科内笔记搜索、题库逐题检索/编辑/删除与 4 题型手动添题。
+  - **AI 助手精修**：封堵 `/compact` 与上下文药丸的 P1-20 隐私授权绕过、修复调课换科拆槽风险与待定日期复选框锁死、会话级撤销持久化和新增 AI 回复「存为速记」与用户气泡重发。
+- **标准日历导出与代码瘦身**：新增标准 RFC 5545 `.ics` 日历导出（支持课程 `activeWeeks`、`LOCATION`、`VALARM` 与 DDL/考试），并清理废弃旧版 AI 编排代码 3,400+ 行。
+- **Android 原生暗黑小组件 & Windows C++ Runner 精修**：重绘 Android 3 款小组件亮/暗色暖纸/炭灰视觉与全 API 进度条；加固 Windows 剪贴板优先读取 `"PNG"`、DPAPI 释放前 `SecureZeroMemory`、独立拖放目标、系统托盘最大化状态恢复与 `WM_ENDSESSION` 处理。
+- **质量保障**：`flutter analyze` 0 issues，`flutter test` **242/242** 全通过（含 WCAG AA `meetsGuideline` 与 `320dp + 2.0x` 回归套件），Windows Release + Android 正式签名 APK + MuMu 12 真机亮/暗/横屏/大字号验收全绿。
 
 ### v3.0.0 (2026-12-08) [Windows 桌面正式版]
 

@@ -2273,7 +2273,7 @@ class _AboutPane extends StatelessWidget {
               trailing: FutureBuilder<PackageInfo>(
                 future: PackageInfo.fromPlatform(),
                 builder: (context, snapshot) => Text(
-                  'v${snapshot.data?.version ?? '3.0.0'}',
+                  'v${snapshot.data?.version ?? '3.1.0'}',
                   style: TextStyle(
                     fontSize: 13,
                     fontWeight: FontWeight.w600,
