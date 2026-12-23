@@ -1,3 +1,6 @@
+import 'dart:io';
+
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_colorpicker/flutter_colorpicker.dart';
@@ -6,17 +9,62 @@ import 'package:uuid/uuid.dart';
 import '../models/course.dart';
 import '../providers/schedule_provider.dart';
 import '../providers/workspace_provider.dart';
+import '../services/notification_service.dart';
 import '../theme/app_theme.dart';
 import '../theme/responsive.dart';
 import '../utils/constants.dart';
 import '../widgets/app_toast.dart';
 import '../widgets/color_picker.dart';
 
+/// Android 保存带提醒的课程或任务后，若系统通知权限尚未开启，主动说明并引导开启。
+Future<void> promptAndroidReminderPermissionIfNeeded(
+  BuildContext context, {
+  required String featureLabel,
+}) async {
+  if (kIsWeb ||
+      !Platform.isAndroid ||
+      Platform.environment.containsKey('FLUTTER_TEST')) {
+    return;
+  }
+  final enabled = await NotificationService().areNotificationsEnabled();
+  if (enabled || !context.mounted) return;
+  final shouldRequest = await showDialog<bool>(
+    context: context,
+    builder: (ctx) => AlertDialog(
+      title: const Text('开启通知权限以接收提醒'),
+      content: Text(
+        '你已为该$featureLabel开启提前提醒，但系统通知权限尚未授权；不开启将无法在到点时推送通知。',
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(ctx, false),
+          child: const Text('暂不开启'),
+        ),
+        FilledButton(
+          onPressed: () => Navigator.pop(ctx, true),
+          child: const Text('立即开启'),
+        ),
+      ],
+    ),
+  );
+  if (shouldRequest != true || !context.mounted) return;
+  final granted = await NotificationService().requestPermissions();
+  if (!context.mounted) return;
+  AppToast.show(
+    context,
+    granted
+        ? '已开启系统通知，提醒将按时推送'
+        : '通知权限未授予，可在「设置 → 提醒与通知」随时开启',
+    isError: !granted,
+  );
+}
+
 class CourseEditBottomSheet extends StatefulWidget {
   final Course? initialCourse;
   final int? initialDay;
   final int? initialStartPeriod;
   final int? initialDuration;
+  final List<int>? initialWeeks;
 
   const CourseEditBottomSheet({
     super.key,
@@ -24,6 +72,7 @@ class CourseEditBottomSheet extends StatefulWidget {
     this.initialDay,
     this.initialStartPeriod,
     this.initialDuration,
+    this.initialWeeks,
   });
 
   static Future<void> show(
@@ -32,6 +81,7 @@ class CourseEditBottomSheet extends StatefulWidget {
     int? day,
     int? startPeriod,
     int? duration,
+    List<int>? initialWeeks,
   }) {
     final wide = isDesktopSize(MediaQuery.sizeOf(context));
     final editor = CourseEditBottomSheet(
@@ -39,6 +89,7 @@ class CourseEditBottomSheet extends StatefulWidget {
       initialDay: day,
       initialStartPeriod: startPeriod,
       initialDuration: duration,
+      initialWeeks: initialWeeks,
     );
     if (wide) {
       return showDialog<void>(
@@ -104,12 +155,15 @@ class _CourseEditBottomSheetState extends State<CourseEditBottomSheet> {
     _teacherCtrl = TextEditingController(text: course?.teacher ?? '');
     _noteCtrl = TextEditingController(text: course?.note ?? '');
 
-    _day = course?.day ?? widget.initialDay ?? 1;
+    _day = course?.day ?? widget.initialDay ?? DateTime.now().weekday;
     _startPeriod = course?.startPeriod ?? widget.initialStartPeriod ?? 1;
     _duration = course?.duration ?? widget.initialDuration ?? 2;
     _activeWeeks = List.from(course?.activeWeeks ?? []);
     if (_activeWeeks.isEmpty && course == null) {
-      _activeWeeks = List.generate(16, (i) => i + 1);
+      final presetWeeks = widget.initialWeeks;
+      _activeWeeks = (presetWeeks != null && presetWeeks.isNotEmpty)
+          ? (List<int>.from(presetWeeks)..sort())
+          : List.generate(16, (i) => i + 1);
     }
     _colorValue = course?.colorValue ?? presetColors[0];
     final reminder = course?.reminderMinutesBefore ?? 15;
@@ -470,12 +524,64 @@ class _CourseEditBottomSheetState extends State<CourseEditBottomSheet> {
       reminderMinutesBefore: _reminderMinutesBefore,
     );
 
+    // 保存前检测同星期、节次重叠且存在交集周次的冲突课程并给出明确提示
+    final newWeeksSet = course.activeWeeks.toSet();
+    final conflicts = <({Course other, List<int> overlapWeeks})>[];
+    for (final existing in provider.courses) {
+      if (existing.id == course.id) continue;
+      if (existing.day != course.day) continue;
+      final periodOverlap =
+          existing.startPeriod < course.startPeriod + course.duration &&
+          existing.startPeriod + existing.duration > course.startPeriod;
+      if (!periodOverlap) continue;
+      final sharedWeeks =
+          existing.activeWeeks.where(newWeeksSet.contains).toList()..sort();
+      if (sharedWeeks.isNotEmpty) {
+        conflicts.add((other: existing, overlapWeeks: sharedWeeks));
+      }
+    }
+    if (conflicts.isNotEmpty) {
+      final conflictLines = conflicts.take(3).map((item) {
+        final wPreview = item.overlapWeeks.length <= 4
+            ? '第 ${item.overlapWeeks.join('、')} 周'
+            : '第 ${item.overlapWeeks.first}–${item.overlapWeeks.last} 周等 ${item.overlapWeeks.length} 周';
+        return '• ${item.other.name}（第${item.other.startPeriod}-${item.other.endPeriod}节，$wPreview）';
+      }).join('\n');
+      final allowOverlap = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('发现课程时间冲突'),
+          content: Text(
+            '当前排课与以下课程时间重叠：\n\n$conflictLines\n\n是否仍要保存并形成堆叠卡片？（可在格子里点击右下角「+N」切换查看）',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('返回修改'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              child: const Text('仍要保存'),
+            ),
+          ],
+        ),
+      );
+      if (allowOverlap != true || !mounted) return;
+    }
+
     setState(() => _submitting = true);
     try {
       if (widget.initialCourse != null) {
         await provider.updateCourse(course);
       } else {
         await provider.addCourse(course);
+      }
+      if (!mounted) return;
+      if (_reminderMinutesBefore > 0) {
+        await promptAndroidReminderPermissionIfNeeded(
+          context,
+          featureLabel: '课程',
+        );
       }
       if (!mounted) return;
       _closeSheet();

@@ -73,6 +73,22 @@ class _AccountAuthDialogState extends State<AccountAuthDialog> {
   }
 
   Future<void> _submit() async {
+    CloudSyncProvider? cloud;
+    try {
+      cloud = context.read<CloudSyncProvider>();
+    } on ProviderNotFoundException {
+      setState(() => _error = '当前环境未挂载云同步服务');
+      return;
+    }
+
+    if (!cloud.isServerConfigured) {
+      setState(() {
+        _infoMessage = null;
+        _error = '尚未配置云端服务地址，请先点击上方「去配置服务地址」填写 Supabase 信息';
+      });
+      return;
+    }
+
     final email = _emailCtrl.text.trim();
     final password = _passwordCtrl.text;
 
@@ -86,19 +102,6 @@ class _AccountAuthDialogState extends State<AccountAuthDialog> {
     }
     if (_isSignUp && password != _confirmCtrl.text) {
       setState(() => _error = '两次输入的密码不一致');
-      return;
-    }
-
-    CloudSyncProvider? cloud;
-    try {
-      cloud = context.read<CloudSyncProvider>();
-    } on ProviderNotFoundException {
-      setState(() => _error = '当前环境未挂载云同步服务');
-      return;
-    }
-
-    if (!cloud.isServerConfigured) {
-      setState(() => _error = '尚未配置云端服务地址，请点击上方按钮前往配置');
       return;
     }
 
@@ -145,15 +148,6 @@ class _AccountAuthDialogState extends State<AccountAuthDialog> {
   }
 
   Future<void> _sendPasswordReset() async {
-    final email = _emailCtrl.text.trim();
-    if (email.isEmpty || !email.contains('@')) {
-      setState(() {
-        _infoMessage = null;
-        _error = '请先在上方填写你要找回密码的注册邮箱';
-      });
-      return;
-    }
-
     CloudSyncProvider? cloud;
     try {
       cloud = context.read<CloudSyncProvider>();
@@ -161,9 +155,20 @@ class _AccountAuthDialogState extends State<AccountAuthDialog> {
       setState(() => _error = '当前环境未挂载云同步服务');
       return;
     }
-
     if (!cloud.isServerConfigured) {
-      setState(() => _error = '尚未配置云端服务地址，请先前往配置');
+      setState(() {
+        _infoMessage = null;
+        _error = '尚未配置云端服务地址，请先配置后再使用找回密码';
+      });
+      return;
+    }
+
+    final email = _emailCtrl.text.trim();
+    if (email.isEmpty || !email.contains('@')) {
+      setState(() {
+        _infoMessage = null;
+        _error = '请先在上方填写你要找回密码的注册邮箱';
+      });
       return;
     }
 
@@ -304,7 +309,9 @@ class _AccountAuthDialogState extends State<AccountAuthDialog> {
                         ),
                         const SizedBox(height: 2),
                         Text(
-                          '请先在「设置 → AI 与云同步」中填写你的 Supabase URL 与 Anon Key。',
+                          isDesktopSize(MediaQuery.sizeOf(context))
+                              ? '未配置云端地址时仍可完全离线使用；如需同步，请在「设置 → AI 与云同步」填写你的 Supabase URL 与 Anon Key。'
+                              : '未配置云端地址时仍可完全离线使用；如需同步，请在「设置 → 账号与云同步」填写你的 Supabase URL 与 Anon Key。',
                           style: TextStyle(
                             fontSize: 11.5,
                             color: cs.onSurfaceVariant,
@@ -398,12 +405,15 @@ class _AccountAuthDialogState extends State<AccountAuthDialog> {
                   minimumSize: const Size(0, 26),
                   tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                 ),
-                onPressed: (_submitting || _sendingReset || !configured)
+                onPressed: (_submitting || _sendingReset)
                     ? null
                     : _sendPasswordReset,
                 child: Text(
                   _sendingReset ? '发送重置邮件中…' : '忘记密码？',
-                  style: const TextStyle(fontSize: 12),
+                  style: TextStyle(
+                    fontSize: 12,
+                    color: configured ? null : cs.onSurfaceVariant,
+                  ),
                 ),
               ),
             ),

@@ -20,6 +20,7 @@ import '../../services/notification_service.dart';
 import '../../services/schedule_backup_file_service.dart';
 import '../../services/schedule_data_validator.dart';
 import '../../services/server_contracts.dart';
+import '../../services/user_file_save_service.dart';
 import '../../services/wakeup_bin_import_helper.dart';
 import '../../theme/app_theme.dart';
 import '../../utils/constants.dart';
@@ -53,10 +54,12 @@ class DesktopSettingsView extends StatefulWidget {
     super.key,
     this.initialTab = DesktopSettingsTab.general,
     this.onClose,
+    this.onOpenAiAssistant,
   });
 
   final DesktopSettingsTab initialTab;
   final VoidCallback? onClose;
+  final VoidCallback? onOpenAiAssistant;
 
   @override
   State<DesktopSettingsView> createState() => _DesktopSettingsViewState();
@@ -224,7 +227,9 @@ class _DesktopSettingsViewState extends State<DesktopSettingsView> {
                             const _TimetablePane(),
                           DesktopSettingsTab.semesters =>
                             const _SemestersPane(),
-                          DesktopSettingsTab.data => const _DataPane(),
+                          DesktopSettingsTab.data => _DataPane(
+                            onOpenAiAssistant: widget.onOpenAiAssistant,
+                          ),
                           DesktopSettingsTab.ai => const _AiAndSyncPane(),
                           DesktopSettingsTab.about => const _AboutPane(),
                         },
@@ -387,6 +392,8 @@ class _GeneralPane extends StatelessWidget {
     final normalized = normalizeSemesterStart(date);
     await provider.setSemesterStart(normalized);
     if (!context.mounted) return;
+    await context.read<SettingsProvider>().markSemesterStartConfirmed(true);
+    if (!context.mounted) return;
     AppToast.show(
       context,
       normalized == date
@@ -477,7 +484,7 @@ class _GeneralPane extends StatelessWidget {
                 title: '关闭窗口时最小化到系统托盘',
                 subtitle: settings.minimizeToTray
                     ? '点击右上角关闭会隐藏到右下角托盘继续保持提醒，右键托盘图标可彻底退出'
-                    : '点击右上角关闭将直接退出应用',
+                    : '点击右上角关闭将直接退出应用（如需关闭窗口后继续触发课前与 DDL 提醒，可开启此项）',
                 trailing: _DesktopToggleSwitch(
                   value: settings.minimizeToTray,
                   onChanged: settings.setMinimizeToTray,
@@ -1340,23 +1347,33 @@ class _SemestersPane extends StatelessWidget {
 // ── 5. 数据与备份 ────────────────────────────────────────
 
 class _DataPane extends StatelessWidget {
-  const _DataPane();
+  const _DataPane({this.onOpenAiAssistant});
+
+  final VoidCallback? onOpenAiAssistant;
 
   Future<void> _exportJson(
     BuildContext context,
     ScheduleProvider provider,
   ) async {
     try {
+      final rootOverlay = Overlay.maybeOf(context, rootOverlay: true);
       final jsonStr = await provider.exportJson();
       if (!context.mounted) return;
       final fileName =
           'schedule_backup_${DateFormat('yyyyMMdd_HHmmss').format(DateTime.now())}.json';
-      final saved = await ScheduleBackupFileService.platform().saveJson(
-        jsonContent: jsonStr,
-        fileName: fileName,
-      );
-      if (saved && context.mounted) {
-        AppToast.show(context, '已导出：$fileName');
+      final savedPath = await ScheduleBackupFileService.platform()
+          .saveJsonWithPath(jsonContent: jsonStr, fileName: fileName);
+      if (savedPath != null && context.mounted) {
+        final savedLabel = UserFileSaveService.formatSavedPathLabel(
+          savedPath,
+          fallbackFileName: fileName,
+        );
+        AppToast.show(
+          context,
+          '已导出全量备份：$savedLabel',
+          duration: const Duration(milliseconds: 4000),
+          overlay: rootOverlay,
+        );
       }
     } catch (e) {
       if (context.mounted) AppToast.show(context, '导出失败：$e', isError: true);
@@ -1553,6 +1570,16 @@ class _DataPane extends StatelessWidget {
                 label: const Text('选择文件'),
               ),
             ),
+            if (onOpenAiAssistant != null)
+              _PrefRow(
+                title: '导入 Excel (.xlsx) / PDF / 课表截图',
+                subtitle: '支持直接把教务处导出的表格、PDF 或截图拖入 AI 助手，确认后再批量落库',
+                trailing: OutlinedButton.icon(
+                  onPressed: onOpenAiAssistant,
+                  icon: const Icon(Icons.auto_awesome_outlined, size: 15),
+                  label: const Text('前往 AI 助手'),
+                ),
+              ),
             _PrefRow(
               title: '导出全量本地备份 (JSON v3.0)',
               subtitle: '导出全部学期、课程、作息、DDL/考试、笔记与刷题题库',
@@ -1922,24 +1949,34 @@ class _AiAndSyncPaneState extends State<_AiAndSyncPane> {
                   title: '云端服务地址',
                   subtitle: settings.hasCloudServerConfig
                       ? settings.supabaseUrl
-                      : '正式发行包自动内置；自建 Supabase 后端可在此手动填写',
+                      : '未配置（本地离线完全可用；如需云同步或托管 AI，可填写自建 Supabase 地址）',
                   trailing: Wrap(
                     spacing: 6,
                     runSpacing: 6,
                     children: [
-                      if (settings.hasCloudServerConfig)
-                        OutlinedButton.icon(
-                          onPressed: () => ServerHealthDialog.show(
+                      OutlinedButton.icon(
+                        onPressed: () {
+                          if (!settings.hasCloudServerConfig) {
+                            setState(() => _showServerConfig = true);
+                            AppToast.show(
+                              context,
+                              '请先填写并保存 Supabase 服务地址后再诊断连通性',
+                              isError: true,
+                            );
+                            return;
+                          }
+                          ServerHealthDialog.show(
                             context,
                             supabaseUrl: settings.supabaseUrl,
                             supabaseAnonKey: settings.supabaseAnonKey,
-                          ),
-                          icon: const Icon(
-                            Icons.monitor_heart_outlined,
-                            size: 15,
-                          ),
-                          label: const Text('一键诊断'),
+                          );
+                        },
+                        icon: const Icon(
+                          Icons.monitor_heart_outlined,
+                          size: 15,
                         ),
+                        label: const Text('一键诊断'),
+                      ),
                       TextButton(
                         onPressed: () => setState(
                           () => _showServerConfig = !_showServerConfig,

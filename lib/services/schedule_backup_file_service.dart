@@ -26,8 +26,19 @@ class ScheduleBackupFileService {
   Future<bool> saveJson({
     required String jsonContent,
     required String fileName,
+  }) async {
+    return (await saveJsonWithPath(
+          jsonContent: jsonContent,
+          fileName: fileName,
+        )) !=
+        null;
+  }
+
+  Future<String?> saveJsonWithPath({
+    required String jsonContent,
+    required String fileName,
   }) {
-    return _fileSaveService.saveText(
+    return _fileSaveService.saveTextWithPath(
       content: jsonContent,
       fileName: fileName,
       dialogTitle: '保存课表备份',

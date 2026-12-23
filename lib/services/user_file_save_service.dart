@@ -31,8 +31,23 @@ class UserFileSaveService {
     required String fileName,
     required String dialogTitle,
     required String extension,
+  }) async {
+    return (await saveTextWithPath(
+          content: content,
+          fileName: fileName,
+          dialogTitle: dialogTitle,
+          extension: extension,
+        )) !=
+        null;
+  }
+
+  Future<String?> saveTextWithPath({
+    required String content,
+    required String fileName,
+    required String dialogTitle,
+    required String extension,
   }) {
-    return saveBytes(
+    return saveBytesWithPath(
       bytes: Uint8List.fromList(utf8.encode(content)),
       fileName: fileName,
       dialogTitle: dialogTitle,
@@ -46,6 +61,21 @@ class UserFileSaveService {
     required String dialogTitle,
     required String extension,
   }) async {
+    return (await saveBytesWithPath(
+          bytes: bytes,
+          fileName: fileName,
+          dialogTitle: dialogTitle,
+          extension: extension,
+        )) !=
+        null;
+  }
+
+  Future<String?> saveBytesWithPath({
+    required Uint8List bytes,
+    required String fileName,
+    required String dialogTitle,
+    required String extension,
+  }) async {
     final outputPath = await _filePicker.saveFile(
       dialogTitle: dialogTitle,
       fileName: fileName,
@@ -54,12 +84,51 @@ class UserFileSaveService {
       bytes: _pickerWritesBytes ? bytes : null,
       lockParentWindow: true,
     );
-    if (outputPath == null) return false;
+    if (outputPath == null) return null;
 
     if (!_pickerWritesBytes) {
       await _fileWriter(outputPath, bytes);
     }
-    return true;
+    return outputPath;
+  }
+
+  /// 将文件选择器返回的真实路径格式化为用户可读的短标签（反映实际重命名后的文件名）。
+  static String formatSavedPathLabel(
+    String savedPath, {
+    required String fallbackFileName,
+  }) {
+    final trimmed = savedPath.trim();
+    if (trimmed.isEmpty) return fallbackFileName;
+    var normalized = trimmed;
+    if (normalized.startsWith('content://')) {
+      try {
+        normalized = Uri.decodeFull(normalized);
+      } catch (_) {}
+      final colonIdx = normalized.lastIndexOf(':');
+      if (colonIdx != -1 && colonIdx + 1 < normalized.length) {
+        normalized = normalized.substring(colonIdx + 1);
+      }
+    }
+    final segments = normalized
+        .split(RegExp(r'[/\\]+'))
+        .where((s) => s.isNotEmpty)
+        .toList();
+    if (segments.isEmpty) return fallbackFileName;
+    final fileName = segments.last;
+    if (segments.length >= 2) {
+      final parent = segments[segments.length - 2];
+      final lowerParent = parent.toLowerCase();
+      if (parent.length <= 28 &&
+          !parent.endsWith(':') &&
+          lowerParent != '0' &&
+          lowerParent != 'primary' &&
+          lowerParent != 'document' &&
+          lowerParent != 'cache' &&
+          lowerParent != 'files') {
+        return '$parent/$fileName';
+      }
+    }
+    return fileName;
   }
 
   static Future<void> _writeFile(String path, Uint8List bytes) {

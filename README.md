@@ -203,7 +203,7 @@ GitHub Actions 覆盖：
 - Deno：AI proxy 类型检查和单元测试；
 - 基础秘密扫描与 `pubspec.lock` 一致性检查。
 
-当前发布门禁以 Windows V3 与后端稳定为优先；Android job 保留用于回归，但 Android V3 Release 暂缓。
+自 v3.1.0 起，Windows（安装版 / 便携版）与 Android（正式签名 APK）均已纳入双端正式发布流程，并与 CI 回归门禁保持同步。
 
 ## 更新日志
 

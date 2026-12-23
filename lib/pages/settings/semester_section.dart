@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import '../../providers/schedule_provider.dart';
+import '../../providers/settings_provider.dart';
 import '../../utils/constants.dart';
 import '../../widgets/app_toast.dart';
 import '../schedule_set_manage_page.dart';
@@ -24,6 +25,8 @@ class SemesterSection extends StatelessWidget {
 
     final normalized = normalizeSemesterStart(date);
     await provider.setSemesterStart(normalized);
+    if (!context.mounted) return;
+    await context.read<SettingsProvider>().markSemesterStartConfirmed(true);
     if (!context.mounted || normalized == date) return;
 
     AppToast.show(

@@ -104,8 +104,11 @@ class _WeekGridState extends State<WeekGrid> with WidgetsBindingObserver {
       1.0,
       1.35,
     );
-    final periodHeight = ScheduleDim.periodHeight * textScale;
-    final dayHeaderHeight = ScheduleDim.dayHeaderHeight * textScale;
+    final shortLandscape = MediaQuery.sizeOf(context).height < 480;
+    final basePeriodHeight = shortLandscape ? 48.0 : ScheduleDim.periodHeight;
+    final periodHeight = basePeriodHeight * textScale;
+    final dayHeaderHeight =
+        (shortLandscape ? 38.0 : ScheduleDim.dayHeaderHeight) * textScale;
     final timeColWidth = ScheduleDim.timeColumnWidth * (1 + (textScale - 1) * 0.6);
 
     final semesterStart = provider.semesterStart;
@@ -149,6 +152,7 @@ class _WeekGridState extends State<WeekGrid> with WidgetsBindingObserver {
               child: Stack(
                 children: [
                   SingleChildScrollView(
+                    padding: const EdgeInsets.only(bottom: 72),
                     child: Row(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
@@ -182,14 +186,19 @@ class _WeekGridState extends State<WeekGrid> with WidgetsBindingObserver {
                   if (!hasVisibleCourses &&
                       (constraints.maxHeight - dayHeaderHeight) >= 110)
                     Positioned(
-                      left: 16,
-                      right: 16,
-                      bottom: 24,
+                      left: timeColWidth + 8,
+                      right: 12,
+                      bottom: 18,
                       child: Center(
                         child: _EmptyWeekFloatingBanner(
                           week: widget.week,
                           isCompletelyEmpty: provider.courses.isEmpty,
-                          onAddCourse: () => CourseEditBottomSheet.show(context),
+                          onAddCourse: () => CourseEditBottomSheet.show(
+                            context,
+                            initialWeeks: widget.week > 16
+                                ? [widget.week]
+                                : null,
+                          ),
                         ),
                       ),
                     ),
@@ -467,8 +476,8 @@ class _EmptyWeekFloatingBanner extends StatelessWidget {
                     ),
                     Text(
                       isCompletelyEmpty
-                          ? '单击空白格、导入 WakeUp (.bin) 或 AI 识图建表'
-                          : '单击空白格即可快速添加临时排课',
+                          ? '单击空白格预览（再点/双击新建），或导入 WakeUp (.bin)'
+                          : '单击空白格预览，再次点击或双击快速添加课程',
                       style: TextStyle(
                         fontSize: 12,
                         color: cs.onSurfaceVariant,
@@ -828,6 +837,9 @@ class _GridBodyState extends State<_GridBody> {
                             day: d,
                             startPeriod: clamped,
                             duration: duration,
+                            initialWeeks: widget.week > 16
+                                ? [widget.week]
+                                : null,
                           );
                         },
                         onLongPressStart: (details) {
@@ -929,6 +941,9 @@ class _GridBodyState extends State<_GridBody> {
                               day: d,
                               startPeriod: s,
                               duration: duration,
+                              initialWeeks: widget.week > 16
+                                  ? [widget.week]
+                                  : null,
                             );
                           }
                         },
@@ -955,6 +970,9 @@ class _GridBodyState extends State<_GridBody> {
                                         day: d,
                                         startPeriod: startP,
                                         duration: dur,
+                                        initialWeeks: widget.week > 16
+                                            ? [widget.week]
+                                            : null,
                                       );
                                     },
                                     child: Container(
@@ -1159,6 +1177,93 @@ class _StackedCourseGroupState extends State<_StackedCourseGroup> {
     if (_topIndex >= widget.group.length) {
       _topIndex = 0;
     }
+    // 外部选中某门重叠课（如侧栏/右键/弹窗切换）时同步将其置顶
+    final selId = widget.selectedCourseId;
+    if (selId != null && selId != oldWidget.selectedCourseId) {
+      final idx = widget.group.indexWhere((p) => p.course.id == selId);
+      if (idx != -1 && idx != _topIndex) {
+        _topIndex = idx;
+      }
+    }
+  }
+
+  Future<void> _showOverlapPicker(BuildContext context) async {
+    final cs = Theme.of(context).colorScheme;
+    final pickedIdx = await showDialog<int>(
+      context: widget.parentContext,
+      builder: (ctx) => AlertDialog(
+        title: Text('选择重叠课程（共 ${widget.group.length} 门）'),
+        content: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 360, maxHeight: 320),
+          child: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                for (int i = 0; i < widget.group.length; i++) ...[
+                  Builder(
+                    builder: (_) {
+                      final c = widget.group[i].course;
+                      final isCurrent = i == _topIndex;
+                      return ListTile(
+                        dense: true,
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(8),
+                        ),
+                        leading: Container(
+                          width: 10,
+                          height: 28,
+                          decoration: BoxDecoration(
+                            color: intToColor(c.colorValue),
+                            borderRadius: BorderRadius.circular(4),
+                          ),
+                        ),
+                        title: Text(
+                          c.name,
+                          style: TextStyle(
+                            fontWeight: isCurrent
+                                ? FontWeight.w700
+                                : FontWeight.w500,
+                          ),
+                        ),
+                        subtitle: Text(
+                          '第${c.startPeriod}-${c.endPeriod}节'
+                          '${c.room.isNotEmpty ? ' · ${c.room}' : ''}'
+                          ' · ${c.formattedWeeks}',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                        trailing: isCurrent
+                            ? Icon(Icons.check_rounded, size: 18, color: cs.primary)
+                            : const Icon(Icons.chevron_right, size: 18),
+                        onTap: () => Navigator.pop(ctx, i),
+                      );
+                    },
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('关闭'),
+          ),
+        ],
+      ),
+    );
+    if (pickedIdx == null || !mounted) return;
+    setState(() => _topIndex = pickedIdx);
+    final chosen = widget.group[pickedIdx].course;
+    if (widget.onSelectCourse != null) {
+      widget.onSelectCourse!(chosen);
+    } else if (widget.parentContext.mounted) {
+      CourseDetailBottomSheet.show(
+        widget.parentContext,
+        course: chosen,
+        onOpenSubject: widget.onOpenSubject,
+      );
+    }
   }
 
   @override
@@ -1223,6 +1328,9 @@ class _StackedCourseGroupState extends State<_StackedCourseGroup> {
                   height: height,
                   selected: widget.selectedCourseId == p.course.id,
                   stackCount: isTop ? widget.group.length : null,
+                  onStackBadgeTap: isTop && widget.group.length > 1
+                      ? () => _showOverlapPicker(context)
+                      : null,
                   onSecondaryTap: widget.onSecondaryTapCourse != null
                       ? (pos) => widget.onSecondaryTapCourse!(p.course, pos)
                       : null,

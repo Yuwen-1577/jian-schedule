@@ -1,17 +1,21 @@
 import 'dart:io';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:intl/intl.dart';
+import '../../providers/ai_chat_provider.dart';
 import '../../providers/cloud_sync_provider.dart';
 import '../../providers/schedule_provider.dart';
 import '../../providers/workspace_provider.dart';
 import '../../services/ics_export_service.dart';
 import '../../services/schedule_backup_file_service.dart';
 import '../../services/schedule_data_validator.dart';
+import '../../services/user_file_save_service.dart';
 import '../../services/wakeup_bin_import_helper.dart';
 import '../../widgets/app_toast.dart';
 import '../../widgets/restore_points_dialog.dart';
+import '../ai/ai_chat_page.dart';
 import 'settings_widgets.dart';
 
 class DataSection extends StatelessWidget {
@@ -19,18 +23,35 @@ class DataSection extends StatelessWidget {
 
   void _exportData(BuildContext context, ScheduleProvider provider) async {
     try {
+      final rootOverlay = Overlay.maybeOf(context, rootOverlay: true);
       final jsonStr = await provider.exportJson();
       if (!context.mounted) return;
 
       final timestamp = DateFormat('yyyyMMdd_HHmmss').format(DateTime.now());
       final fileName = 'schedule_backup_$timestamp.json';
-      final saved = await ScheduleBackupFileService.platform().saveJson(
-        jsonContent: jsonStr,
-        fileName: fileName,
-      );
-      if (!saved || !context.mounted) return;
+      final savedPath = await ScheduleBackupFileService.platform()
+          .saveJsonWithPath(jsonContent: jsonStr, fileName: fileName);
+      if (savedPath == null || !context.mounted) return;
 
-      AppToast.show(context, '已保存：$fileName');
+      final savedLabel = UserFileSaveService.formatSavedPathLabel(
+        savedPath,
+        fallbackFileName: fileName,
+      );
+      void showSavedToast() {
+        if (!context.mounted) return;
+        AppToast.show(
+          context,
+          '已导出全量备份：$savedLabel',
+          duration: const Duration(milliseconds: 4000),
+          overlay: rootOverlay,
+        );
+      }
+
+      if (!kIsWeb && Platform.isAndroid) {
+        WidgetsBinding.instance.addPostFrameCallback((_) => showSavedToast());
+      } else {
+        showSavedToast();
+      }
     } catch (e) {
       if (!context.mounted) return;
       _showError(context, '导出失败: $e');
@@ -352,7 +373,9 @@ class DataSection extends StatelessWidget {
               ListTile(
                 leading: const Icon(Icons.event_available_outlined),
                 title: const Text('导出系统日历 (.ics)'),
-                subtitle: const Text('导入 Apple 日历 / Google Calendar / Outlook'),
+                subtitle: const Text(
+                  '导出为标准 .ics 文件，可供 Apple / Google / Outlook 日历导入',
+                ),
                 trailing: const Icon(Icons.chevron_right),
                 onTap: () => IcsExportService.exportInteractive(
                   context,
@@ -386,6 +409,25 @@ class DataSection extends StatelessWidget {
                   context,
                   provider,
                 ),
+              ),
+              const Divider(height: 1),
+              ListTile(
+                leading: const Icon(Icons.table_chart_outlined),
+                title: const Text('导入 Excel (.xlsx) / PDF / 课表截图'),
+                subtitle: const Text('在 AI 助手中上传教务导出文件或截图，自动识别并确认写入'),
+                trailing: const Icon(Icons.chevron_right),
+                onTap: () {
+                  try {
+                    context.read<AiChatProvider>().setDraftPrompt(
+                          '请帮我解析我上传的课表文件（.xlsx / .pdf / 截图），提取全部排课并生成确认草案。',
+                        );
+                  } on ProviderNotFoundException {
+                    // Ignore when DataSection is rendered standalone in tests.
+                  }
+                  Navigator.of(context).push(
+                    MaterialPageRoute(builder: (_) => const AiChatPage()),
+                  );
+                },
               ),
               const Divider(height: 1),
               ListTile(

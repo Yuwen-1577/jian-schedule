@@ -1,4 +1,7 @@
+import 'dart:io';
+
 import 'package:file_picker/file_picker.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
 import '../providers/schedule_provider.dart';
@@ -15,8 +18,12 @@ class WakeupBinImportHelper {
   ) async {
     try {
       // Android SAF 上 FileType.custom(['bin']) 容易被部分文件管理器置灰，
-      // 统一放开文件类型并在读取后严格校验 JSON 行结构。
-      final picked = await FilePicker.platform.pickFiles(type: FileType.any);
+      // 因此仅在桌面端按 .bin 过滤，Android 保持放开并在读取后严格校验 JSON 行结构。
+      final isAndroid = !kIsWeb && Platform.isAndroid;
+      final picked = await FilePicker.platform.pickFiles(
+        type: isAndroid ? FileType.any : FileType.custom,
+        allowedExtensions: isAndroid ? null : const ['bin'],
+      );
       if (picked == null || picked.files.isEmpty) return;
 
       final filePath = picked.files.first.path;

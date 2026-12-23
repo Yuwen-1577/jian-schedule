@@ -1,5 +1,7 @@
 import 'dart:convert';
+import 'dart:io';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
 
@@ -276,16 +278,37 @@ class IcsExportService {
       final stamp = DateFormat('yyyyMMdd').format(DateTime.now());
       final fileName = '${safeSem.isEmpty ? 'schedule' : safeSem}_$stamp.ics';
       final saver = fileSaver ?? UserFileSaveService.platform();
-      final saved = await saver.saveText(
+      final rootOverlay = Overlay.maybeOf(context, rootOverlay: true);
+      final savedPath = await saver.saveTextWithPath(
         content: ics,
         fileName: fileName,
         dialogTitle: '导出 iCalendar 日历 (.ics)',
         extension: 'ics',
       );
-      if (saved && context.mounted) {
-        AppToast.show(context, '已导出日历文件：$fileName');
+      if (savedPath != null && context.mounted) {
+        final savedLabel = UserFileSaveService.formatSavedPathLabel(
+          savedPath,
+          fallbackFileName: fileName,
+        );
+        void showExportToast() {
+          if (!context.mounted) return;
+          AppToast.show(
+            context,
+            '已导出日历文件：$savedLabel',
+            duration: const Duration(milliseconds: 4000),
+            overlay: rootOverlay,
+          );
+        }
+
+        if (!kIsWeb && Platform.isAndroid) {
+          WidgetsBinding.instance.addPostFrameCallback(
+            (_) => showExportToast(),
+          );
+        } else {
+          showExportToast();
+        }
       }
-      return saved;
+      return savedPath != null;
     } catch (e) {
       if (context.mounted) {
         AppToast.show(context, '导出 .ics 失败：$e', isError: true);

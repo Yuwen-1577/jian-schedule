@@ -1,4 +1,4 @@
-; 简课表 V3 Windows 安装包脚本 (Inno Setup 6)
+﻿; 简课表 V3 Windows 安装包脚本 (Inno Setup 6)
 ; 用法：先执行 `flutter build windows --release`，再运行：
 ;   iscc /DAppVersion=3.0.0 windows\installer\simple_schedule.iss
 ; 或直接运行 `pwsh -File tools/package_windows.ps1`
@@ -42,11 +42,56 @@ CloseApplications=yes
 RestartApplications=no
 
 [Languages]
-Name: "english"; MessagesFile: "compiler:Default.isl"
+Name: "chinesesimplified"; MessagesFile: "compiler:Default.isl"
+
+[Messages]
+SetupAppTitle=安装 — {#AppName}
+SetupWindowTitle=安装 — {#AppName} {#AppVersion}
+UninstallAppTitle=卸载 — {#AppName}
+UninstallAppFullTitle=卸载 {#AppName}
+ButtonBack=< 上一步(&B)
+ButtonNext=下一步(&N) >
+ButtonInstall=安装(&I)
+ButtonOK=确定
+ButtonCancel=取消
+ButtonYes=是(&Y)
+ButtonNo=否(&N)
+ButtonFinish=完成(&F)
+ButtonBrowse=浏览(&R)...
+ButtonNewFolder=新建文件夹(&M)
+WizardWelcome=欢迎使用 {#AppName} 安装向导
+WelcomeLabel1=欢迎使用 [name] 安装向导
+WelcomeLabel2=即将把 [name/ver] 安装到你的电脑。%n%n建议在继续前关闭正在运行的 {#AppName} 实例。
+ClickNext=点击「下一步」继续，或点击「取消」退出安装程序。
+WizardSelectDir=选择安装位置
+SelectDirDesc=要把 [name] 安装到哪个文件夹？
+SelectDirLabel3=安装程序将把 [name] 安装到以下文件夹。
+SelectDirBrowseLabel=要继续，请点击「下一步」。若需更改文件夹，请点击「浏览」。
+DiskSpaceGBLabel=至少需要 [gb] GB 可用磁盘空间。
+DiskSpaceMBLabel=至少需要 [mb] MB 可用磁盘空间。
+WizardSelectTasks=选择附加任务
+SelectTasksDesc=还需要执行哪些附加选项？
+SelectTasksLabel2=请选择安装 [name] 时希望启用的附加选项，然后点击「下一步」。
+WizardReady=准备安装
+ReadyLabel1=安装程序已准备好将 [name] 安装到你的电脑。
+ReadyLabel2a=点击「安装」开始安装，或点击「上一步」查看与修改设置。
+ReadyMemoDir=安装目录：
+ReadyMemoTasks=附加选项：
+WizardInstalling=正在安装
+InstallingLabel=正在安装 [name]，请稍候…
+FinishedHeadingLabel=已完成 [name] 安装
+FinishedLabelNoIcons=安装程序已将 [name] 安装到你的电脑。
+FinishedLabel=安装程序已将 [name] 安装到你的电脑。你可以点击「完成」直接启动应用。
+ClickFinish=点击「完成」退出安装向导。
+ExitSetupTitle=退出安装
+ExitSetupMessage=安装尚未完成。如果现在退出，应用将不会被安装。%n%n确定要退出安装吗？
+ConfirmUninstall=确定要彻底卸载 %1 及其所有组件吗？
+UninstallStatusLabel=正在从电脑中移除 %1，请稍候…
+UninstalledAll=已成功卸载 %1。
 
 [Tasks]
-Name: "desktopicon"; Description: "创建桌面快捷方式 (Create Desktop Shortcut)"; GroupDescription: "附加选项:"
-Name: "autostart"; Description: "开机自动启动以保持桌面提醒 (Launch at Windows sign-in)"; GroupDescription: "附加选项:"; Flags: unchecked
+Name: "desktopicon"; Description: "创建桌面快捷方式"; GroupDescription: "附加选项："
+Name: "autostart"; Description: "开机自动启动以保持桌面课前提醒"; GroupDescription: "附加选项："; Flags: unchecked
 
 [Files]
 Source: "{#BuildDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs

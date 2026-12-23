@@ -6,6 +6,7 @@ import '../../models/workspace/workspace_models.dart';
 import '../../theme/app_theme.dart';
 import '../../theme/responsive.dart';
 import '../../utils/constants.dart';
+import '../course_edit_page.dart';
 
 /// DDL 作业与考试倒计时的极简新增/编辑面板（窄屏 BottomSheet，宽屏居中 Dialog）。
 class TaskEventEditorSheet extends StatefulWidget {
@@ -175,6 +176,13 @@ class _TaskEventEditorSheetState extends State<TaskEventEditorSheet> {
         return;
       }
       if (!mounted) return;
+      if (event.reminderMinutesBefore > 0) {
+        await promptAndroidReminderPermissionIfNeeded(
+          context,
+          featureLabel: event.kind == TaskEventKind.exam ? '考试' : 'DDL 任务',
+        );
+        if (!mounted) return;
+      }
     }
     Navigator.of(context).pop(event);
   }

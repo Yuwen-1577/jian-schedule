@@ -10,6 +10,7 @@ class CourseCard extends StatefulWidget {
   final double height;
   final VoidCallback? onTap;
   final void Function(Offset globalPosition)? onSecondaryTap;
+  final VoidCallback? onStackBadgeTap;
   final int? stackCount;
   final bool selected;
 
@@ -20,6 +21,7 @@ class CourseCard extends StatefulWidget {
     required this.height,
     this.onTap,
     this.onSecondaryTap,
+    this.onStackBadgeTap,
     this.stackCount,
     this.selected = false,
   });
@@ -192,9 +194,9 @@ class _CourseCardState extends State<CourseCard> {
               Positioned.fill(
                 child: Padding(
                   padding: EdgeInsets.fromLTRB(
-                    compactPhone ? 4.5 : (tightDesktop ? 6.5 : 8.5),
-                    compactPhone ? 4 : (tightDesktop ? 5.5 : 6),
-                    compactPhone ? 3 : (tightDesktop ? 4.5 : 7),
+                    compactPhone ? 4 : (tightDesktop ? 6 : 8.5),
+                    compactPhone ? 3.5 : (tightDesktop ? 5 : 6),
+                    compactPhone ? 2.5 : (tightDesktop ? 4 : 7),
                     4,
                   ),
                   child: SingleChildScrollView(
@@ -208,12 +210,14 @@ class _CourseCardState extends State<CourseCard> {
                           course.name,
                           style: TextStyle(
                             fontSize: compactPhone
-                                ? 11.5
+                                ? 11.0
                                 : (tightDesktop ? 11.8 : 12.5),
                             fontWeight: FontWeight.w600,
                             color: cs.onSurface,
-                            height: 1.25,
-                            letterSpacing: tightDesktop ? -0.25 : -0.1,
+                            height: 1.22,
+                            letterSpacing: compactPhone || tightDesktop
+                                ? -0.25
+                                : -0.1,
                           ),
                           textAlign: compactPhone
                               ? TextAlign.center
@@ -224,21 +228,21 @@ class _CourseCardState extends State<CourseCard> {
                         if (course.room.isNotEmpty) ...[
                           const SizedBox(height: 2.5),
                           Text(
-                            compactPhone
-                                ? '@${_compactRoomLabel(course.room)}'
-                                : _compactRoomLabel(course.room),
+                            _compactRoomLabel(course.room),
                             style: TextStyle(
                               fontSize: compactPhone
-                                  ? 10.5
-                                  : (tightDesktop ? 11.0 : 11.5),
+                                  ? 9.8
+                                  : (tightDesktop ? 10.6 : 11.2),
                               fontWeight: FontWeight.w500,
                               color: accentColor,
                               height: 1.2,
+                              letterSpacing: -0.2,
                             ),
                             textAlign: compactPhone
                                 ? TextAlign.center
                                 : TextAlign.left,
-                            maxLines: widget.height >= 100 ? 2 : 1,
+                            maxLines: 1,
+                            softWrap: false,
                             overflow: TextOverflow.ellipsis,
                           ),
                         ],
@@ -248,7 +252,7 @@ class _CourseCardState extends State<CourseCard> {
                           Text(
                             course.teacher,
                             style: TextStyle(
-                              fontSize: 11,
+                              fontSize: compactPhone ? 9.5 : 10.8,
                               color: cs.onSurfaceVariant,
                               height: 1.2,
                             ),
@@ -256,6 +260,7 @@ class _CourseCardState extends State<CourseCard> {
                                 ? TextAlign.center
                                 : TextAlign.left,
                             maxLines: 1,
+                            softWrap: false,
                             overflow: TextOverflow.ellipsis,
                           ),
                         ],
@@ -268,22 +273,33 @@ class _CourseCardState extends State<CourseCard> {
                 Positioned(
                   right: 3,
                   bottom: 3,
-                  child: Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 5,
-                      vertical: 1.5,
-                    ),
-                    decoration: BoxDecoration(
-                      color: accentColor,
-                      borderRadius: BorderRadius.circular(4),
-                    ),
-                    child: Text(
-                      '+${widget.stackCount! - 1}',
-                      style: TextStyle(
-                        fontSize: 10,
-                        color: badgeFg,
-                        fontWeight: FontWeight.w700,
-                        fontFeatures: tabularFigureFeatures,
+                  child: Semantics(
+                    button: true,
+                    label: '共${widget.stackCount}门重叠课程，点击切换',
+                    child: Tooltip(
+                      message: '共 ${widget.stackCount} 门重叠课程 · 点击选择或切换',
+                      child: Material(
+                        color: accentColor,
+                        borderRadius: BorderRadius.circular(5),
+                        child: InkWell(
+                          borderRadius: BorderRadius.circular(5),
+                          onTap: widget.onStackBadgeTap ?? widget.onTap,
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 6,
+                              vertical: 2,
+                            ),
+                            child: Text(
+                              '+${widget.stackCount! - 1}',
+                              style: TextStyle(
+                                fontSize: 10.5,
+                                color: badgeFg,
+                                fontWeight: FontWeight.w700,
+                                fontFeatures: tabularFigureFeatures,
+                              ),
+                            ),
+                          ),
+                        ),
                       ),
                     ),
                   ),

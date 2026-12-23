@@ -14,6 +14,7 @@ import '../../services/quiz_import_parser.dart';
 import '../../theme/app_theme.dart';
 import '../../theme/responsive.dart';
 import '../../utils/constants.dart';
+import '../../utils/time_utils.dart';
 import '../../widgets/app_toast.dart';
 import '../../widgets/desktop_window_bar.dart';
 import '../../widgets/motion_widgets.dart';
@@ -935,7 +936,7 @@ class _SubjectSpaceViewState extends State<SubjectSpaceView> {
           _EmptyPanel(
             icon: Icons.description_outlined,
             title: '还没有速记或提纲',
-            subtitle: '随手记下课堂划重点，或把外部 AI / NotebookLM 整理的 Markdown 提纲粘贴归档。',
+            subtitle: '记录课堂重点，或粘贴整理后的 Markdown 复习提纲。',
             actionLabel: '写第一篇速记',
             onAction: () => _openNoteEditor(subject),
           )
@@ -1005,10 +1006,10 @@ class _SubjectSpaceViewState extends State<SubjectSpaceView> {
                           ),
                         ],
                       ),
-                      if (note.markdown.trim().isNotEmpty) ...[
+                      if (stripMarkdownPreview(note.markdown).isNotEmpty) ...[
                         const SizedBox(height: Gap.xs),
                         Text(
-                          note.markdown.trim(),
+                          stripMarkdownPreview(note.markdown),
                           maxLines: 3,
                           overflow: TextOverflow.ellipsis,
                           style: TextStyle(
@@ -1752,21 +1753,23 @@ class _TaskEventRowCardState extends State<TaskEventRowCard> {
     final compact = widget.compact;
     final now = DateTime.now();
     final diff = event.dueAt.difference(now);
+    final todayDate = DateTime(now.year, now.month, now.day);
+    final dueDate = DateTime(
+      event.dueAt.year,
+      event.dueAt.month,
+      event.dueAt.day,
+    );
+    final calendarDays = dueDate.difference(todayDate).inDays;
     final isOverdue = !event.isDone && diff.isNegative;
-    final isUrgent = !event.isDone && !isOverdue && diff.inHours <= 48;
+    final isUrgent =
+        !event.isDone && !isOverdue && (calendarDays <= 1 || diff.inHours <= 48);
     final isExam = event.kind == TaskEventKind.exam;
 
-    final String countdown;
-    if (event.isDone) {
-      countdown = '已完成';
-    } else if (isOverdue) {
-      final days = (-diff.inHours / 24).ceil();
-      countdown = days <= 1 ? '已逾期' : '逾期 $days 天';
-    } else if (diff.inHours < 24) {
-      countdown = diff.inHours <= 1 ? '1 小时内' : '${diff.inHours} 小时后';
-    } else {
-      countdown = '剩 ${(diff.inHours / 24).ceil()} 天';
-    }
+    final countdown = formatTaskCountdown(
+      event.dueAt,
+      now: now,
+      isDone: event.isDone,
+    );
 
     final badgeColor = event.isDone
         ? ws.done

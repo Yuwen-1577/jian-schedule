@@ -354,30 +354,45 @@ class _OcrConfigSectionState extends State<OcrConfigSection> {
                 subtitle: Text(
                   settings.hasCloudServerConfig
                       ? settings.supabaseUrl
-                      : '未配置（自建后端可点击填写）',
+                      : '未配置（本地离线可用；自建后端可点击填写）',
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                 ),
                 trailing: const Icon(Icons.edit, size: 18),
                 onTap: () => _editServerConfig(context, settings),
               ),
-              if (settings.hasCloudServerConfig) ...[
-                const Divider(height: 1),
-                ListTile(
-                  leading: Icon(
-                    Icons.monitor_heart_outlined,
-                    color: cs.primary,
-                  ),
-                  title: const Text('一键诊断服务器连通性'),
-                  subtitle: const Text('探测网关、认证与托管 AI 代理延迟（不消耗额度）'),
-                  trailing: const Icon(Icons.chevron_right),
-                  onTap: () => ServerHealthDialog.show(
+              const Divider(height: 1),
+              ListTile(
+                leading: Icon(
+                  Icons.monitor_heart_outlined,
+                  color: settings.hasCloudServerConfig
+                      ? cs.primary
+                      : cs.onSurfaceVariant,
+                ),
+                title: const Text('一键诊断服务器连通性'),
+                subtitle: Text(
+                  settings.hasCloudServerConfig
+                      ? '探测网关、认证与托管 AI 代理延迟（不消耗额度）'
+                      : '请先填写上方云端服务地址后再探测连通性',
+                ),
+                trailing: const Icon(Icons.chevron_right),
+                onTap: () {
+                  if (!settings.hasCloudServerConfig) {
+                    AppToast.show(
+                      context,
+                      '尚未配置云端服务地址，请先填写 Supabase URL 与 Anon Key',
+                      isError: true,
+                    );
+                    _editServerConfig(context, settings);
+                    return;
+                  }
+                  ServerHealthDialog.show(
                     context,
                     supabaseUrl: settings.supabaseUrl,
                     supabaseAnonKey: settings.supabaseAnonKey,
-                  ),
-                ),
-              ],
+                  );
+                },
+              ),
             ],
           ),
         ),

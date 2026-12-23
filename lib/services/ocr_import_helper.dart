@@ -2,6 +2,7 @@ import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
+import '../pages/settings_page.dart';
 import '../providers/cloud_sync_provider.dart';
 import '../providers/schedule_provider.dart';
 import '../providers/settings_provider.dart';
@@ -14,8 +15,9 @@ class OcrImportHelper {
   static Future<void> importFromOcr(
     BuildContext context,
     ScheduleProvider provider,
-    SettingsProvider settings,
-  ) async {
+    SettingsProvider settings, {
+    VoidCallback? onOpenAiSettings,
+  }) async {
     final rootNavigator = Navigator.of(context, rootNavigator: true);
     var loadingOpen = false;
     try {
@@ -30,13 +32,37 @@ class OcrImportHelper {
         userAccessToken: cloud?.session?.accessToken,
       );
       if (!gatewayConfig.isReady) {
-        AppToast.show(
-          context,
-          settings.aiRouteMode.name == 'serverManaged'
-              ? '请先登录云端账号使用官方 AI 额度，或在设置中切换为自备 API Key'
-              : '请先在「设置 → AI 与云同步」配置 DeepSeek / OpenAI API Key',
-          isError: true,
+        final isServerManaged = settings.aiRouteMode.name == 'serverManaged';
+        final goConfig = await showDialog<bool>(
+          context: context,
+          builder: (ctx) => AlertDialog(
+            title: const Text('尚未配置 AI 识图引擎'),
+            content: Text(
+              isServerManaged
+                  ? '当前为官方托管模式，需先配置云端地址并登录账号；你也可以在设置中切换为「自备 API Key」直连 DeepSeek / OpenAI 视觉模型。'
+                  : '使用 AI 识图导入课表前，请先在设置中填写支持视觉识别的 API Key 与模型名称。',
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(ctx, false),
+                child: const Text('稍后再说'),
+              ),
+              FilledButton(
+                onPressed: () => Navigator.pop(ctx, true),
+                child: const Text('前往配置 AI'),
+              ),
+            ],
+          ),
         );
+        if (goConfig == true && context.mounted) {
+          if (onOpenAiSettings != null) {
+            onOpenAiSettings();
+          } else {
+            await Navigator.of(context).push(
+              MaterialPageRoute(builder: (_) => const SettingsPage()),
+            );
+          }
+        }
         return;
       }
 

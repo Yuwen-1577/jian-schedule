@@ -40,6 +40,7 @@ class SettingsProvider extends ChangeNotifier {
   bool _aiShareWorkspaceContext = true;
   bool _desktopRemindersEnabled = true;
   bool _minimizeToTray = false;
+  bool _semesterStartConfirmed = false;
   AppFontPreset _fontPreset = AppFontPreset.editorialSerif;
   bool _initialized = false;
   bool _disposed = false;
@@ -72,6 +73,7 @@ class SettingsProvider extends ChangeNotifier {
   bool get aiShareWorkspaceContext => _aiShareWorkspaceContext;
   bool get desktopRemindersEnabled => _desktopRemindersEnabled;
   bool get minimizeToTray => _minimizeToTray;
+  bool get semesterStartConfirmed => _semesterStartConfirmed;
   AppFontPreset get fontPreset => _fontPreset;
   bool get hasCloudServerConfig =>
       _supabaseUrl.trim().isNotEmpty && _supabaseAnonKey.trim().isNotEmpty;
@@ -175,6 +177,8 @@ class SettingsProvider extends ChangeNotifier {
       _desktopRemindersEnabled =
           _prefs!.getBool('desktopRemindersEnabled') ?? true;
       _minimizeToTray = _prefs!.getBool('minimizeToTray') ?? false;
+      _semesterStartConfirmed =
+          _prefs!.getBool('semesterStartConfirmed') ?? false;
       _fontPreset = AppFontPreset.fromId(_prefs!.getString('fontPreset'));
       AppTypography.setActivePreset(_fontPreset);
       NotificationService().setDesktopRemindersEnabled(
@@ -280,6 +284,13 @@ class SettingsProvider extends ChangeNotifier {
     if (DesktopWindowService.isWindowsDesktop) {
       await DesktopWindowService.instance.setMinimizeToTray(enabled);
     }
+    _safeNotify();
+  }
+
+  Future<void> markSemesterStartConfirmed([bool confirmed = true]) async {
+    if (_semesterStartConfirmed == confirmed) return;
+    _semesterStartConfirmed = confirmed;
+    await (await _ensurePrefs())?.setBool('semesterStartConfirmed', confirmed);
     _safeNotify();
   }
 

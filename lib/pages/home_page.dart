@@ -42,10 +42,19 @@ import 'workspace/today_workspace_page.dart';
 /// - Windows 横屏 (`>= 840px`)：Claude Desktop / Linear 风格常驻 220px 侧栏 + 右侧全功能工作区
 ///   （今日 / 周课表 / 课程空间 / AI 助手 / 设置均在壳内无闪烁切换，支持 Ctrl+1/2/3/4、Ctrl+J 与 Ctrl+, 快捷键）。
 class HomePage extends StatefulWidget {
-  const HomePage({super.key, this.gatewayOverride, this.dbOverride});
+  const HomePage({
+    super.key,
+    this.gatewayOverride,
+    this.dbOverride,
+    this.forceSemesterOnboarding = false,
+  });
 
   final AiGateway? gatewayOverride;
   final DatabaseService? dbOverride;
+
+  /// 仅用于自动化测试验证首次启动学期引导；生产环境自动按持久化标记与空课表条件触发。
+  @visibleForTesting
+  final bool forceSemesterOnboarding;
 
   @override
   State<HomePage> createState() => _HomePageState();
@@ -67,6 +76,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   CloudSyncProvider? _boundCloud;
   bool _suppressAutoSyncHook = false;
   bool? _lastAppliedDarkMode;
+  bool _onboardingPromptScheduled = false;
 
   AiChatProvider _resolveAiChatProvider(BuildContext context) {
     try {
@@ -400,10 +410,187 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     };
   }
 
+  void _maybePromptSemesterOnboarding(
+    ScheduleProvider? schedule,
+    SettingsProvider? settings,
+  ) {
+    if (_onboardingPromptScheduled || !mounted) return;
+    if (schedule == null || settings == null) return;
+    if (!schedule.initialized || !settings.initialized) return;
+    if (Platform.environment.containsKey('FLUTTER_TEST') &&
+        !widget.forceSemesterOnboarding) {
+      return;
+    }
+    if (settings.semesterStartConfirmed) {
+      _onboardingPromptScheduled = true;
+      return;
+    }
+    // 已有课程或多学期的老用户直接静默标记已确认，绝不打扰升级体验
+    if (schedule.courses.isNotEmpty || schedule.scheduleSets.length > 1) {
+      _onboardingPromptScheduled = true;
+      unawaited(settings.markSemesterStartConfirmed(true));
+      return;
+    }
+    _onboardingPromptScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      unawaited(_showSemesterOnboardingDialog(schedule, settings));
+    });
+  }
+
+  Future<void> _showSemesterOnboardingDialog(
+    ScheduleProvider schedule,
+    SettingsProvider settings,
+  ) async {
+    var selectedMonday = normalizeSemesterStart(schedule.semesterStart);
+    final action = await showDialog<String>(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) {
+          final cs = Theme.of(ctx).colorScheme;
+          final wsColors = WorkspaceColors.of(ctx);
+          final calcWeek = calculateCurrentTeachingWeek(selectedMonday);
+          final weekHint = calcWeek != null
+              ? '按此开学日，今天属于第 $calcWeek 周'
+              : (DateTime.now().isBefore(selectedMonday)
+                    ? '按此开学日，当前尚未开学'
+                    : '按此开学日，已超过本学期 $maxWeekCount 周');
+          return AlertDialog(
+            title: const Row(
+              children: [
+                Icon(Icons.calendar_today_outlined, size: 20),
+                SizedBox(width: 8),
+                Expanded(child: Text('确认本学期第一教学周周一')),
+              ],
+            ),
+            content: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 400),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Text(
+                    '当前教学周、单双周课程与课前提醒均以此日期为基准。若在学期中途安装，请先设为实际开学周的周一。',
+                    style: TextStyle(
+                      fontSize: 13,
+                      height: 1.5,
+                      color: cs.onSurfaceVariant,
+                    ),
+                  ),
+                  const SizedBox(height: 14),
+                  Material(
+                    color: wsColors.sidebarBg,
+                    borderRadius: BorderRadius.circular(10),
+                    child: InkWell(
+                      borderRadius: BorderRadius.circular(10),
+                      onTap: () async {
+                        final picked = await showDatePicker(
+                          context: ctx,
+                          initialDate: selectedMonday,
+                          firstDate: DateTime(2020),
+                          lastDate: DateTime(2035),
+                        );
+                        if (picked != null) {
+                          setDialogState(() {
+                            selectedMonday = normalizeSemesterStart(picked);
+                          });
+                        }
+                      },
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 14,
+                          vertical: 12,
+                        ),
+                        child: Row(
+                          children: [
+                            Icon(
+                              Icons.event_outlined,
+                              size: 20,
+                              color: cs.primary,
+                            ),
+                            const SizedBox(width: 10),
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(
+                                    '${selectedMonday.year} 年 ${selectedMonday.month} 月 ${selectedMonday.day} 日（周一）',
+                                    style: const TextStyle(
+                                      fontSize: 14.5,
+                                      fontWeight: FontWeight.w600,
+                                    ),
+                                  ),
+                                  const SizedBox(height: 2),
+                                  Text(
+                                    weekHint,
+                                    style: TextStyle(
+                                      fontSize: 12,
+                                      color: cs.primary,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                            Text(
+                              '修改',
+                              style: TextStyle(
+                                fontSize: 12.5,
+                                fontWeight: FontWeight.w600,
+                                color: cs.primary,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(ctx, 'import_bin'),
+                child: const Text('导入 WakeUp (.bin)'),
+              ),
+              FilledButton(
+                onPressed: () => Navigator.pop(ctx, 'confirm'),
+                child: const Text('确认使用'),
+              ),
+            ],
+          );
+        },
+      ),
+    );
+    if (!mounted) return;
+    await settings.markSemesterStartConfirmed(true);
+    if (!mounted) return;
+    if (action == 'import_bin') {
+      await WakeupBinImportHelper.importFromWakeupBin(context, schedule);
+      return;
+    }
+    if (selectedMonday != normalizeSemesterStart(schedule.semesterStart)) {
+      await schedule.setSemesterStart(selectedMonday);
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final ws = context.watch<WorkspaceProvider>();
     final pendingTasks = ws.pendingTaskCount;
+    ScheduleProvider? watchedSchedule;
+    SettingsProvider? watchedSettings;
+    try {
+      watchedSchedule = context.watch<ScheduleProvider>();
+    } on ProviderNotFoundException {
+      watchedSchedule = null;
+    }
+    try {
+      watchedSettings = context.watch<SettingsProvider>();
+    } on ProviderNotFoundException {
+      watchedSettings = null;
+    }
+    _maybePromptSemesterOnboarding(watchedSchedule, watchedSettings);
     final isDark = Theme.of(context).brightness == Brightness.dark;
     if (_lastAppliedDarkMode != isDark) {
       _lastAppliedDarkMode = isDark;
@@ -566,6 +753,11 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                                       onClose: () => _selectDesktopTab(
                                         _lastWorkspaceIndex,
                                       ),
+                                      onOpenAiAssistant: () => _openAiAssistant(
+                                        isDesktop: true,
+                                        initialPrompt:
+                                            '请帮我解析我上传的课表文件（.xlsx / .pdf / 截图），提取全部排课并生成确认草案。',
+                                      ),
                                     ),
                                   ],
                                 ),
@@ -671,15 +863,27 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
           );
         }
 
-        // Android 手机端（或 Windows 窗口拉窄预览手机态时自动补齐 32px 可拖拽标题栏）
-        return PopScope(
-          canPop: !(showQuickAiFab && _showQuickAiOverlay),
-          onPopInvokedWithResult: (didPop, _) {
-            if (!didPop && _showQuickAiOverlay) {
-              setState(() => _showQuickAiOverlay = false);
-            }
+        // Android 手机端（或 Windows 窗口拉窄预览手机态时自动补齐 32px 可拖拽标题栏与桌面核心快捷键）
+        return CallbackShortcuts(
+          bindings: {
+            const SingleActivator(LogicalKeyboardKey.keyK, control: true):
+                _openCommandPalette,
+            const SingleActivator(LogicalKeyboardKey.comma, control: true): () {
+              Navigator.of(context).push(
+                MaterialPageRoute(builder: (_) => const SettingsPage()),
+              );
+            },
+            const SingleActivator(LogicalKeyboardKey.keyN, control: true): () =>
+                CourseEditBottomSheet.show(context),
           },
-          child: Scaffold(
+          child: PopScope(
+            canPop: !(showQuickAiFab && _showQuickAiOverlay),
+            onPopInvokedWithResult: (didPop, _) {
+              if (!didPop && _showQuickAiOverlay) {
+                setState(() => _showQuickAiOverlay = false);
+              }
+            },
+            child: Scaffold(
             body: Column(
               children: [
                 const CompactWindowsFallbackTitleBar(),
@@ -715,6 +919,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                                     ),
                                 onOpenAiAssistant: () =>
                                     _openAiAssistant(isDesktop: false),
+                                onOpenCommandPalette: _openCommandPalette,
                               ),
                               SubjectsHubPage(
                                 onOpenAiAssistant: () =>
@@ -839,6 +1044,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
               ),
             ),
           ),
+        ),
         );
       },
     );
@@ -1092,46 +1298,49 @@ class _DesktopSidebar extends StatelessWidget {
                 final totalWeeks = maxCourseWeek.clamp(16, maxWeekCount);
                 final progress = (teachingWeek / totalWeeks).clamp(0.0, 1.0);
                 final pct = (progress * 100).round();
-                return Padding(
-                  padding: const EdgeInsets.fromLTRB(12, 0, 12, 6),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: [
-                      Row(
-                        children: [
-                          Text(
-                            '第 $teachingWeek / $totalWeeks 周',
-                            style: TextStyle(
-                              fontSize: 10.5,
-                              fontWeight: FontWeight.w500,
-                              color: cs.onSurfaceVariant,
-                              fontFeatures: tabularFigureFeatures,
+                return Tooltip(
+                  message: '基于开学日期计算的当前真实教学周进度（切换浏览其他周次不会改变）',
+                  child: Padding(
+                    padding: const EdgeInsets.fromLTRB(12, 0, 12, 6),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        Row(
+                          children: [
+                            Text(
+                              '当前第 $teachingWeek / $totalWeeks 周',
+                              style: TextStyle(
+                                fontSize: 10.5,
+                                fontWeight: FontWeight.w500,
+                                color: cs.onSurfaceVariant,
+                                fontFeatures: tabularFigureFeatures,
+                              ),
                             ),
-                          ),
-                          const Spacer(),
-                          Text(
-                            '$pct%',
-                            style: TextStyle(
-                              fontSize: 10.5,
-                              fontWeight: FontWeight.w600,
-                              color: cs.primary,
-                              fontFeatures: tabularFigureFeatures,
+                            const Spacer(),
+                            Text(
+                              '$pct%',
+                              style: TextStyle(
+                                fontSize: 10.5,
+                                fontWeight: FontWeight.w600,
+                                color: cs.primary,
+                                fontFeatures: tabularFigureFeatures,
+                              ),
                             ),
-                          ),
-                        ],
-                      ),
-                      const SizedBox(height: 3),
-                      ClipRRect(
-                        borderRadius: BorderRadius.circular(99),
-                        child: LinearProgressIndicator(
-                          value: progress,
-                          minHeight: 3,
-                          backgroundColor: cs.onSurface.withValues(alpha: 0.08),
-                          valueColor: AlwaysStoppedAnimation<Color>(cs.primary),
-                          semanticsLabel: '学期进度',
+                          ],
                         ),
-                      ),
-                    ],
+                        const SizedBox(height: 3),
+                        ClipRRect(
+                          borderRadius: BorderRadius.circular(99),
+                          child: LinearProgressIndicator(
+                            value: progress,
+                            minHeight: 3,
+                            backgroundColor: cs.onSurface.withValues(alpha: 0.08),
+                            valueColor: AlwaysStoppedAnimation<Color>(cs.primary),
+                            semanticsLabel: '学期进度',
+                          ),
+                        ),
+                      ],
+                    ),
                   ),
                 );
               },

@@ -32,11 +32,13 @@ class SchedulePage extends StatefulWidget {
     this.onOpenSubject,
     this.onOpenSettingsTab,
     this.onOpenAiAssistant,
+    this.onOpenCommandPalette,
   });
 
   final ValueChanged<String>? onOpenSubject;
   final ValueChanged<DesktopSettingsTab>? onOpenSettingsTab;
   final VoidCallback? onOpenAiAssistant;
+  final VoidCallback? onOpenCommandPalette;
 
   @override
   State<SchedulePage> createState() => _SchedulePageState();
@@ -142,11 +144,46 @@ class _SchedulePageState extends State<SchedulePage> {
     );
   }
 
+  List<Course> _overlappingCoursesInWeek(
+    ScheduleProvider provider,
+    int week,
+    Course target,
+  ) {
+    return provider.courses
+        .where(
+          (other) =>
+              other.day == target.day &&
+              other.isActiveInWeek(week) &&
+              other.startPeriod <= target.endPeriod &&
+              target.startPeriod <= other.endPeriod,
+        )
+        .toList();
+  }
+
+  void _clearSelectedIfInactiveInWeek(ScheduleProvider provider, int week) {
+    if (_selectedCourseId == null) return;
+    Course? selected;
+    for (final c in provider.courses) {
+      if (c.id == _selectedCourseId) {
+        selected = c;
+        break;
+      }
+    }
+    if (selected == null || !selected.isActiveInWeek(week)) {
+      if (mounted) {
+        setState(() => _selectedCourseId = null);
+      } else {
+        _selectedCourseId = null;
+      }
+    }
+  }
+
   Future<void> _showCourseContextMenu(
     BuildContext context,
     ScheduleProvider provider,
     Course course,
     Offset globalPosition,
+    int viewedWeek,
   ) async {
     setState(() {
       _selectedCourseId = course.id;
@@ -159,6 +196,11 @@ class _SchedulePageState extends State<SchedulePage> {
     final summary =
         ws.findSummaryById(course.subjectId) ??
         ws.findSummaryByName(course.name);
+    final overlappingOthers = _overlappingCoursesInWeek(
+      provider,
+      viewedWeek,
+      course,
+    ).where((other) => other.id != course.id).toList();
 
     final action = await showMenu<String>(
       context: context,
@@ -167,6 +209,35 @@ class _SchedulePageState extends State<SchedulePage> {
         Offset.zero & overlay.size,
       ),
       items: [
+        if (overlappingOthers.isNotEmpty) ...[
+          for (final other in overlappingOthers)
+            PopupMenuItem<String>(
+              value: 'select:${other.id}',
+              height: 36,
+              child: Row(
+                children: [
+                  Container(
+                    width: 8,
+                    height: 8,
+                    decoration: BoxDecoration(
+                      color: intToColor(other.colorValue),
+                      shape: BoxShape.circle,
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      '切换至：${other.name}',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(fontSize: 13),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          const PopupMenuDivider(height: 6),
+        ],
         if (summary != null && widget.onOpenSubject != null)
           const PopupMenuItem<String>(
             value: 'space',
@@ -220,6 +291,14 @@ class _SchedulePageState extends State<SchedulePage> {
     );
 
     if (!context.mounted || action == null) return;
+    if (action.startsWith('select:')) {
+      final targetId = action.substring('select:'.length);
+      setState(() {
+        _selectedCourseId = targetId;
+        _showInspector = true;
+      });
+      return;
+    }
     switch (action) {
       case 'space':
         if (summary != null) widget.onOpenSubject?.call(summary.subject.id);
@@ -472,6 +551,11 @@ class _SchedulePageState extends State<SchedulePage> {
                           context,
                           provider,
                           settings,
+                          onOpenAiSettings: widget.onOpenSettingsTab != null
+                              ? () => widget.onOpenSettingsTab!(
+                                    DesktopSettingsTab.ai,
+                                  )
+                              : null,
                         );
                       },
                     ),
@@ -540,7 +624,10 @@ class _SchedulePageState extends State<SchedulePage> {
                   SizedBox(
                     height: 28,
                     child: FilledButton.icon(
-                      onPressed: () => CourseEditBottomSheet.show(context),
+                      onPressed: () => CourseEditBottomSheet.show(
+                        context,
+                        initialWeeks: viewedWeek > 16 ? [viewedWeek] : null,
+                      ),
                       style: FilledButton.styleFrom(
                         padding: const EdgeInsets.symmetric(horizontal: 10),
                         textStyle: AppTypography.uiStyle(
@@ -576,8 +663,10 @@ class _SchedulePageState extends State<SchedulePage> {
                       controller: _pageController,
                       itemCount: maxWeekCount,
                       onPageChanged: (index) {
-                        provider.setWeek(index + 1);
-                        _syncWeekScroll(index + 1);
+                        final nextWeek = index + 1;
+                        provider.setWeek(nextWeek);
+                        _syncWeekScroll(nextWeek);
+                        _clearSelectedIfInactiveInWeek(provider, nextWeek);
                       },
                       itemBuilder: (context, index) => WeekGrid(
                         week: index + 1,
@@ -594,6 +683,7 @@ class _SchedulePageState extends State<SchedulePage> {
                               provider,
                               course,
                               pos,
+                              index + 1,
                             ),
                       ),
                     ),
@@ -604,7 +694,10 @@ class _SchedulePageState extends State<SchedulePage> {
                       width: 288,
                       child: _DesktopScheduleInspector(
                         course: selectedCourse,
+                        viewedWeek: viewedWeek,
                         provider: provider,
+                        onSelectCourse: (id) =>
+                            setState(() => _selectedCourseId = id),
                         onClearSelection: () =>
                             setState(() => _selectedCourseId = null),
                         onOpenSubject: widget.onOpenSubject,
@@ -642,6 +735,12 @@ class _SchedulePageState extends State<SchedulePage> {
           subtitle: '第$viewedWeek周 · ${_formatWeekRange(viewedMonday)}',
         ),
         actions: [
+          if (widget.onOpenCommandPalette != null)
+            IconButton(
+              icon: const Icon(Icons.search_rounded, size: 21),
+              tooltip: '全局搜索 (Ctrl+K)',
+              onPressed: widget.onOpenCommandPalette,
+            ),
           IconButton(
             icon: const Icon(Icons.grid_view_rounded, size: 20),
             tooltip: '全学期周次总览',
@@ -655,7 +754,10 @@ class _SchedulePageState extends State<SchedulePage> {
           IconButton(
             icon: const Icon(Icons.add),
             tooltip: '添加课程',
-            onPressed: () => CourseEditBottomSheet.show(context),
+            onPressed: () => CourseEditBottomSheet.show(
+              context,
+              initialWeeks: viewedWeek > 16 ? [viewedWeek] : null,
+            ),
           ),
           PopupMenuButton<String>(
             tooltip: '更多操作',
@@ -739,8 +841,10 @@ class _SchedulePageState extends State<SchedulePage> {
                   controller: _pageController,
                   itemCount: maxWeekCount,
                   onPageChanged: (index) {
-                    provider.setWeek(index + 1);
-                    _syncWeekScroll(index + 1);
+                    final nextWeek = index + 1;
+                    provider.setWeek(nextWeek);
+                    _syncWeekScroll(nextWeek);
+                    _clearSelectedIfInactiveInWeek(provider, nextWeek);
                   },
                   itemBuilder: (context, index) => WeekGrid(
                     week: index + 1,
@@ -1029,7 +1133,14 @@ class _SchedulePageState extends State<SchedulePage> {
       case 'import_ocr':
         if (!mounted) return;
         final settings = context.read<SettingsProvider>();
-        await OcrImportHelper.importFromOcr(context, provider, settings);
+        await OcrImportHelper.importFromOcr(
+          context,
+          provider,
+          settings,
+          onOpenAiSettings: widget.onOpenSettingsTab != null
+              ? () => widget.onOpenSettingsTab!(DesktopSettingsTab.ai)
+              : null,
+        );
       case 'time':
         if (widget.onOpenSettingsTab != null) {
           widget.onOpenSettingsTab!(DesktopSettingsTab.timetable);
@@ -1079,7 +1190,14 @@ class _SchedulePageState extends State<SchedulePage> {
       case 'import_ocr':
         if (!mounted) return;
         final settings = context.read<SettingsProvider>();
-        await OcrImportHelper.importFromOcr(context, provider, settings);
+        await OcrImportHelper.importFromOcr(
+          context,
+          provider,
+          settings,
+          onOpenAiSettings: widget.onOpenSettingsTab != null
+              ? () => widget.onOpenSettingsTab!(DesktopSettingsTab.ai)
+              : null,
+        );
         return;
       case 'time':
         await Navigator.push(
@@ -1105,6 +1223,7 @@ class _SchedulePageState extends State<SchedulePage> {
   void _goToWeek(ScheduleProvider provider, int week) {
     final targetWeek = week.clamp(1, maxWeekCount);
     provider.setWeek(targetWeek);
+    _clearSelectedIfInactiveInWeek(provider, targetWeek);
     if (_pageController.hasClients) {
       if (MediaQuery.disableAnimationsOf(context)) {
         _pageController.jumpToPage(targetWeek - 1);
@@ -1149,6 +1268,9 @@ class _SchedulePageState extends State<SchedulePage> {
     if (!weekChanged && !layoutChanged) return;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
+      if (weekChanged) {
+        _clearSelectedIfInactiveInWeek(provider, viewedWeek);
+      }
       if (_pageController.hasClients &&
           _pageController.page?.round() != viewedWeek - 1) {
         _pageController.jumpToPage(viewedWeek - 1);
@@ -1182,13 +1304,17 @@ class _SchedulePageState extends State<SchedulePage> {
 class _DesktopScheduleInspector extends StatelessWidget {
   const _DesktopScheduleInspector({
     required this.course,
+    required this.viewedWeek,
     required this.provider,
+    required this.onSelectCourse,
     required this.onClearSelection,
     this.onOpenSubject,
   });
 
   final Course? course;
+  final int viewedWeek;
   final ScheduleProvider provider;
+  final ValueChanged<String> onSelectCourse;
   final VoidCallback onClearSelection;
   final ValueChanged<String>? onOpenSubject;
 
@@ -1271,7 +1397,7 @@ class _DesktopScheduleInspector extends StatelessWidget {
                           ),
                           const SizedBox(height: Gap.md),
                           Text(
-                            '提示：双击空白格可快速新建课程',
+                            '提示：单击空白格预览，再点或双击快速新建课程',
                             style: TextStyle(
                               fontSize: 11.5,
                               color: cs.onSurfaceVariant.withValues(alpha: 0.7),
@@ -1316,6 +1442,15 @@ class _DesktopScheduleInspector extends StatelessWidget {
     }
 
     final c = course!;
+    final overlappingInWeek = provider.courses
+        .where(
+          (other) =>
+              other.day == c.day &&
+              other.isActiveInWeek(viewedWeek) &&
+              other.startPeriod <= c.endPeriod &&
+              c.startPeriod <= other.endPeriod,
+        )
+        .toList();
     final activeWs = ws;
     final summary =
         activeWs?.findSummaryById(c.subjectId) ??
@@ -1469,6 +1604,50 @@ class _DesktopScheduleInspector extends StatelessWidget {
                     ),
                   ],
                 ),
+                if (overlappingInWeek.length > 1) ...[
+                  const SizedBox(height: Gap.md),
+                  Container(
+                    padding: const EdgeInsets.all(Gap.sm),
+                    decoration: BoxDecoration(
+                      color: wsColors.cardBg,
+                      borderRadius: BorderRadius.circular(8),
+                      border: Border.all(
+                        color: wsColors.subtleBorder,
+                        width: 0.75,
+                      ),
+                    ),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          '此时段有 ${overlappingInWeek.length} 门重叠课程',
+                          style: TextStyle(
+                            fontSize: 11.5,
+                            fontWeight: FontWeight.w600,
+                            color: cs.onSurfaceVariant,
+                          ),
+                        ),
+                        const SizedBox(height: 6),
+                        Wrap(
+                          spacing: 6,
+                          runSpacing: 6,
+                          children: [
+                            for (final item in overlappingInWeek)
+                              ChoiceChip(
+                                label: Text(
+                                  item.name,
+                                  style: const TextStyle(fontSize: 11.5),
+                                ),
+                                selected: item.id == c.id,
+                                visualDensity: VisualDensity.compact,
+                                onSelected: (_) => onSelectCourse(item.id),
+                              ),
+                          ],
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
                 const SizedBox(height: Gap.md),
                 _InspectorMetaRow(
                   icon: Icons.access_time_outlined,
