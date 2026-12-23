@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:flutter_timezone/flutter_timezone.dart';
 import 'package:timezone/timezone.dart' as tz;
@@ -57,6 +58,18 @@ int normalizeCourseNotificationId(int raw) => raw & courseNotificationIdMask;
 @visibleForTesting
 int normalizeTaskNotificationId(int raw) =>
     (raw & courseNotificationIdMask) | taskNotificationIdFlag;
+
+/// 根据是否具备精确闹钟权限选择 Android 排程模式：
+/// 已授权时优先 `exactAllowWhileIdle` 以确保课前与考试提醒准点送达；
+/// 未授权时优雅降级为 `inexactAllowWhileIdle`，避免抛出异常或丢弃提醒。
+@visibleForTesting
+AndroidScheduleMode selectAndroidScheduleMode({
+  required bool canScheduleExactAlarms,
+}) {
+  return canScheduleExactAlarms
+      ? AndroidScheduleMode.exactAllowWhileIdle
+      : AndroidScheduleMode.inexactAllowWhileIdle;
+}
 
 /// 纯函数：为未完成的 DDL 与考试生成有序、受配额限制的提醒计划。
 @visibleForTesting
@@ -255,6 +268,9 @@ class NotificationService {
   String? _lastScheduleError;
 
   static const String _androidSmallIcon = '@drawable/ic_stat_schedule';
+  static const MethodChannel _systemSettingsChannel = MethodChannel(
+    'com.suda.yzune.class_schedule/system_settings',
+  );
 
   bool get isInitialized => _initialized;
   bool get desktopRemindersEnabled => _desktopRemindersEnabled;
@@ -518,6 +534,7 @@ class NotificationService {
 
     await _cancelCourseRemindersOnly();
 
+    var scheduleMode = await _resolveAndroidScheduleMode();
     String? firstError;
     int scheduledCount = 0;
     for (final plan in plans) {
@@ -526,35 +543,40 @@ class NotificationService {
           ? '${course.room}${course.teacher.isNotEmpty ? " · ${course.teacher}" : ""}'
           : (course.teacher.isNotEmpty ? course.teacher : '准备上课');
 
+      const details = NotificationDetails(
+        android: AndroidNotificationDetails(
+          'course_reminder',
+          '课程提醒',
+          channelDescription: '上课前自动提醒',
+          importance: Importance.high,
+          priority: Priority.high,
+          icon: _androidSmallIcon,
+        ),
+        iOS: DarwinNotificationDetails(
+          presentAlert: true,
+          presentBadge: true,
+          presentSound: true,
+        ),
+        macOS: DarwinNotificationDetails(
+          presentAlert: true,
+          presentBadge: true,
+          presentSound: true,
+        ),
+      );
+      final title = '${course.name} - ${course.reminderMinutesBefore}分钟后上课';
+      final scheduledDate = tz.TZDateTime.from(plan.reminderTime, tz.local);
+
       try {
-        await _plugin.zonedSchedule(
-          plan.id,
-          '${course.name} - ${course.reminderMinutesBefore}分钟后上课',
-          body,
-          tz.TZDateTime.from(plan.reminderTime, tz.local),
-          const NotificationDetails(
-            android: AndroidNotificationDetails(
-              'course_reminder',
-              '课程提醒',
-              channelDescription: '上课前自动提醒',
-              importance: Importance.high,
-              priority: Priority.high,
-              icon: _androidSmallIcon,
-            ),
-            iOS: DarwinNotificationDetails(
-              presentAlert: true,
-              presentBadge: true,
-              presentSound: true,
-            ),
-            macOS: DarwinNotificationDetails(
-              presentAlert: true,
-              presentBadge: true,
-              presentSound: true,
-            ),
-          ),
-          androidScheduleMode: AndroidScheduleMode.inexactAllowWhileIdle,
-          uiLocalNotificationDateInterpretation:
-              UILocalNotificationDateInterpretation.absoluteTime,
+        await _zonedScheduleWithFallback(
+          id: plan.id,
+          title: title,
+          body: body,
+          scheduledDate: scheduledDate,
+          details: details,
+          scheduleMode: scheduleMode,
+          onDowngradedToInexact: () {
+            scheduleMode = AndroidScheduleMode.inexactAllowWhileIdle;
+          },
           payload: course.id,
         );
         scheduledCount++;
@@ -567,7 +589,7 @@ class NotificationService {
     _lastScheduleError = firstError;
     debugPrint(
       'Scheduled $scheduledCount/${plans.length} future course reminders '
-      '(limit: $maxPendingNotifications)',
+      '(limit: $maxPendingNotifications, mode: ${scheduleMode.name})',
     );
   }
 
@@ -618,6 +640,7 @@ class NotificationService {
 
     await _cancelTaskRemindersOnly();
 
+    var scheduleMode = await _resolveAndroidScheduleMode();
     String? firstError;
     int scheduledCount = 0;
     for (final plan in plans) {
@@ -632,35 +655,40 @@ class NotificationService {
       ];
       final body = bodyParts.isEmpty ? '请及时处理该项日程' : bodyParts.join(' · ');
 
+      const details = NotificationDetails(
+        android: AndroidNotificationDetails(
+          'task_ddl_reminder',
+          'DDL 与考试提醒',
+          channelDescription: '作业截止与考试前自动提醒',
+          importance: Importance.high,
+          priority: Priority.high,
+          icon: _androidSmallIcon,
+        ),
+        iOS: DarwinNotificationDetails(
+          presentAlert: true,
+          presentBadge: true,
+          presentSound: true,
+        ),
+        macOS: DarwinNotificationDetails(
+          presentAlert: true,
+          presentBadge: true,
+          presentSound: true,
+        ),
+      );
+      final title = '$prefix · ${task.title}（$leadLabel）';
+      final scheduledDate = tz.TZDateTime.from(plan.reminderTime, tz.local);
+
       try {
-        await _plugin.zonedSchedule(
-          plan.id,
-          '$prefix · ${task.title}（$leadLabel）',
-          body,
-          tz.TZDateTime.from(plan.reminderTime, tz.local),
-          const NotificationDetails(
-            android: AndroidNotificationDetails(
-              'task_ddl_reminder',
-              'DDL 与考试提醒',
-              channelDescription: '作业截止与考试前自动提醒',
-              importance: Importance.high,
-              priority: Priority.high,
-              icon: _androidSmallIcon,
-            ),
-            iOS: DarwinNotificationDetails(
-              presentAlert: true,
-              presentBadge: true,
-              presentSound: true,
-            ),
-            macOS: DarwinNotificationDetails(
-              presentAlert: true,
-              presentBadge: true,
-              presentSound: true,
-            ),
-          ),
-          androidScheduleMode: AndroidScheduleMode.inexactAllowWhileIdle,
-          uiLocalNotificationDateInterpretation:
-              UILocalNotificationDateInterpretation.absoluteTime,
+        await _zonedScheduleWithFallback(
+          id: plan.id,
+          title: title,
+          body: body,
+          scheduledDate: scheduledDate,
+          details: details,
+          scheduleMode: scheduleMode,
+          onDowngradedToInexact: () {
+            scheduleMode = AndroidScheduleMode.inexactAllowWhileIdle;
+          },
           payload: 'task:${task.id}',
         );
         scheduledCount++;
@@ -672,7 +700,8 @@ class NotificationService {
 
     _lastScheduleError = firstError;
     debugPrint(
-      'Scheduled $scheduledCount/${plans.length} future task/exam reminders',
+      'Scheduled $scheduledCount/${plans.length} future task/exam reminders '
+      '(mode: ${scheduleMode.name})',
     );
   }
 
@@ -727,5 +756,129 @@ class NotificationService {
       return await android.areNotificationsEnabled() ?? false;
     }
     return true; // 其他平台默认可用
+  }
+
+  /// 检查 Android 是否已具备精确闹钟权限（Android 12+ `SCHEDULE_EXACT_ALARM`）。
+  /// 非 Android 平台无需单独授权，返回 true。
+  Future<bool> canScheduleExactAlarms() async {
+    if (kIsWeb) return false;
+    if (!Platform.isAndroid) return true;
+    if (!_initialized) {
+      await initialize(requestPermissionsImmediately: false);
+    }
+    final android = _plugin
+        .resolvePlatformSpecificImplementation<
+          AndroidFlutterLocalNotificationsPlugin
+        >();
+    if (android == null) return false;
+    try {
+      return await android.canScheduleExactNotifications() ?? false;
+    } catch (e) {
+      debugPrint('canScheduleExactNotifications failed: $e');
+      return false;
+    }
+  }
+
+  /// 申请 Android 精确闹钟权限（Android 12+ 拉起系统「闹钟和提醒」授权页）。
+  Future<bool> requestExactAlarmsPermission() async {
+    if (kIsWeb) return false;
+    if (!Platform.isAndroid) return true;
+    if (!_initialized) {
+      await initialize(requestPermissionsImmediately: false);
+    }
+    final android = _plugin
+        .resolvePlatformSpecificImplementation<
+          AndroidFlutterLocalNotificationsPlugin
+        >();
+    if (android == null) return false;
+    try {
+      return await android.requestExactAlarmsPermission() ?? false;
+    } catch (e) {
+      debugPrint('requestExactAlarmsPermission failed: $e');
+      return false;
+    }
+  }
+
+  /// 打开 Android 系统应用通知设置页（当通知权限被永久拒绝时引导用户手动开启）。
+  Future<bool> openSystemNotificationSettings() async {
+    if (kIsWeb || !Platform.isAndroid) return false;
+    try {
+      return await _systemSettingsChannel.invokeMethod<bool>(
+            'openNotificationSettings',
+          ) ??
+          false;
+    } on MissingPluginException {
+      return false;
+    } catch (e) {
+      debugPrint('openSystemNotificationSettings failed: $e');
+      return false;
+    }
+  }
+
+  /// 打开 Android 系统「闹钟和提醒」精确闹钟设置页（API 31+；低版本回落至应用通知设置页）。
+  Future<bool> openExactAlarmSettings() async {
+    if (kIsWeb || !Platform.isAndroid) return false;
+    try {
+      return await _systemSettingsChannel.invokeMethod<bool>(
+            'openExactAlarmSettings',
+          ) ??
+          false;
+    } on MissingPluginException {
+      return false;
+    } catch (e) {
+      debugPrint('openExactAlarmSettings failed: $e');
+      return false;
+    }
+  }
+
+  Future<AndroidScheduleMode> _resolveAndroidScheduleMode() async {
+    if (kIsWeb || !Platform.isAndroid) {
+      return AndroidScheduleMode.inexactAllowWhileIdle;
+    }
+    final canExact = await canScheduleExactAlarms();
+    return selectAndroidScheduleMode(canScheduleExactAlarms: canExact);
+  }
+
+  Future<void> _zonedScheduleWithFallback({
+    required int id,
+    required String title,
+    required String body,
+    required tz.TZDateTime scheduledDate,
+    required NotificationDetails details,
+    required AndroidScheduleMode scheduleMode,
+    required VoidCallback onDowngradedToInexact,
+    required String payload,
+  }) async {
+    try {
+      await _plugin.zonedSchedule(
+        id,
+        title,
+        body,
+        scheduledDate,
+        details,
+        androidScheduleMode: scheduleMode,
+        uiLocalNotificationDateInterpretation:
+            UILocalNotificationDateInterpretation.absoluteTime,
+        payload: payload,
+      );
+    } on PlatformException catch (e) {
+      if (scheduleMode == AndroidScheduleMode.exactAllowWhileIdle &&
+          e.code == 'exact_alarms_not_permitted') {
+        onDowngradedToInexact();
+        await _plugin.zonedSchedule(
+          id,
+          title,
+          body,
+          scheduledDate,
+          details,
+          androidScheduleMode: AndroidScheduleMode.inexactAllowWhileIdle,
+          uiLocalNotificationDateInterpretation:
+              UILocalNotificationDateInterpretation.absoluteTime,
+          payload: payload,
+        );
+        return;
+      }
+      rethrow;
+    }
   }
 }

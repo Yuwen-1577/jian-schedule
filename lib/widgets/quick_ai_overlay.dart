@@ -2,11 +2,13 @@ import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:intl/intl.dart';
 import 'package:provider/provider.dart';
 
 import '../models/ai/ai_action_plan.dart';
 import '../models/ai/ai_chat_models.dart';
 import '../models/ai/ai_context_snapshot.dart';
+import '../models/workspace/workspace_models.dart';
 import '../providers/ai_chat_provider.dart';
 import '../providers/cloud_sync_provider.dart';
 import '../providers/schedule_provider.dart';
@@ -18,6 +20,7 @@ import '../services/database_service.dart';
 import '../services/server_contracts.dart';
 import '../theme/app_theme.dart';
 import '../theme/responsive.dart';
+import '../utils/constants.dart';
 import 'ai_chat/ai_markdown_body.dart';
 import 'ai_consent_dialog.dart';
 import 'app_toast.dart';
@@ -57,6 +60,7 @@ class _QuickAiCommandOverlayState extends State<QuickAiCommandOverlay> {
   bool _committing = false;
   bool _undoing = false;
   AiChatMessage? _lastAssistantMessage;
+  String? _lastSubmittedPrompt;
 
   @override
   void initState() {
@@ -105,18 +109,21 @@ class _QuickAiCommandOverlayState extends State<QuickAiCommandOverlay> {
     );
   }
 
+  CloudSyncProvider? _tryReadCloud(BuildContext context) {
+    try {
+      return context.read<CloudSyncProvider>();
+    } on ProviderNotFoundException {
+      return null;
+    }
+  }
+
   AiGateway? _resolveEffectiveGateway(
     BuildContext context,
     SettingsProvider settings,
   ) {
     if (widget.gatewayOverride != null) return widget.gatewayOverride;
     if (settings.aiRouteMode == AiRouteMode.serverManaged) {
-      CloudSyncProvider? cloud;
-      try {
-        cloud = context.read<CloudSyncProvider>();
-      } on ProviderNotFoundException {
-        cloud = null;
-      }
+      final cloud = _tryReadCloud(context);
       final token = cloud?.session?.accessToken;
       if (token != null && token.trim().isNotEmpty) {
         final cfg = settings.buildAiGatewayConfig(userAccessToken: token);
@@ -131,11 +138,27 @@ class _QuickAiCommandOverlayState extends State<QuickAiCommandOverlay> {
     return null;
   }
 
-  Future<void> _submit() async {
+  bool _ensureGatewayReadyBeforeConsent(
+    BuildContext context,
+    SettingsProvider settings,
+    AiChatProvider chat,
+    AiGateway? effectiveGateway,
+  ) {
+    if (effectiveGateway != null || chat.hasGatewayOverride) return true;
+    final cloud = _tryReadCloud(context);
+    final cfg = settings.buildAiGatewayConfig(
+      userAccessToken: cloud?.session?.accessToken,
+    );
+    if (cfg.isReady) return true;
+    chat.reportConfigurationRequired(cfg);
+    return false;
+  }
+
+  Future<void> _submit({String? promptOverride}) async {
     final chat = context.read<AiChatProvider>();
     if (chat.isStreaming || chat.isCompacting) return;
 
-    final text = _inputCtrl.text.trim();
+    final text = (promptOverride ?? _inputCtrl.text).trim();
     if (text.isEmpty) {
       AppToast.show(context, '请先输入快捷指令或问题');
       return;
@@ -150,8 +173,13 @@ class _QuickAiCommandOverlayState extends State<QuickAiCommandOverlay> {
         AppToast.show(context, '暂无可压缩的历史对话');
         return;
       }
+      final cloud = _tryReadCloud(context);
       final needsExternalConsent =
-          effectiveGateway != null || settings.buildAiGatewayConfig().isReady;
+          effectiveGateway != null ||
+          chat.hasGatewayOverride ||
+          settings
+              .buildAiGatewayConfig(userAccessToken: cloud?.session?.accessToken)
+              .isReady;
       var consentOk = false;
       if (needsExternalConsent) {
         consentOk = await _ensureConsent(context, settings);
@@ -180,9 +208,21 @@ class _QuickAiCommandOverlayState extends State<QuickAiCommandOverlay> {
       return;
     }
 
+    // 先校验 AI 配置就绪，再弹窗授权或创建对话，避免未配置时弹授权窗/建空会话
+    if (!_ensureGatewayReadyBeforeConsent(
+      context,
+      settings,
+      chat,
+      effectiveGateway,
+    )) {
+      return;
+    }
+
     final snapshot = _buildContextSnapshot(context);
     final consented = await _ensureConsent(context, settings);
     if (!consented || !mounted) return;
+
+    _lastSubmittedPrompt = text;
 
     // 每次在快捷浮层发起独立对话（如当前浮层尚未建立专属会话则新建一条，避免覆盖用户原有会话）
     if (_lastAssistantMessage == null) {
@@ -222,6 +262,60 @@ class _QuickAiCommandOverlayState extends State<QuickAiCommandOverlay> {
     }
   }
 
+  Future<void> _retryLast() async {
+    final chat = context.read<AiChatProvider>();
+    if (chat.isStreaming || chat.isCompacting) return;
+
+    final lastMsg = _lastAssistantMessage;
+    if (lastMsg != null && lastMsg.hasError) {
+      final settings = context.read<SettingsProvider>();
+      final effectiveGateway = _resolveEffectiveGateway(context, settings);
+      if (!_ensureGatewayReadyBeforeConsent(
+        context,
+        settings,
+        chat,
+        effectiveGateway,
+      )) {
+        return;
+      }
+      final snapshot = _buildContextSnapshot(context);
+      final consented = await _ensureConsent(context, settings);
+      if (!consented || !mounted) return;
+
+      final retried = await chat.retryMessage(
+        lastMsg.id,
+        gateway: effectiveGateway,
+        settings: settings,
+        contextSnapshot: snapshot,
+        consentGranted: true,
+      );
+      if (!mounted) return;
+      if (retried != null) {
+        if (!retried.hasError &&
+            _lastSubmittedPrompt != null &&
+            _inputCtrl.text.trim() == _lastSubmittedPrompt) {
+          _inputCtrl.clear();
+        }
+        setState(() => _lastAssistantMessage = retried);
+      } else {
+        for (final m in chat.activeMessages.reversed) {
+          if (!m.isArchived &&
+              m.isAssistant &&
+              m.entryType == AiMessageEntryType.message) {
+            setState(() => _lastAssistantMessage = m);
+            break;
+          }
+        }
+      }
+      return;
+    }
+
+    final prevPrompt = _lastSubmittedPrompt;
+    if (prevPrompt != null && prevPrompt.isNotEmpty) {
+      await _submit(promptOverride: prevPrompt);
+    }
+  }
+
   Future<void> _commitInlinePlan() async {
     final msg = _lastAssistantMessage;
     final plan = msg?.plan;
@@ -249,7 +343,14 @@ class _QuickAiCommandOverlayState extends State<QuickAiCommandOverlay> {
       AppToast.show(context, result.buildSummaryMessage());
     } catch (e) {
       if (mounted) {
-        AppToast.show(context, '写入失败：$e', isError: true);
+        AppToast.show(
+          context,
+          UnifiedAiGateway.sanitizeUserErrorMessage(
+            e,
+            fallback: '写入失败，请稍后重试',
+          ),
+          isError: true,
+        );
       }
     } finally {
       if (mounted) setState(() => _committing = false);
@@ -281,7 +382,14 @@ class _QuickAiCommandOverlayState extends State<QuickAiCommandOverlay> {
       AppToast.show(context, undoResult.buildSummaryMessage());
     } catch (e) {
       if (mounted) {
-        AppToast.show(context, '撤销失败：$e', isError: true);
+        AppToast.show(
+          context,
+          UnifiedAiGateway.sanitizeUserErrorMessage(
+            e,
+            fallback: '撤销失败，请稍后重试',
+          ),
+          isError: true,
+        );
       }
     } finally {
       if (mounted) setState(() => _undoing = false);
@@ -310,6 +418,65 @@ class _QuickAiCommandOverlayState extends State<QuickAiCommandOverlay> {
     ];
     if (parts.isEmpty) return plan.summary;
     return parts.join(' · ');
+  }
+
+  List<({String text, bool hasWarning})> _buildCompactPreviewItems(
+    AiActionPlan plan, {
+    int maxItems = 3,
+  }) {
+    final items = <({String text, bool hasWarning})>[];
+
+    void addItem(String text, {bool hasWarning = false}) {
+      if (items.length < maxItems) {
+        items.add((text: text, hasWarning: hasWarning));
+      }
+    }
+
+    for (final slot in plan.scheduleSlots) {
+      final dayLabel = slot.day >= 1 && slot.day <= 7
+          ? '周${weekdayShortNames[slot.day - 1]}'
+          : '周?';
+      final tag = slot.isReschedule ? '调课' : '排课';
+      final warn = slot.validationWarning ?? slot.conflictWarning;
+      addItem(
+        '[$tag] ${slot.subjectName} · $dayLabel 第${slot.startPeriod}-${slot.endPeriod}节'
+        '${slot.room.isNotEmpty ? ' · ${slot.room}' : ''}'
+        '${warn != null ? '（需核对）' : ''}',
+        hasWarning: warn != null,
+      );
+    }
+    for (final task in plan.taskEvents) {
+      final kindTag = task.event.kind == TaskEventKind.exam ? '考试' : 'DDL';
+      final dueStr = DateFormat('MM-dd HH:mm').format(task.event.dueAt);
+      final warn = task.validationWarning != null || task.isPossibleDuplicate;
+      final prefix = (task.subjectName?.trim().isNotEmpty ?? false)
+          ? '${task.subjectName} · '
+          : '';
+      addItem(
+        '[$kindTag] $prefix${task.event.title}（$dueStr）'
+        '${warn ? '（需核对）' : ''}',
+        hasWarning: warn,
+      );
+    }
+    for (final note in plan.courseNotes) {
+      addItem(
+        '[速记] ${note.subjectName} · ${note.note.title}',
+        hasWarning: note.validationWarning != null,
+      );
+    }
+    for (final quiz in plan.quizQuestions) {
+      addItem(
+        '[题目] ${quiz.subjectName} · ${quiz.question.stem}',
+        hasWarning: quiz.validationWarning != null,
+      );
+    }
+    for (final subj in plan.subjects) {
+      addItem(
+        '[课程] ${subj.name}${subj.teacher.isNotEmpty ? ' · ${subj.teacher}' : ''}',
+        hasWarning: subj.validationWarning != null,
+      );
+    }
+    return items;
   }
 
   @override
@@ -527,138 +694,147 @@ class _QuickAiCommandOverlayState extends State<QuickAiCommandOverlay> {
 
                           if (chat.isStreaming) ...[
                             const SizedBox(height: 10),
-                            Container(
-                              padding: const EdgeInsets.all(10),
-                              decoration: BoxDecoration(
-                                color: cs.surfaceContainerLow,
-                                borderRadius: BorderRadius.circular(10),
-                                border: Border.all(
-                                  color: wsColors.subtleBorder,
-                                  width: 0.75,
+                            Semantics(
+                              liveRegion: true,
+                              child: Container(
+                                padding: const EdgeInsets.all(10),
+                                decoration: BoxDecoration(
+                                  color: cs.surfaceContainerLow,
+                                  borderRadius: BorderRadius.circular(10),
+                                  border: Border.all(
+                                    color: wsColors.subtleBorder,
+                                    width: 0.75,
+                                  ),
                                 ),
-                              ),
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                  Row(
-                                    children: [
-                                      const SizedBox(
-                                        width: 13,
-                                        height: 13,
-                                        child: CircularProgressIndicator(
-                                          strokeWidth: 2,
-                                        ),
-                                      ),
-                                      const SizedBox(width: 8),
-                                      Expanded(
-                                        child: Text(
-                                          chat.stageStatus.isNotEmpty
-                                              ? chat.stageStatus
-                                              : '正在思考…',
-                                          maxLines: 1,
-                                          overflow: TextOverflow.ellipsis,
-                                          style: AppTypography.uiStyle(
-                                            fontSize: 12,
-                                            fontWeight: FontWeight.w600,
-                                            color: cs.primary,
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Row(
+                                      children: [
+                                        const SizedBox(
+                                          width: 13,
+                                          height: 13,
+                                          child: CircularProgressIndicator(
+                                            strokeWidth: 2,
                                           ),
+                                        ),
+                                        const SizedBox(width: 8),
+                                        Expanded(
+                                          child: Text(
+                                            chat.stageStatus.isNotEmpty
+                                                ? chat.stageStatus
+                                                : '正在思考…',
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: AppTypography.uiStyle(
+                                              fontSize: 12,
+                                              fontWeight: FontWeight.w600,
+                                              color: cs.primary,
+                                            ),
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                    if (chat.activeToolCalls.isNotEmpty) ...[
+                                      const SizedBox(height: 8),
+                                      Wrap(
+                                        spacing: 6,
+                                        runSpacing: 6,
+                                        children: [
+                                          for (final item
+                                              in chat.activeToolCalls)
+                                            ConstrainedBox(
+                                              constraints: const BoxConstraints(
+                                                maxWidth: 260,
+                                              ),
+                                              child: Container(
+                                                padding:
+                                                    const EdgeInsets.symmetric(
+                                                      horizontal: 8,
+                                                      vertical: 3,
+                                                    ),
+                                                decoration: BoxDecoration(
+                                                  color: item.isError
+                                                      ? cs.error.withValues(
+                                                          alpha: 0.08,
+                                                        )
+                                                      : wsColors.cardBg,
+                                                  borderRadius:
+                                                      BorderRadius.circular(
+                                                        999,
+                                                      ),
+                                                  border: Border.all(
+                                                    color: item.isError
+                                                        ? cs.error.withValues(
+                                                            alpha: 0.35,
+                                                          )
+                                                        : wsColors.subtleBorder,
+                                                    width: 0.75,
+                                                  ),
+                                                ),
+                                                child: Row(
+                                                  mainAxisSize:
+                                                      MainAxisSize.min,
+                                                  children: [
+                                                    if (!item.isCompleted)
+                                                      const SizedBox(
+                                                        width: 11,
+                                                        height: 11,
+                                                        child:
+                                                            CircularProgressIndicator(
+                                                              strokeWidth: 1.8,
+                                                            ),
+                                                      )
+                                                    else
+                                                      Icon(
+                                                        item.isError
+                                                            ? Icons
+                                                                  .error_outline
+                                                            : Icons
+                                                                  .check_circle_outline,
+                                                        size: 12.5,
+                                                        color: item.isError
+                                                            ? cs.error
+                                                            : wsColors.done,
+                                                      ),
+                                                    const SizedBox(width: 4),
+                                                    Flexible(
+                                                      child: Text(
+                                                        item.label,
+                                                        maxLines: 1,
+                                                        overflow: TextOverflow
+                                                            .ellipsis,
+                                                        style:
+                                                            AppTypography.uiStyle(
+                                                              fontSize: 11,
+                                                              color:
+                                                                  item.isError
+                                                                  ? cs.error
+                                                                  : cs.onSurfaceVariant,
+                                                            ),
+                                                      ),
+                                                    ),
+                                                  ],
+                                                ),
+                                              ),
+                                            ),
+                                        ],
+                                      ),
+                                    ],
+                                    if (chat.streamingText.isNotEmpty) ...[
+                                      const SizedBox(height: 6),
+                                      Text(
+                                        chat.streamingText,
+                                        maxLines: 4,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: AppTypography.uiStyle(
+                                          fontSize: 12.5,
+                                          color: cs.onSurface,
                                         ),
                                       ),
                                     ],
-                                  ),
-                                  if (chat.activeToolCalls.isNotEmpty) ...[
-                                    const SizedBox(height: 8),
-                                    Wrap(
-                                      spacing: 6,
-                                      runSpacing: 6,
-                                      children: [
-                                        for (final item in chat.activeToolCalls)
-                                          ConstrainedBox(
-                                            constraints: const BoxConstraints(
-                                              maxWidth: 260,
-                                            ),
-                                            child: Container(
-                                              padding:
-                                                  const EdgeInsets.symmetric(
-                                                    horizontal: 8,
-                                                    vertical: 3,
-                                                  ),
-                                              decoration: BoxDecoration(
-                                                color: item.isError
-                                                    ? cs.error.withValues(
-                                                        alpha: 0.08,
-                                                      )
-                                                    : wsColors.cardBg,
-                                                borderRadius:
-                                                    BorderRadius.circular(999),
-                                                border: Border.all(
-                                                  color: item.isError
-                                                      ? cs.error.withValues(
-                                                          alpha: 0.35,
-                                                        )
-                                                      : wsColors.subtleBorder,
-                                                  width: 0.75,
-                                                ),
-                                              ),
-                                              child: Row(
-                                                mainAxisSize: MainAxisSize.min,
-                                                children: [
-                                                  if (!item.isCompleted)
-                                                    const SizedBox(
-                                                      width: 11,
-                                                      height: 11,
-                                                      child:
-                                                          CircularProgressIndicator(
-                                                            strokeWidth: 1.8,
-                                                          ),
-                                                    )
-                                                  else
-                                                    Icon(
-                                                      item.isError
-                                                          ? Icons.error_outline
-                                                          : Icons
-                                                                .check_circle_outline,
-                                                      size: 12.5,
-                                                      color: item.isError
-                                                          ? cs.error
-                                                          : wsColors.done,
-                                                    ),
-                                                  const SizedBox(width: 4),
-                                                  Flexible(
-                                                    child: Text(
-                                                      item.label,
-                                                      maxLines: 1,
-                                                      overflow:
-                                                          TextOverflow.ellipsis,
-                                                      style:
-                                                          AppTypography.uiStyle(
-                                                            fontSize: 11,
-                                                            color: item.isError
-                                                                ? cs.error
-                                                                : cs.onSurfaceVariant,
-                                                          ),
-                                                    ),
-                                                  ),
-                                                ],
-                                              ),
-                                            ),
-                                          ),
-                                      ],
-                                    ),
                                   ],
-                                  if (chat.streamingText.isNotEmpty) ...[
-                                    const SizedBox(height: 6),
-                                    Text(
-                                      chat.streamingText,
-                                      maxLines: 4,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: AppTypography.uiStyle(
-                                        fontSize: 12.5,
-                                        color: cs.onSurface,
-                                      ),
-                                    ),
-                                  ],
-                                ],
+                                ),
                               ),
                             ),
                           ] else if (_lastAssistantMessage != null) ...[
@@ -668,6 +844,7 @@ class _QuickAiCommandOverlayState extends State<QuickAiCommandOverlay> {
                               _lastAssistantMessage!,
                               cs,
                               wsColors,
+                              chat,
                             ),
                           ],
 
@@ -675,7 +852,13 @@ class _QuickAiCommandOverlayState extends State<QuickAiCommandOverlay> {
                               (_lastAssistantMessage == null ||
                                   !_lastAssistantMessage!.hasError)) ...[
                             const SizedBox(height: 10),
-                            _buildErrorBox(context, chat.errorMessage!, cs),
+                            _buildErrorBox(
+                              context,
+                              chat.errorMessage!,
+                              cs,
+                              statusCode: chat.errorStatusCode,
+                              isStreaming: chat.isStreaming,
+                            ),
                           ],
                         ],
                       ),
@@ -720,26 +903,35 @@ class _QuickAiCommandOverlayState extends State<QuickAiCommandOverlay> {
                           ),
                         ),
                         const SizedBox(width: 6),
-                        Material(
-                          color: chat.isStreaming ? cs.error : cs.primary,
-                          shape: const CircleBorder(),
-                          child: InkWell(
-                            key: const Key('quick_ai_send_btn'),
-                            customBorder: const CircleBorder(),
-                            onTap: chat.isStreaming
-                                ? () => chat.cancelActive()
-                                : _submit,
-                            child: SizedBox(
-                              width: 32,
-                              height: 32,
-                              child: Icon(
-                                chat.isStreaming
-                                    ? Icons.stop_rounded
-                                    : Icons.arrow_upward_rounded,
-                                size: 17,
-                                color: chat.isStreaming
-                                    ? cs.onError
-                                    : cs.onPrimary,
+                        Tooltip(
+                          message: chat.isStreaming
+                              ? '停止生成'
+                              : '发送快捷指令 (Ctrl+Enter)',
+                          child: Semantics(
+                            button: true,
+                            label: chat.isStreaming ? '停止生成' : '发送快捷指令',
+                            child: Material(
+                              color: chat.isStreaming ? cs.error : cs.primary,
+                              shape: const CircleBorder(),
+                              child: InkWell(
+                                key: const Key('quick_ai_send_btn'),
+                                customBorder: const CircleBorder(),
+                                onTap: chat.isStreaming
+                                    ? () => chat.cancelActive()
+                                    : _submit,
+                                child: SizedBox(
+                                  width: 32,
+                                  height: 32,
+                                  child: Icon(
+                                    chat.isStreaming
+                                        ? Icons.stop_rounded
+                                        : Icons.arrow_upward_rounded,
+                                    size: 17,
+                                    color: chat.isStreaming
+                                        ? cs.onError
+                                        : cs.onPrimary,
+                                  ),
+                                ),
                               ),
                             ),
                           ),
@@ -779,9 +971,16 @@ class _QuickAiCommandOverlayState extends State<QuickAiCommandOverlay> {
     AiChatMessage msg,
     ColorScheme cs,
     WorkspaceColors wsColors,
+    AiChatProvider chat,
   ) {
     if (msg.hasError) {
-      return _buildErrorBox(context, msg.errorMessage!, cs);
+      return _buildErrorBox(
+        context,
+        msg.errorMessage!,
+        cs,
+        statusCode: chat.errorStatusCode,
+        isStreaming: chat.isStreaming,
+      );
     }
 
     final plan = msg.plan;
@@ -817,6 +1016,14 @@ class _QuickAiCommandOverlayState extends State<QuickAiCommandOverlay> {
     final committed = msg.commitStatus == AiChatCommitStatus.committed;
     final undone = msg.commitStatus == AiChatCommitStatus.undone;
     final ambiguous = plan.hasUnresolvedAmbiguity;
+    final previewItems = _buildCompactPreviewItems(plan, maxItems: 3);
+    final hiddenCount = (plan.totalCount - previewItems.length).clamp(0, 999);
+    final hasWarningsOrDuplicates =
+        plan.subjects.any((e) => !e.isValid) ||
+        plan.scheduleSlots.any((e) => !e.isValid) ||
+        plan.taskEvents.any((e) => !e.isValid || e.isPossibleDuplicate) ||
+        plan.courseNotes.any((e) => !e.isValid) ||
+        plan.quizQuestions.any((e) => !e.isValid);
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -852,10 +1059,70 @@ class _QuickAiCommandOverlayState extends State<QuickAiCommandOverlay> {
                   color: cs.onSurfaceVariant,
                 ),
               ),
+              if (previewItems.isNotEmpty) ...[
+                const SizedBox(height: 6),
+                for (final item in previewItems)
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 3),
+                    child: Row(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Icon(
+                          item.hasWarning
+                              ? Icons.warning_amber_rounded
+                              : Icons.subdirectory_arrow_right_rounded,
+                          size: 13,
+                          color: item.hasWarning
+                              ? wsColors.exam
+                              : cs.onSurfaceVariant,
+                        ),
+                        const SizedBox(width: 4),
+                        Expanded(
+                          child: Text(
+                            item.text,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: AppTypography.uiStyle(
+                              fontSize: 11.5,
+                              color: item.hasWarning
+                                  ? wsColors.exam
+                                  : cs.onSurface,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                if (hiddenCount > 0)
+                  Text(
+                    '…另有 $hiddenCount 项，可在完整 AI 中展开全部审阅',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: AppTypography.uiStyle(
+                      fontSize: 11,
+                      color: cs.onSurfaceVariant,
+                    ),
+                  ),
+              ],
               if (ambiguous && !committed && !undone) ...[
                 const SizedBox(height: 6),
                 Text(
                   '存在同名/模糊课程需要归属消歧，请前往完整 AI 界面确认后写入。',
+                  style: AppTypography.uiStyle(
+                    fontSize: 11.5,
+                    color: wsColors.exam,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ] else if (!committed &&
+                  !undone &&
+                  !ambiguous &&
+                  plan.selectedCount == 0) ...[
+                const SizedBox(height: 6),
+                Text(
+                  hasWarningsOrDuplicates
+                      ? '当前 0 项可直接写入（包含待补全或疑似重复条目），请前往完整 AI 界面修正或勾选后再写入。'
+                      : '当前未勾选任何写入项（0 项），请前往完整 AI 界面确认后再写入。',
                   style: AppTypography.uiStyle(
                     fontSize: 11.5,
                     color: wsColors.exam,
@@ -920,6 +1187,12 @@ class _QuickAiCommandOverlayState extends State<QuickAiCommandOverlay> {
                           : const Icon(Icons.check_rounded, size: 15),
                       label: Text('确认写入 (${plan.selectedCount} 项)'),
                     ),
+                  ] else ...[
+                    FilledButton.tonalIcon(
+                      onPressed: _jumpToFullAi,
+                      icon: const Icon(Icons.fact_check_outlined, size: 15),
+                      label: const Text('去完整 AI 核对'),
+                    ),
                   ],
                   TextButton(
                     onPressed: _jumpToFullAi,
@@ -934,34 +1207,66 @@ class _QuickAiCommandOverlayState extends State<QuickAiCommandOverlay> {
     );
   }
 
-  Widget _buildErrorBox(BuildContext context, String msg, ColorScheme cs) {
-    final isConfigErr =
-        msg.contains('设置') || msg.contains('API') || msg.contains('登录');
-    return Container(
-      padding: const EdgeInsets.all(10),
-      decoration: BoxDecoration(
-        color: cs.error.withValues(alpha: 0.08),
-        borderRadius: BorderRadius.circular(8),
-        border: Border.all(color: cs.error.withValues(alpha: 0.3), width: 0.75),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Text(
-            msg,
-            style: AppTypography.uiStyle(fontSize: 12, color: cs.error),
+  Widget _buildErrorBox(
+    BuildContext context,
+    String msg,
+    ColorScheme cs, {
+    int? statusCode,
+    bool isStreaming = false,
+  }) {
+    final isConfigErr = UnifiedAiGateway.isAuthOrQuotaErrorMessage(
+      msg,
+      statusCode: statusCode,
+    );
+    final canRetry =
+        !isStreaming &&
+        ((_lastAssistantMessage?.hasError ?? false) ||
+            (_lastSubmittedPrompt?.isNotEmpty ?? false));
+    return Semantics(
+      liveRegion: true,
+      child: Container(
+        padding: const EdgeInsets.all(10),
+        decoration: BoxDecoration(
+          color: cs.error.withValues(alpha: 0.08),
+          borderRadius: BorderRadius.circular(8),
+          border: Border.all(
+            color: cs.error.withValues(alpha: 0.3),
+            width: 0.75,
           ),
-          if (isConfigErr && widget.onOpenAiSettings != null) ...[
-            const SizedBox(height: 6),
-            OutlinedButton(
-              onPressed: () {
-                widget.onClose();
-                widget.onOpenAiSettings!();
-              },
-              child: const Text('AI 设置'),
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              msg,
+              style: AppTypography.uiStyle(fontSize: 12, color: cs.error),
             ),
+            if (canRetry ||
+                (isConfigErr && widget.onOpenAiSettings != null)) ...[
+              const SizedBox(height: 6),
+              Wrap(
+                spacing: 8,
+                runSpacing: 6,
+                children: [
+                  if (canRetry)
+                    OutlinedButton.icon(
+                      onPressed: _retryLast,
+                      icon: const Icon(Icons.refresh_rounded, size: 14),
+                      label: const Text('重试'),
+                    ),
+                  if (isConfigErr && widget.onOpenAiSettings != null)
+                    OutlinedButton(
+                      onPressed: () {
+                        widget.onClose();
+                        widget.onOpenAiSettings!();
+                      },
+                      child: const Text('前往 AI 设置'),
+                    ),
+                ],
+              ),
+            ],
           ],
-        ],
+        ),
       ),
     );
   }

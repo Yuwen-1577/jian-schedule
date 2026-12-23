@@ -27,10 +27,13 @@ class AiTurnGroup {
 
   int get messageCount => 1 + tailMessages.length;
 
-  int estimateTokens() => allMessages.fold<int>(
-    0,
-    (sum, msg) => sum + TokenEstimator.estimateMessage(msg),
-  );
+  int estimateTokens() {
+    var total = TokenEstimator.estimateMessage(userMessage);
+    for (final msg in tailMessages) {
+      total += TokenEstimator.estimateMessage(msg);
+    }
+    return total;
+  }
 }
 
 /// 由 Append-Only SQLite 账本派生的 KV-Cache 友好请求上下文窗口。
@@ -150,32 +153,43 @@ class CompactionPolicy {
 
     final targetBudget = (usage.contextWindowLimit * targetPostCompactRatio)
         .round();
-    final maxKeep = activeTurns.length - 2;
+    final turnCount = activeTurns.length;
+    final maxKeep = turnCount - 2;
     var keepCount = keepRecentTurns < maxKeep ? keepRecentTurns : maxKeep;
     final floorKeep = minKeepRecentTurns < 1 ? 1 : minKeepRecentTurns;
 
+    // 单遍 O(N) 预计算每轮 Token，避免 while 循环中重复切片与 O(N²) 重算
+    final turnTokens = List<int>.generate(
+      turnCount,
+      (i) => activeTurns[i].estimateTokens(),
+      growable: false,
+    );
+    var totalTurnTokens = 0;
+    for (final t in turnTokens) {
+      totalTurnTokens += t;
+    }
+
+    var keptTurnTokens = 0;
+    for (var i = turnCount - keepCount; i < turnCount; i++) {
+      keptTurnTokens += turnTokens[i];
+    }
+
+    final fixedPostCompactTokens =
+        baseSystemAndToolsTokens + estimatedSummaryTokens;
+
     while (keepCount > floorKeep) {
-      final kept = activeTurns.sublist(activeTurns.length - keepCount);
-      final keptTokens =
-          baseSystemAndToolsTokens +
-          estimatedSummaryTokens +
-          _sumTurnTokens(kept);
-      if (keptTokens <= targetBudget) break;
+      if (fixedPostCompactTokens + keptTurnTokens <= targetBudget) break;
+      keptTurnTokens -= turnTokens[turnCount - keepCount];
       keepCount--;
     }
 
-    if (keepCount > 1) {
-      final kept = activeTurns.sublist(activeTurns.length - keepCount);
-      final keptTokens =
-          baseSystemAndToolsTokens +
-          estimatedSummaryTokens +
-          _sumTurnTokens(kept);
-      if (keptTokens > targetBudget) {
-        keepCount = 1;
-      }
+    if (keepCount > 1 &&
+        fixedPostCompactTokens + keptTurnTokens > targetBudget) {
+      keepCount = 1;
+      keptTurnTokens = turnTokens[turnCount - 1];
     }
 
-    final splitIndex = activeTurns.length - keepCount;
+    final splitIndex = turnCount - keepCount;
     final turnsToCompact = activeTurns.sublist(0, splitIndex);
     final turnsToKeep = activeTurns.sublist(splitIndex);
 
@@ -187,7 +201,7 @@ class CompactionPolicy {
       );
     }
 
-    final compactedTokens = _sumTurnTokens(turnsToCompact);
+    final compactedTokens = totalTurnTokens - keptTurnTokens;
     final netSavings = compactedTokens - estimatedSummaryTokens;
     if (netSavings < minNetSavingsTokens) {
       return CompactionPlan(
@@ -197,10 +211,10 @@ class CompactionPolicy {
       );
     }
 
-    final sourceCount = turnsToCompact.fold<int>(
-      0,
-      (sum, t) => sum + t.messageCount,
-    );
+    var sourceCount = 0;
+    for (final t in turnsToCompact) {
+      sourceCount += t.messageCount;
+    }
     return CompactionPlan(
       shouldCompact: true,
       compactedThroughSeq: turnsToCompact.last.lastSeq,
@@ -260,6 +274,7 @@ class ContextWindowBuilder {
   static const int maxToolResultSummaryChars = 800;
   static const int maxMessageSummaryChars = 1600;
   static const int maxCompactionPromptInputChars = 24000;
+  static final RegExp _whitespaceRx = RegExp(r'\s+');
 
   /// 将唯一静态 `systemPrompt` 与最新压缩摘要合并为 `messages[0]`（`index >= 1` 绝不生成 `system`）。
   static String buildEffectiveSystemPrompt(
@@ -418,9 +433,6 @@ class ContextWindowBuilder {
     List<AiToolDefinition> tools = const [],
     int? contextWindowLimitOverride,
   }) {
-    final configuredLimit =
-        contextWindowLimitOverride ?? conversation?.contextWindowLimit ?? 64000;
-    final limit = configuredLimit > 0 ? configuredLimit : 64000;
     final latestCompactionSeq =
         latestCompaction?.compactedThroughSeq ??
         conversation?.latestCompactionSeq ??
@@ -429,20 +441,43 @@ class ContextWindowBuilder {
       systemPrompt,
       latestCompaction,
     );
-    final baseTokens = TokenEstimator.basePromptTokens(effectiveSystem0, tools);
-
     final activeAfterCompact = _filterActiveAfterCompaction(
       messages,
       latestCompactionSeq,
     );
+    return _estimateUsageWithPrecomputed(
+      effectiveSystem0: effectiveSystem0,
+      activeAfterCompact: activeAfterCompact,
+      latestCompactionSeq: latestCompactionSeq,
+      conversation: conversation,
+      tools: tools,
+      contextWindowLimitOverride: contextWindowLimitOverride,
+    );
+  }
+
+  static ContextUsageSnapshot _estimateUsageWithPrecomputed({
+    required String effectiveSystem0,
+    required List<AiChatMessage> activeAfterCompact,
+    required int latestCompactionSeq,
+    AiChatConversation? conversation,
+    List<AiToolDefinition> tools = const [],
+    int? contextWindowLimitOverride,
+  }) {
+    final configuredLimit =
+        contextWindowLimitOverride ?? conversation?.contextWindowLimit ?? 64000;
+    final limit = configuredLimit > 0 ? configuredLimit : 64000;
+    final baseTokens = TokenEstimator.basePromptTokens(effectiveSystem0, tools);
 
     final lastTotalTokens = conversation?.lastTotalTokens ?? 0;
     final lastUsageSeq = conversation?.lastUsageSeq ?? 0;
 
     if (lastTotalTokens > 0 && lastUsageSeq > latestCompactionSeq) {
-      final deltaAfterUsage = activeAfterCompact
-          .where((m) => m.seq > lastUsageSeq)
-          .fold<int>(0, (sum, m) => sum + TokenEstimator.estimateMessage(m));
+      var deltaAfterUsage = 0;
+      for (final m in activeAfterCompact) {
+        if (m.seq > lastUsageSeq) {
+          deltaAfterUsage += TokenEstimator.estimateMessage(m);
+        }
+      }
       final currentTokens = lastTotalTokens + deltaAfterUsage;
       final sinceCompaction = currentTokens - baseTokens;
       return ContextUsageSnapshot(
@@ -454,10 +489,10 @@ class ContextWindowBuilder {
       );
     }
 
-    final activeMessageTokens = activeAfterCompact.fold<int>(
-      0,
-      (sum, m) => sum + TokenEstimator.estimateMessage(m),
-    );
+    var activeMessageTokens = 0;
+    for (final m in activeAfterCompact) {
+      activeMessageTokens += TokenEstimator.estimateMessage(m);
+    }
     return ContextUsageSnapshot(
       currentTokens: baseTokens + activeMessageTokens,
       contextWindowLimit: limit,
@@ -553,11 +588,11 @@ class ContextWindowBuilder {
       }
     }
 
-    final usage = estimateUsage(
-      systemPrompt: systemPrompt,
-      messages: messages,
+    final usage = _estimateUsageWithPrecomputed(
+      effectiveSystem0: effectiveSystem0,
+      activeAfterCompact: activeAfterCompact,
+      latestCompactionSeq: cutoffSeq,
       conversation: conversation,
-      latestCompaction: latestCompaction,
       tools: tools,
     );
 
@@ -713,7 +748,7 @@ class ContextWindowBuilder {
   }
 
   static String _singleLine(String text, int maxChars) {
-    final normalized = text.replaceAll(RegExp(r'\s+'), ' ').trim();
+    final normalized = text.replaceAll(_whitespaceRx, ' ').trim();
     if (normalized.isEmpty) return '（无文本）';
     return normalized.length <= maxChars
         ? normalized

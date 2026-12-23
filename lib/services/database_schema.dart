@@ -413,7 +413,34 @@ class WorkspaceDatabaseSchema {
       'ON quiz_attempts (question_id, is_wrong)',
     );
 
+    await ensurePerformanceIndexes(db);
     await ensureUniqueConstraints(db);
+  }
+
+  /// 幂等补齐热查询与同步脏标覆盖索引（兼容存量 v7 数据库，不改动表结构或版本号）。
+  static Future<void> ensurePerformanceIndexes(DatabaseExecutor db) async {
+    // task_events 按课程聚合未完成计数（getSubjectStatsBySemester / deleteSubject / rollback）
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_tasks_subject_active '
+      'ON task_events (subject_id, deleted_at, is_done)',
+    );
+    // task_events 按学期 + 课程筛选（getTaskEvents）
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_tasks_semester_subject '
+      'ON task_events (semester_id, subject_id, deleted_at)',
+    );
+    // course_notes 按课程聚合计数与排序（覆盖 deleted_at 过滤）
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_notes_subject_active '
+      'ON course_notes (subject_id, deleted_at, is_pinned, updated_at)',
+    );
+    // 8 张云同步业务表的脏记录计数与拉取索引（覆盖 sync_status 与 owner_id）
+    for (final table in syncableTables) {
+      await db.execute(
+        'CREATE INDEX IF NOT EXISTS idx_${table}_sync_status '
+        'ON $table (sync_status, owner_id)',
+      );
+    }
   }
 
   static final Expando<bool> _aiChatTablesEnsured = Expando<bool>(

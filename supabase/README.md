@@ -4,6 +4,7 @@
 
 - `schema.sql`：新项目全量初始化模板。
 - `migrations/20261205_v3_hardening.sql`：已上线老库的安全升级迁移。
+- `migrations/20261224_quota_replay_and_sync_batch_perf.sql`：防 `requestId` 重放绕过配额与 `sync_push_batch` 元数据缓存增量迁移。
 - `tests/v3_hardening_smoke.sql`：单事务、无痕的后端加固自检脚本。
 - `functions/ai-proxy/`：官方托管 AI 代理与 Deno 单元测试。
 
@@ -197,7 +198,8 @@ ORDER BY updated_at ASC, id ASC
 响应：
 
 - 200：`{ content, model, dailyQuota, remainingQuota, toolCalls?, finishReason?, usage? }`（`usage` 含 `promptTokens`、`completionTokens`、`totalTokens`、`promptCacheHitTokens`）
-- 429：`{ error, dailyQuota, remainingQuota: 0 }`
+- 409：`{ error, code: "DUPLICATE_REQUEST_ID", dailyQuota, remainingQuota }`（重复的 `requestId` 已处于 `reserved`/`succeeded`）
+- 429：`{ error, code: "DAILY_QUOTA_EXCEEDED", dailyQuota, remainingQuota: 0 }`
 - 4xx/5xx：`{ error }`
 
 安全限制：

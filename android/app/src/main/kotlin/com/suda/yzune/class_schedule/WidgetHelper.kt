@@ -6,7 +6,6 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.graphics.Color
-import android.os.Build
 import android.util.TypedValue
 import android.view.View
 import android.widget.RemoteViews
@@ -65,12 +64,7 @@ object WidgetHelper {
     }
 
     private fun resolveColor(context: Context, resId: Int): Int {
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            context.getColor(resId)
-        } else {
-            @Suppress("DEPRECATION")
-            context.resources.getColor(resId)
-        }
+        return context.getColor(resId)
     }
 
     private fun createLaunchPendingIntent(context: Context): PendingIntent {

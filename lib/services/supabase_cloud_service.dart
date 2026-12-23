@@ -461,115 +461,56 @@ class SupabaseSyncGateway implements RemoteSyncGateway {
     DateTime? since,
     Map<String, TableSyncCursor>? tableCursors,
   }) async {
-    final pulledTables = <String, List<Map<String, dynamic>>>{};
-    final nextTableCursors = <String, TableSyncCursor>{
-      if (tableCursors != null) ...tableCursors,
-    };
-    DateTime? latestCursor = since?.toUtc();
-
     final ownsClient = _client == null;
     final client = _client ?? http.Client();
     try {
-      for (final table in WorkspaceDatabaseSchema.syncableTables) {
-        final existingCursor = tableCursors?[table];
-        var cursorTs =
-            (existingCursor != null && existingCursor.updatedAtIso.isNotEmpty)
-            ? existingCursor.updatedAtIso
-            : since?.toUtc().toIso8601String();
-        var cursorId = existingCursor?.lastId ?? '';
-        final allConverted = <Map<String, dynamic>>[];
+      // 8 张同步表并发键集拉取（不携带 Prefer: count=exact，避免每次分页触发额外 COUNT(*) 全表扫描）。
+      final outcomes = await Future.wait<_TablePullOutcome>([
+        for (final table in WorkspaceDatabaseSchema.syncableTables)
+          _pullSingleTableSafe(
+            client: client,
+            table: table,
+            session: session,
+            since: since,
+            existingCursor: tableCursors?[table],
+          ),
+      ]);
 
-        for (var page = 0; page < _maxPagesPerTable; page++) {
-          final query = <String, String>{
-            'select': '*',
-            'owner_id': 'eq.${session.userId}',
-            'order': 'updated_at.asc,id.asc',
-            'limit': '$pageSize',
-          };
-          if (cursorTs != null && cursorTs.isNotEmpty) {
-            if (cursorId.isNotEmpty) {
-              query['or'] =
-                  '(updated_at.gt.$cursorTs,and(updated_at.eq.$cursorTs,id.gt.${_quotePostgrestFilter(cursorId)}))';
-            } else {
-              query['updated_at'] = 'gt.$cursorTs';
-            }
-          }
-
-          final baseUri = UnifiedAiGateway.validateSecureUri(
-            '$_baseUrl/rest/v1/$table',
-            label: '云端拉取地址',
-          );
-          final uri = baseUri.replace(queryParameters: query);
-
-          final res = await client
-              .get(
-                uri,
-                headers: {
-                  'apikey': _anonKey,
-                  'Authorization': 'Bearer ${session.accessToken}',
-                  'Accept': 'application/json',
-                  'Prefer': 'count=exact',
-                },
-              )
-              .timeout(timeout);
-
-          if (res.statusCode == 401) {
-            throw const CloudServerException('登录凭证已过期，请重新登录', statusCode: 401);
-          }
-          if (res.statusCode < 200 || res.statusCode >= 300) {
-            throw CloudServerException(
-              '拉取表 $table 失败（HTTP ${res.statusCode}）：${_shortBody(res)}',
-              statusCode: res.statusCode,
-            );
-          }
-
-          final decoded = jsonDecode(utf8.decode(res.bodyBytes));
-          if (decoded is! List || decoded.isEmpty) {
-            break;
-          }
-
-          var pageLastTs = cursorTs ?? '';
-          var pageLastId = cursorId;
-          for (final item in decoded) {
-            if (item is! Map) continue;
-            final row = Map<String, dynamic>.from(item);
-            final rowTs = row['updated_at']?.toString() ?? '';
-            final rowId = row['id']?.toString() ?? '';
-            final updatedAt = DateTime.tryParse(rowTs)?.toUtc();
-            if (updatedAt != null &&
-                (latestCursor == null || updatedAt.isAfter(latestCursor))) {
-              latestCursor = updatedAt;
-            }
-            if (rowTs.isNotEmpty && rowId.isNotEmpty) {
-              pageLastTs = rowTs;
-              pageLastId = rowId;
-            }
-            allConverted.add(fromPostgresRow(table, row));
-          }
-
-          final cursorAdvanced =
-              pageLastTs != (cursorTs ?? '') || pageLastId != cursorId;
-          if (pageLastTs.isNotEmpty) {
-            cursorTs = pageLastTs;
-            cursorId = pageLastId;
-            nextTableCursors[table] = TableSyncCursor(
-              updatedAtIso: cursorTs,
-              lastId: cursorId,
-            );
-          }
-
-          final hasMoreByRange = _hasMoreFromContentRange(
-            res.headers['content-range'],
-            decoded.length,
-          );
-          final reachedEnd =
-              !cursorAdvanced ||
-              (decoded.length < pageSize && !hasMoreByRange);
-          if (reachedEnd) break;
+      // 优先上抛 401，确保上层 runWith401Retry 稳定触发静默续期并重试。
+      _TablePullOutcome? firstFailure;
+      for (final outcome in outcomes) {
+        final err = outcome.error;
+        if (err == null) continue;
+        if (err is CloudServerException && err.statusCode == 401) {
+          Error.throwWithStackTrace(err, outcome.stackTrace!);
         }
+        firstFailure ??= outcome;
+      }
+      if (firstFailure != null) {
+        Error.throwWithStackTrace(
+          firstFailure.error!,
+          firstFailure.stackTrace!,
+        );
+      }
 
-        if (allConverted.isNotEmpty) {
-          pulledTables[table] = allConverted;
+      final pulledTables = <String, List<Map<String, dynamic>>>{};
+      final nextTableCursors = <String, TableSyncCursor>{
+        if (tableCursors != null) ...tableCursors,
+      };
+      DateTime? latestCursor = since?.toUtc();
+
+      // 按 WorkspaceDatabaseSchema.syncableTables 确定性父→子拓扑序汇总结果。
+      for (final outcome in outcomes) {
+        if (outcome.rows.isNotEmpty) {
+          pulledTables[outcome.table] = outcome.rows;
+        }
+        if (outcome.nextCursor != null) {
+          nextTableCursors[outcome.table] = outcome.nextCursor!;
+        }
+        final tableLatest = outcome.latestUpdatedAt;
+        if (tableLatest != null &&
+            (latestCursor == null || tableLatest.isAfter(latestCursor))) {
+          latestCursor = tableLatest;
         }
       }
 
@@ -578,13 +519,158 @@ class SupabaseSyncGateway implements RemoteSyncGateway {
         serverCursor: latestCursor,
         tableCursors: nextTableCursors,
       );
-    } on TimeoutException {
-      throw const CloudServerException('拉取云端数据超时');
-    } on http.ClientException catch (e) {
-      throw CloudServerException('同步网络连接失败：${e.message}');
     } finally {
       if (ownsClient) client.close();
     }
+  }
+
+  Future<_TablePullOutcome> _pullSingleTableSafe({
+    required http.Client client,
+    required String table,
+    required AuthSession session,
+    required DateTime? since,
+    required TableSyncCursor? existingCursor,
+  }) async {
+    try {
+      return await _pullSingleTable(
+        client: client,
+        table: table,
+        session: session,
+        since: since,
+        existingCursor: existingCursor,
+      );
+    } on TimeoutException catch (_, st) {
+      return _TablePullOutcome.failure(
+        table: table,
+        error: const CloudServerException('拉取云端数据超时'),
+        stackTrace: st,
+      );
+    } on http.ClientException catch (e, st) {
+      return _TablePullOutcome.failure(
+        table: table,
+        error: CloudServerException('同步网络连接失败：${e.message}'),
+        stackTrace: st,
+      );
+    } catch (e, st) {
+      return _TablePullOutcome.failure(
+        table: table,
+        error: e,
+        stackTrace: st,
+      );
+    }
+  }
+
+  Future<_TablePullOutcome> _pullSingleTable({
+    required http.Client client,
+    required String table,
+    required AuthSession session,
+    required DateTime? since,
+    required TableSyncCursor? existingCursor,
+  }) async {
+    final effectivePageSize = pageSize < 1 ? 1 : pageSize;
+    final baseUri = UnifiedAiGateway.validateSecureUri(
+      '$_baseUrl/rest/v1/$table',
+      label: '云端拉取地址',
+    );
+    var cursorTs =
+        (existingCursor != null && existingCursor.updatedAtIso.isNotEmpty)
+        ? existingCursor.updatedAtIso
+        : since?.toUtc().toIso8601String();
+    var cursorId = existingCursor?.lastId ?? '';
+    final allConverted = <Map<String, dynamic>>[];
+    TableSyncCursor? nextCursor;
+    DateTime? latestUpdatedAt;
+
+    for (var page = 0; page < _maxPagesPerTable; page++) {
+      final query = <String, String>{
+        'select': '*',
+        'owner_id': 'eq.${session.userId}',
+        'order': 'updated_at.asc,id.asc',
+        'limit': '$effectivePageSize',
+      };
+      if (cursorTs != null && cursorTs.isNotEmpty) {
+        if (cursorId.isNotEmpty) {
+          query['or'] =
+              '(updated_at.gt.$cursorTs,and(updated_at.eq.$cursorTs,id.gt.${_quotePostgrestFilter(cursorId)}))';
+        } else {
+          query['updated_at'] = 'gt.$cursorTs';
+        }
+      }
+
+      final uri = baseUri.replace(queryParameters: query);
+
+      final res = await client
+          .get(
+            uri,
+            headers: {
+              'apikey': _anonKey,
+              'Authorization': 'Bearer ${session.accessToken}',
+              'Accept': 'application/json',
+            },
+          )
+          .timeout(timeout);
+
+      if (res.statusCode == 401) {
+        throw const CloudServerException('登录凭证已过期，请重新登录', statusCode: 401);
+      }
+      if (res.statusCode < 200 || res.statusCode >= 300) {
+        throw CloudServerException(
+          '拉取表 $table 失败（HTTP ${res.statusCode}）：${_shortBody(res)}',
+          statusCode: res.statusCode,
+        );
+      }
+
+      final decoded = jsonDecode(utf8.decode(res.bodyBytes));
+      if (decoded is! List || decoded.isEmpty) {
+        break;
+      }
+
+      var pageLastTs = cursorTs ?? '';
+      var pageLastId = cursorId;
+      for (final item in decoded) {
+        if (item is! Map) continue;
+        final row = Map<String, dynamic>.from(item);
+        final rowTs = row['updated_at']?.toString() ?? '';
+        final rowId = row['id']?.toString() ?? '';
+        final updatedAt = DateTime.tryParse(rowTs)?.toUtc();
+        if (updatedAt != null &&
+            (latestUpdatedAt == null || updatedAt.isAfter(latestUpdatedAt))) {
+          latestUpdatedAt = updatedAt;
+        }
+        if (rowTs.isNotEmpty && rowId.isNotEmpty) {
+          pageLastTs = rowTs;
+          pageLastId = rowId;
+        }
+        allConverted.add(fromPostgresRow(table, row));
+      }
+
+      final cursorAdvanced =
+          pageLastTs != (cursorTs ?? '') || pageLastId != cursorId;
+      if (pageLastTs.isNotEmpty) {
+        cursorTs = pageLastTs;
+        cursorId = pageLastId;
+        nextCursor = TableSyncCursor(
+          updatedAtIso: cursorTs,
+          lastId: cursorId,
+        );
+      }
+
+      final hasMoreByRange = _hasMoreFromContentRange(
+        res.headers['content-range'],
+        decoded.length,
+      );
+      final reachedEnd =
+          !cursorAdvanced ||
+          (decoded.length < effectivePageSize && !hasMoreByRange);
+      if (reachedEnd) break;
+    }
+
+    return _TablePullOutcome.success(
+      table: table,
+      rows: allConverted,
+      nextCursor: nextCursor,
+      latestUpdatedAt: latestUpdatedAt,
+    );
   }
 
   static String _quotePostgrestFilter(String raw) {
@@ -672,4 +758,29 @@ class SupabaseSyncGateway implements RemoteSyncGateway {
       return '';
     }
   }
+}
+
+class _TablePullOutcome {
+  const _TablePullOutcome.success({
+    required this.table,
+    required this.rows,
+    required this.nextCursor,
+    required this.latestUpdatedAt,
+  }) : error = null,
+       stackTrace = null;
+
+  const _TablePullOutcome.failure({
+    required this.table,
+    required this.error,
+    required this.stackTrace,
+  }) : rows = const [],
+       nextCursor = null,
+       latestUpdatedAt = null;
+
+  final String table;
+  final List<Map<String, dynamic>> rows;
+  final TableSyncCursor? nextCursor;
+  final DateTime? latestUpdatedAt;
+  final Object? error;
+  final StackTrace? stackTrace;
 }

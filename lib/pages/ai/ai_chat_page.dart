@@ -56,6 +56,7 @@ class AiChatPage extends StatefulWidget {
 
 class _AiChatPageState extends State<AiChatPage> {
   static const _uuid = Uuid();
+  static final RegExp _whitespaceRx = RegExp(r'\s+');
 
   static const _scenarios = <({
     AiWorkflowKind kind,
@@ -113,6 +114,7 @@ class _AiChatPageState extends State<AiChatPage> {
   bool _streamingReasoningExpanded = false;
 
   int _lastObservedMessageCount = 0;
+  AiChatProvider? _attachedChat;
 
   @override
   void initState() {
@@ -131,7 +133,33 @@ class _AiChatPageState extends State<AiChatPage> {
   }
 
   @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final nextChat = context.read<AiChatProvider>();
+    if (!identical(_attachedChat, nextChat)) {
+      _attachedChat?.removeListener(_onChatProviderChanged);
+      _attachedChat = nextChat;
+      _attachedChat!.addListener(_onChatProviderChanged);
+      _syncDraftController(nextChat);
+      _lastObservedMessageCount = nextChat.activeMessages.length;
+    }
+  }
+
+  void _onChatProviderChanged() {
+    final chat = _attachedChat;
+    if (!mounted || chat == null) return;
+    _syncDraftController(chat);
+    if (chat.activeMessages.length != _lastObservedMessageCount) {
+      _lastObservedMessageCount = chat.activeMessages.length;
+      if (chat.activeMessages.isNotEmpty) {
+        _scrollToBottomSoon();
+      }
+    }
+  }
+
+  @override
   void dispose() {
+    _attachedChat?.removeListener(_onChatProviderChanged);
     _promptCtrl.dispose();
     _searchCtrl.dispose();
     _promptFocus.dispose();
@@ -239,6 +267,21 @@ class _AiChatPageState extends State<AiChatPage> {
     return null;
   }
 
+  bool _ensureGatewayConfiguredBeforeConsent(
+    SettingsProvider settings,
+    CloudSyncProvider? cloud,
+    AiChatProvider chat,
+    AiGateway? effectiveGateway,
+  ) {
+    if (effectiveGateway != null || chat.hasGatewayOverride) return true;
+    final cfg = settings.buildAiGatewayConfig(
+      userAccessToken: cloud?.session?.accessToken,
+    );
+    if (cfg.isReady) return true;
+    chat.reportConfigurationRequired(cfg);
+    return false;
+  }
+
   Future<void> _send() async {
     final chat = context.read<AiChatProvider>();
     if (chat.isStreaming || _extractingFiles) return;
@@ -258,7 +301,11 @@ class _AiChatPageState extends State<AiChatPage> {
         usable.isEmpty) {
       if (chat.isCompacting) return;
       final needsExternalConsent =
-          effectiveGateway != null || settings.buildAiGatewayConfig().isReady;
+          effectiveGateway != null ||
+          chat.hasGatewayOverride ||
+          settings
+              .buildAiGatewayConfig(userAccessToken: cloud?.session?.accessToken)
+              .isReady;
       var consentOk = false;
       if (needsExternalConsent && chat.activeConversationId != null) {
         consentOk = await _ensureConsent(context, settings);
@@ -281,6 +328,16 @@ class _AiChatPageState extends State<AiChatPage> {
       } else if (chat.errorMessage != null) {
         AppToast.show(context, chat.errorMessage!);
       }
+      return;
+    }
+
+    // 先校验 AI 配置就绪，再展示首次外发授权弹窗，避免未配 Key 时先弹窗后报错
+    if (!_ensureGatewayConfiguredBeforeConsent(
+      settings,
+      cloud,
+      chat,
+      effectiveGateway,
+    )) {
       return;
     }
 
@@ -343,10 +400,18 @@ class _AiChatPageState extends State<AiChatPage> {
     final settings = context.read<SettingsProvider>();
     final snapshot = _buildContextSnapshot(context);
     final cloud = _tryReadCloud(context);
+    final effectiveGateway = _resolveEffectiveGateway(settings, cloud);
+    if (!_ensureGatewayConfiguredBeforeConsent(
+      settings,
+      cloud,
+      chat,
+      effectiveGateway,
+    )) {
+      return;
+    }
     final consented = await _ensureConsent(context, settings);
     if (!consented || !mounted) return;
 
-    final effectiveGateway = _resolveEffectiveGateway(settings, cloud);
     await chat.retryMessage(
       messageId,
       retryTextOnly: retryTextOnly,
@@ -394,7 +459,14 @@ class _AiChatPageState extends State<AiChatPage> {
       }
     } catch (e) {
       if (mounted) {
-        AppToast.show(context, '添加附件失败：$e', isError: true);
+        AppToast.show(
+          context,
+          UnifiedAiGateway.sanitizeUserErrorMessage(
+            e,
+            fallback: '添加附件失败，请确认文件可读后重试',
+          ),
+          isError: true,
+        );
       }
     } finally {
       if (mounted) {
@@ -520,7 +592,14 @@ class _AiChatPageState extends State<AiChatPage> {
       AppToast.show(context, result.buildSummaryMessage());
     } catch (e) {
       if (mounted) {
-        AppToast.show(context, '写入本地数据库失败：$e', isError: true);
+        AppToast.show(
+          context,
+          UnifiedAiGateway.sanitizeUserErrorMessage(
+            e,
+            fallback: '写入本地数据失败，请稍后重试',
+          ),
+          isError: true,
+        );
       }
     } finally {
       if (mounted) setState(() => _committingMessageId = null);
@@ -547,7 +626,14 @@ class _AiChatPageState extends State<AiChatPage> {
       AppToast.show(context, undoResult.buildSummaryMessage());
     } catch (e) {
       if (mounted) {
-        AppToast.show(context, '撤销失败：$e', isError: true);
+        AppToast.show(
+          context,
+          UnifiedAiGateway.sanitizeUserErrorMessage(
+            e,
+            fallback: '撤销失败，请稍后重试',
+          ),
+          isError: true,
+        );
       }
     } finally {
       if (mounted) setState(() => _undoingMessageId = null);
@@ -575,7 +661,14 @@ class _AiChatPageState extends State<AiChatPage> {
       }
     } catch (e) {
       if (mounted) {
-        AppToast.show(context, '撤销失败：$e', isError: true);
+        AppToast.show(
+          context,
+          UnifiedAiGateway.sanitizeUserErrorMessage(
+            e,
+            fallback: '撤销失败，请稍后重试',
+          ),
+          isError: true,
+        );
       }
     } finally {
       if (mounted) setState(() => _undoingHistory = false);
@@ -705,7 +798,14 @@ class _AiChatPageState extends State<AiChatPage> {
       );
     } catch (e) {
       if (mounted) {
-        AppToast.show(context, '保存速记失败：$e', isError: true);
+        AppToast.show(
+          context,
+          UnifiedAiGateway.sanitizeUserErrorMessage(
+            e,
+            fallback: '保存速记失败，请稍后重试',
+          ),
+          isError: true,
+        );
       }
     }
   }
@@ -746,17 +846,8 @@ class _AiChatPageState extends State<AiChatPage> {
 
   @override
   Widget build(BuildContext context) {
-    final chat = context.watch<AiChatProvider>();
     final settings = context.watch<SettingsProvider>();
     final cloud = _tryWatchCloud(context);
-
-    _syncDraftController(chat);
-    if (chat.activeMessages.length != _lastObservedMessageCount) {
-      _lastObservedMessageCount = chat.activeMessages.length;
-      if (chat.activeMessages.isNotEmpty) {
-        _scrollToBottomSoon();
-      }
-    }
 
     return Focus(
       onKeyEvent: (node, event) {
@@ -772,137 +863,131 @@ class _AiChatPageState extends State<AiChatPage> {
         return KeyEventResult.ignored;
       },
       child: LayoutBuilder(
-      builder: (context, constraints) {
-        final wide = isDesktopLayout(constraints.maxWidth);
-        if (wide) {
-          return CallbackShortcuts(
-            bindings: {
-              const SingleActivator(
-                LogicalKeyboardKey.keyO,
-                control: true,
-                shift: true,
-              ): () => context.read<AiChatProvider>().startNewConversation(),
-            },
-            child: Row(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                AnimatedSwitcher(
-                  duration: AppMotion.duration(
-                    context,
-                    AppMotion.defaultEffectsDuration,
-                  ),
-                  reverseDuration: AppMotion.duration(
-                    context,
-                    AppMotion.modalExitDuration,
-                  ),
-                  switchInCurve: AppMotion.spatialEnterCurve,
-                  switchOutCurve: AppMotion.spatialExitCurve,
-                  transitionBuilder: (child, animation) => ClipRect(
-                    child: SizeTransition(
-                      axis: Axis.horizontal,
-                      axisAlignment: 1.0,
-                      sizeFactor: animation,
-                      child: FadeTransition(opacity: animation, child: child),
+        builder: (context, constraints) {
+          final wide = isDesktopLayout(constraints.maxWidth);
+          if (wide) {
+            return CallbackShortcuts(
+              bindings: {
+                const SingleActivator(
+                  LogicalKeyboardKey.keyO,
+                  control: true,
+                  shift: true,
+                ): () => context.read<AiChatProvider>().startNewConversation(),
+              },
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  AnimatedSwitcher(
+                    duration: AppMotion.duration(
+                      context,
+                      AppMotion.defaultEffectsDuration,
                     ),
-                  ),
-                  child: _sidebarExpanded
-                      ? RepaintBoundary(
-                          key: const ValueKey('ai_history_sidebar_open'),
-                          child: SizedBox(
-                            width: 261,
-                            child: OverflowBox(
-                              minWidth: 261,
-                              maxWidth: 261,
-                              alignment: Alignment.centerRight,
-                              child: Row(
-                                mainAxisSize: MainAxisSize.min,
-                                crossAxisAlignment: CrossAxisAlignment.stretch,
-                                children: [
-                                  SizedBox(
-                                    width: 260,
-                                    child: _buildHistorySidebar(
-                                      context,
-                                      chat: chat,
-                                      settings: settings,
-                                      cloud: cloud,
-                                      inDrawer: false,
+                    reverseDuration: AppMotion.duration(
+                      context,
+                      AppMotion.modalExitDuration,
+                    ),
+                    switchInCurve: AppMotion.spatialEnterCurve,
+                    switchOutCurve: AppMotion.spatialExitCurve,
+                    transitionBuilder: (child, animation) => ClipRect(
+                      child: SizeTransition(
+                        axis: Axis.horizontal,
+                        axisAlignment: 1.0,
+                        sizeFactor: animation,
+                        child: FadeTransition(opacity: animation, child: child),
+                      ),
+                    ),
+                    child: _sidebarExpanded
+                        ? RepaintBoundary(
+                            key: const ValueKey('ai_history_sidebar_open'),
+                            child: SizedBox(
+                              width: 261,
+                              child: OverflowBox(
+                                minWidth: 261,
+                                maxWidth: 261,
+                                alignment: Alignment.centerRight,
+                                child: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                                  children: [
+                                    SizedBox(
+                                      width: 260,
+                                      child: _buildHistorySidebar(
+                                        context,
+                                        settings: settings,
+                                        cloud: cloud,
+                                        inDrawer: false,
+                                      ),
                                     ),
-                                  ),
-                                  VerticalDivider(
-                                    width: 1,
-                                    color: WorkspaceColors.of(
-                                      context,
-                                    ).subtleBorder,
-                                  ),
-                                ],
+                                    VerticalDivider(
+                                      width: 1,
+                                      color: WorkspaceColors.of(
+                                        context,
+                                      ).subtleBorder,
+                                    ),
+                                  ],
+                                ),
                               ),
                             ),
+                          )
+                        : const SizedBox.shrink(
+                            key: ValueKey('ai_history_sidebar_closed'),
                           ),
-                        )
-                      : const SizedBox.shrink(
-                          key: ValueKey('ai_history_sidebar_closed'),
-                        ),
-                ),
-                Expanded(
-                  child: RepaintBoundary(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: [
-                        _buildDesktopHeader(context, chat, settings, cloud),
-                        Expanded(
-                          child: _buildMainCanvas(
-                            context,
-                            chat: chat,
-                            settings: settings,
-                            wide: true,
+                  ),
+                  Expanded(
+                    child: RepaintBoundary(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          _buildDesktopHeader(context, settings, cloud),
+                          Expanded(
+                            child: _buildMainCanvas(
+                              context,
+                              settings: settings,
+                              wide: true,
+                            ),
                           ),
-                        ),
-                      ],
+                        ],
+                      ),
                     ),
                   ),
-                ),
-              ],
-            ),
-          );
-        }
+                ],
+              ),
+            );
+          }
 
-        // 窄屏（< 840px，支持 380dp）：nested Scaffold + Drawer 历史侧栏
-        final drawerWidth = math.min(304.0, constraints.maxWidth * 0.82);
-        return Scaffold(
-          key: _mobileScaffoldKey,
-          drawer: Drawer(
-            width: drawerWidth,
-            child: SafeArea(
-              child: _buildHistorySidebar(
-                context,
-                chat: chat,
-                settings: settings,
-                cloud: cloud,
-                inDrawer: true,
+          // 窄屏（< 840px，支持 380dp）：nested Scaffold + Drawer 历史侧栏
+          final drawerWidth = math.min(304.0, constraints.maxWidth * 0.82);
+          return Scaffold(
+            key: _mobileScaffoldKey,
+            drawer: Drawer(
+              width: drawerWidth,
+              child: SafeArea(
+                child: _buildHistorySidebar(
+                  context,
+                  settings: settings,
+                  cloud: cloud,
+                  inDrawer: true,
+                ),
               ),
             ),
-          ),
-          appBar: _buildMobileAppBar(context, chat, settings, cloud),
+            appBar: _buildMobileAppBar(context, settings, cloud),
             body: _buildMainCanvas(
-            context,
-            chat: chat,
-            settings: settings,
-            wide: false,
-          ),
-        );
-      },
-    ),
+              context,
+              settings: settings,
+              wide: false,
+            ),
+          );
+        },
+      ),
     );
   }
 
   PreferredSizeWidget _buildMobileAppBar(
     BuildContext context,
-    AiChatProvider chat,
     SettingsProvider settings,
     CloudSyncProvider? cloud,
   ) {
     final cs = Theme.of(context).colorScheme;
-    final activeTitle = chat.activeConversation?.title ?? 'AI 学习助手';
     return AppBar(
       toolbarHeight: 48,
       leadingWidth: 44,
@@ -912,14 +997,17 @@ class _AiChatPageState extends State<AiChatPage> {
         onPressed: () => _mobileScaffoldKey.currentState?.openDrawer(),
       ),
       titleSpacing: 4,
-      title: Text(
-        activeTitle,
-        maxLines: 1,
-        overflow: TextOverflow.ellipsis,
-        style: AppTypography.uiStyle(
-          fontSize: 15.5,
-          fontWeight: FontWeight.w600,
-          color: cs.onSurface,
+      title: Selector<AiChatProvider, String>(
+        selector: (_, c) => c.activeConversation?.title ?? 'AI 学习助手',
+        builder: (context, activeTitle, _) => Text(
+          activeTitle,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: AppTypography.uiStyle(
+            fontSize: 15.5,
+            fontWeight: FontWeight.w600,
+            color: cs.onSurface,
+          ),
         ),
       ),
       actions: [
@@ -927,7 +1015,7 @@ class _AiChatPageState extends State<AiChatPage> {
           tooltip: '开启新对话',
           visualDensity: VisualDensity.compact,
           icon: const Icon(Icons.add_comment_outlined, size: 20),
-          onPressed: () => chat.startNewConversation(),
+          onPressed: () => context.read<AiChatProvider>().startNewConversation(),
         ),
         Padding(
           padding: const EdgeInsets.only(right: 8),
@@ -946,364 +1034,393 @@ class _AiChatPageState extends State<AiChatPage> {
 
   Widget _buildDesktopHeader(
     BuildContext context,
-    AiChatProvider chat,
     SettingsProvider settings,
     CloudSyncProvider? cloud,
   ) {
     final cs = Theme.of(context).colorScheme;
     final wsColors = WorkspaceColors.of(context);
-    final activeTitle = chat.activeConversation?.title;
 
-    return DesktopHeaderBar(
-      showBottomBorder: chat.activeMessages.isNotEmpty || chat.isStreaming,
-      leading: [
-        if (!_sidebarExpanded) ...[
-          Container(
-            key: const Key('ai_collapsed_pill'),
-            height: 30,
-            padding: const EdgeInsets.symmetric(horizontal: 4),
-            decoration: BoxDecoration(
-              color: wsColors.cardBg,
-              borderRadius: BorderRadius.circular(999),
-              border: Border.all(color: wsColors.subtleBorder, width: 0.75),
-            ),
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                IconButton(
-                  tooltip: '展开历史侧栏',
-                  visualDensity: VisualDensity.compact,
-                  padding: EdgeInsets.zero,
-                  constraints: const BoxConstraints(
-                    minWidth: 28,
-                    minHeight: 28,
+    return Selector<AiChatProvider, ({String? title, bool showBorder})>(
+      selector: (_, c) => (
+        title: c.activeConversation?.title,
+        showBorder: c.activeMessages.isNotEmpty || c.isStreaming,
+      ),
+      builder: (context, header, _) => DesktopHeaderBar(
+        showBottomBorder: header.showBorder,
+        leading: [
+          if (!_sidebarExpanded) ...[
+            Container(
+              key: const Key('ai_collapsed_pill'),
+              height: 30,
+              padding: const EdgeInsets.symmetric(horizontal: 4),
+              decoration: BoxDecoration(
+                color: wsColors.cardBg,
+                borderRadius: BorderRadius.circular(999),
+                border: Border.all(color: wsColors.subtleBorder, width: 0.75),
+              ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  IconButton(
+                    tooltip: '展开历史侧栏',
+                    visualDensity: VisualDensity.compact,
+                    padding: EdgeInsets.zero,
+                    constraints: const BoxConstraints(
+                      minWidth: 28,
+                      minHeight: 28,
+                    ),
+                    iconSize: 16,
+                    icon: const Icon(Icons.view_sidebar_outlined),
+                    onPressed: () => setState(() => _sidebarExpanded = true),
                   ),
-                  iconSize: 16,
-                  icon: const Icon(Icons.view_sidebar_outlined),
-                  onPressed: () => setState(() => _sidebarExpanded = true),
-                ),
-                IconButton(
-                  tooltip: '搜索历史对话',
-                  visualDensity: VisualDensity.compact,
-                  padding: EdgeInsets.zero,
-                  constraints: const BoxConstraints(
-                    minWidth: 28,
-                    minHeight: 28,
+                  IconButton(
+                    tooltip: '搜索历史对话',
+                    visualDensity: VisualDensity.compact,
+                    padding: EdgeInsets.zero,
+                    constraints: const BoxConstraints(
+                      minWidth: 28,
+                      minHeight: 28,
+                    ),
+                    iconSize: 16,
+                    icon: const Icon(Icons.search),
+                    onPressed: () {
+                      setState(() {
+                        _sidebarExpanded = true;
+                        _showSidebarSearch = true;
+                      });
+                      WidgetsBinding.instance.addPostFrameCallback((_) {
+                        if (mounted) _searchFocus.requestFocus();
+                      });
+                    },
                   ),
-                  iconSize: 16,
-                  icon: const Icon(Icons.search),
-                  onPressed: () {
-                    setState(() {
-                      _sidebarExpanded = true;
-                      _showSidebarSearch = true;
-                    });
-                    WidgetsBinding.instance.addPostFrameCallback((_) {
-                      if (mounted) _searchFocus.requestFocus();
-                    });
-                  },
-                ),
-                IconButton(
-                  tooltip: '开启新对话',
-                  visualDensity: VisualDensity.compact,
-                  padding: EdgeInsets.zero,
-                  constraints: const BoxConstraints(
-                    minWidth: 28,
-                    minHeight: 28,
+                  IconButton(
+                    tooltip: '开启新对话',
+                    visualDensity: VisualDensity.compact,
+                    padding: EdgeInsets.zero,
+                    constraints: const BoxConstraints(
+                      minWidth: 28,
+                      minHeight: 28,
+                    ),
+                    iconSize: 16,
+                    icon: const Icon(Icons.add_circle_outline),
+                    onPressed: () =>
+                        context.read<AiChatProvider>().startNewConversation(),
                   ),
-                  iconSize: 16,
-                  icon: const Icon(Icons.add_circle_outline),
-                  onPressed: () => chat.startNewConversation(),
-                ),
-              ],
+                ],
+              ),
             ),
-          ),
-          const SizedBox(width: 10),
-        ],
-        ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 320),
-          child: Text(
-            activeTitle ?? '新对话',
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: AppTypography.uiStyle(
-              fontSize: 14,
-              fontWeight: FontWeight.w600,
-              color: activeTitle != null ? cs.onSurface : cs.onSurfaceVariant,
+            const SizedBox(width: 10),
+          ],
+          ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 320),
+            child: Text(
+              header.title ?? '新对话',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: AppTypography.uiStyle(
+                fontSize: 14,
+                fontWeight: FontWeight.w600,
+                color:
+                    header.title != null ? cs.onSurface : cs.onSurfaceVariant,
+              ),
             ),
-          ),
-        ),
-      ],
-      trailing: [
-        _ModelStatusPill(
-          settings: settings,
-          cloud: cloud,
-          maxWidth: 200,
-          onTap: widget.onOpenAiSettings,
-        ),
-        if (widget.onOpenAiSettings != null) ...[
-          const SizedBox(width: 4),
-          IconButton(
-            tooltip: 'AI 与云同步设置',
-            visualDensity: VisualDensity.compact,
-            iconSize: 17,
-            icon: const Icon(Icons.tune_outlined),
-            onPressed: widget.onOpenAiSettings,
           ),
         ],
-      ],
+        trailing: [
+          _ModelStatusPill(
+            settings: settings,
+            cloud: cloud,
+            maxWidth: 200,
+            onTap: widget.onOpenAiSettings,
+          ),
+          if (widget.onOpenAiSettings != null) ...[
+            const SizedBox(width: 4),
+            IconButton(
+              tooltip: 'AI 与云同步设置',
+              visualDensity: VisualDensity.compact,
+              iconSize: 17,
+              icon: const Icon(Icons.tune_outlined),
+              onPressed: widget.onOpenAiSettings,
+            ),
+          ],
+        ],
+      ),
     );
   }
 
   Widget _buildHistorySidebar(
     BuildContext context, {
-    required AiChatProvider chat,
     required SettingsProvider settings,
     required CloudSyncProvider? cloud,
     required bool inDrawer,
   }) {
     final cs = Theme.of(context).colorScheme;
     final wsColors = WorkspaceColors.of(context);
-    final grouped = chat.groupedConversations;
 
-    return Container(
-      key: const Key('ai_chat_sidebar'),
-      color: wsColors.sidebarBg,
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          // 顶部栏：标题 + 搜索 + 折叠
-          Container(
-            height: ScheduleDim.desktopToolbarHeight,
-            padding: const EdgeInsets.fromLTRB(14, 0, 6, 0),
-            child: Row(
-              children: [
-                Icon(Icons.auto_awesome, size: 17, color: cs.primary),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: Text(
-                    'AI 学习助手',
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
+    return Selector<
+      AiChatProvider,
+      ({
+        List<AiChatConversation> conversations,
+        String? activeId,
+        String searchQuery,
+        bool loading,
+      })
+    >(
+      selector: (_, c) => (
+        conversations: c.conversations,
+        activeId: c.activeConversationId,
+        searchQuery: c.searchQuery,
+        loading: c.loadingConversations,
+      ),
+      builder: (context, data, _) {
+        final chat = context.read<AiChatProvider>();
+        final grouped = groupConversationsByTime(data.conversations);
+        return Container(
+          key: const Key('ai_chat_sidebar'),
+          color: wsColors.sidebarBg,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              // 顶部栏：标题 + 搜索 + 折叠
+              Container(
+                height: ScheduleDim.desktopToolbarHeight,
+                padding: const EdgeInsets.fromLTRB(14, 0, 6, 0),
+                child: Row(
+                  children: [
+                    Icon(Icons.auto_awesome, size: 17, color: cs.primary),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        'AI 学习助手',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: AppTypography.uiStyle(
+                          fontSize: 14,
+                          fontWeight: FontWeight.w700,
+                          color: cs.onSurface,
+                        ),
+                      ),
+                    ),
+                    IconButton(
+                      tooltip: _showSidebarSearch ? '收起搜索' : '搜索历史对话',
+                      visualDensity: VisualDensity.compact,
+                      iconSize: 17,
+                      icon: Icon(_showSidebarSearch ? Icons.close : Icons.search),
+                      onPressed: () {
+                        setState(() {
+                          _showSidebarSearch = !_showSidebarSearch;
+                        });
+                        if (_showSidebarSearch) {
+                          WidgetsBinding.instance.addPostFrameCallback((_) {
+                            if (mounted) _searchFocus.requestFocus();
+                          });
+                        } else if (data.searchQuery.isNotEmpty) {
+                          chat.setSearchQuery('');
+                        }
+                      },
+                    ),
+                    IconButton(
+                      tooltip: inDrawer ? '关闭侧栏' : '收起历史侧栏',
+                      visualDensity: VisualDensity.compact,
+                      iconSize: 17,
+                      icon: Icon(
+                        inDrawer ? Icons.close : Icons.view_sidebar_outlined,
+                      ),
+                      onPressed: () {
+                        if (inDrawer) {
+                          Navigator.of(context).pop();
+                        } else {
+                          setState(() => _sidebarExpanded = false);
+                        }
+                      },
+                    ),
+                  ],
+                ),
+              ),
+
+              if (_showSidebarSearch)
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(10, 2, 10, 8),
+                  child: SizedBox(
+                    height: 34,
+                    child: TextField(
+                      controller: _searchCtrl,
+                      focusNode: _searchFocus,
+                      onChanged: (v) => chat.setSearchQuery(v),
+                      style: AppTypography.uiStyle(fontSize: 12.5),
+                      decoration: InputDecoration(
+                        isDense: true,
+                        hintText: '搜索历史对话…',
+                        hintStyle: AppTypography.uiStyle(
+                          fontSize: 12,
+                          color: cs.onSurfaceVariant,
+                        ),
+                        prefixIcon: const Icon(Icons.search, size: 15),
+                        prefixIconConstraints: const BoxConstraints(
+                          minWidth: 30,
+                          maxHeight: 32,
+                        ),
+                        contentPadding: const EdgeInsets.symmetric(
+                          horizontal: 8,
+                        ),
+                        suffixIcon: _searchCtrl.text.isNotEmpty
+                            ? IconButton(
+                                tooltip: '清空搜索',
+                                padding: EdgeInsets.zero,
+                                icon: const Icon(Icons.clear, size: 14),
+                                onPressed: () => chat.setSearchQuery(''),
+                              )
+                            : null,
+                      ),
+                    ),
+                  ),
+                ),
+
+              // 开启新对话 Pill CTA
+              Padding(
+                padding: const EdgeInsets.fromLTRB(10, 4, 10, 10),
+                child: OutlinedButton.icon(
+                  key: const Key('ai_chat_new_btn'),
+                  onPressed: () async {
+                    await chat.startNewConversation();
+                    if (inDrawer && context.mounted) {
+                      Navigator.of(context).pop();
+                    }
+                  },
+                  style: OutlinedButton.styleFrom(
+                    backgroundColor: wsColors.cardBg,
+                    minimumSize: const Size(double.infinity, 36),
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(999),
+                    ),
+                    side: BorderSide(color: wsColors.subtleBorder, width: 0.75),
+                  ),
+                  icon: Icon(
+                    Icons.add_comment_outlined,
+                    size: 16,
+                    color: cs.primary,
+                  ),
+                  label: Text(
+                    '开启新对话',
                     style: AppTypography.uiStyle(
-                      fontSize: 14,
-                      fontWeight: FontWeight.w700,
+                      fontSize: 13,
+                      fontWeight: FontWeight.w600,
                       color: cs.onSurface,
                     ),
                   ),
                 ),
-                IconButton(
-                  tooltip: _showSidebarSearch ? '收起搜索' : '搜索历史对话',
-                  visualDensity: VisualDensity.compact,
-                  iconSize: 17,
-                  icon: Icon(_showSidebarSearch ? Icons.close : Icons.search),
-                  onPressed: () {
-                    setState(() {
-                      _showSidebarSearch = !_showSidebarSearch;
-                    });
-                    if (_showSidebarSearch) {
-                      WidgetsBinding.instance.addPostFrameCallback((_) {
-                        if (mounted) _searchFocus.requestFocus();
-                      });
-                    } else if (chat.searchQuery.isNotEmpty) {
-                      chat.setSearchQuery('');
-                    }
-                  },
-                ),
-                IconButton(
-                  tooltip: inDrawer ? '关闭侧栏' : '收起历史侧栏',
-                  visualDensity: VisualDensity.compact,
-                  iconSize: 17,
-                  icon: Icon(
-                    inDrawer ? Icons.close : Icons.view_sidebar_outlined,
-                  ),
-                  onPressed: () {
-                    if (inDrawer) {
-                      Navigator.of(context).pop();
-                    } else {
-                      setState(() => _sidebarExpanded = false);
-                    }
-                  },
-                ),
-              ],
-            ),
-          ),
+              ),
 
-          if (_showSidebarSearch)
-            Padding(
-              padding: const EdgeInsets.fromLTRB(10, 2, 10, 8),
-              child: SizedBox(
-                height: 34,
-                child: TextField(
-                  controller: _searchCtrl,
-                  focusNode: _searchFocus,
-                  onChanged: (v) => chat.setSearchQuery(v),
-                  style: AppTypography.uiStyle(fontSize: 12.5),
-                  decoration: InputDecoration(
-                    isDense: true,
-                    hintText: '搜索历史对话…',
-                    hintStyle: AppTypography.uiStyle(
-                      fontSize: 12,
-                      color: cs.onSurfaceVariant,
-                    ),
-                    prefixIcon: const Icon(Icons.search, size: 15),
-                    prefixIconConstraints: const BoxConstraints(
-                      minWidth: 30,
-                      maxHeight: 32,
-                    ),
-                    contentPadding: const EdgeInsets.symmetric(horizontal: 8),
-                    suffixIcon: _searchCtrl.text.isNotEmpty
-                        ? IconButton(
-                            padding: EdgeInsets.zero,
-                            icon: const Icon(Icons.clear, size: 14),
-                            onPressed: () => chat.setSearchQuery(''),
-                          )
-                        : null,
-                  ),
-                ),
-              ),
-            ),
-
-          // 开启新对话 Pill CTA
-          Padding(
-            padding: const EdgeInsets.fromLTRB(10, 4, 10, 10),
-            child: OutlinedButton.icon(
-              key: const Key('ai_chat_new_btn'),
-              onPressed: () async {
-                await chat.startNewConversation();
-                if (inDrawer && context.mounted) {
-                  Navigator.of(context).pop();
-                }
-              },
-              style: OutlinedButton.styleFrom(
-                backgroundColor: wsColors.cardBg,
-                minimumSize: const Size(double.infinity, 36),
-                shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(999),
-                ),
-                side: BorderSide(color: wsColors.subtleBorder, width: 0.75),
-              ),
-              icon: Icon(
-                Icons.add_comment_outlined,
-                size: 16,
-                color: cs.primary,
-              ),
-              label: Text(
-                '开启新对话',
-                style: AppTypography.uiStyle(
-                  fontSize: 13,
-                  fontWeight: FontWeight.w600,
-                  color: cs.onSurface,
-                ),
-              ),
-            ),
-          ),
-
-          // 按时间分组的历史列表
-          Expanded(
-            child: chat.loadingConversations && chat.conversations.isEmpty
-                ? const Center(child: CircularProgressIndicator(strokeWidth: 2))
-                : grouped.isEmpty
-                ? Center(
-                    child: Padding(
-                      padding: const EdgeInsets.all(20),
-                      child: Text(
-                        chat.searchQuery.trim().isNotEmpty
-                            ? '没有找到匹配的历史对话'
-                            : '暂无历史对话\n发送一条消息即可自动保存',
-                        textAlign: TextAlign.center,
-                        style: AppTypography.uiStyle(
-                          fontSize: 12,
-                          color: cs.onSurfaceVariant,
-                          height: 1.5,
-                        ),
-                      ),
-                    ),
-                  )
-                : ListView(
-                    padding: const EdgeInsets.symmetric(horizontal: 8),
-                    children: [
-                      for (final entry in grouped.entries) ...[
-                        Padding(
-                          padding: const EdgeInsets.fromLTRB(10, 10, 10, 4),
+              // 按时间分组的历史列表
+              Expanded(
+                child: data.loading && data.conversations.isEmpty
+                    ? const Center(
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      )
+                    : grouped.isEmpty
+                    ? Center(
+                        child: Padding(
+                          padding: const EdgeInsets.all(20),
                           child: Text(
-                            entry.key.label,
+                            data.searchQuery.trim().isNotEmpty
+                                ? '没有找到匹配的历史对话'
+                                : '暂无历史对话\n发送一条消息即可自动保存',
+                            textAlign: TextAlign.center,
                             style: AppTypography.uiStyle(
-                              fontSize: 11.5,
-                              fontWeight: FontWeight.w600,
+                              fontSize: 12,
                               color: cs.onSurfaceVariant,
+                              height: 1.5,
                             ),
                           ),
                         ),
-                        for (final conv in entry.value)
-                          _ConversationHistoryTile(
-                            conversation: conv,
-                            selected: conv.id == chat.activeConversationId,
-                            onTap: () async {
-                              await chat.selectConversation(conv.id);
-                              if (inDrawer && context.mounted) {
-                                Navigator.of(context).pop();
-                              }
-                            },
-                            onAction: (action) async {
-                              switch (action) {
-                                case 'pin':
-                                  await chat.togglePinConversation(conv.id);
-                                case 'rename':
-                                  await _renameConversationDialog(conv);
-                                case 'delete':
-                                  await chat.deleteConversation(conv.id);
-                              }
-                            },
-                          ),
-                      ],
-                    ],
-                  ),
-          ),
+                      )
+                    : ListView(
+                        padding: const EdgeInsets.symmetric(horizontal: 8),
+                        children: [
+                          for (final entry in grouped.entries) ...[
+                            Padding(
+                              padding: const EdgeInsets.fromLTRB(10, 10, 10, 4),
+                              child: Text(
+                                entry.key.label,
+                                style: AppTypography.uiStyle(
+                                  fontSize: 11.5,
+                                  fontWeight: FontWeight.w600,
+                                  color: cs.onSurfaceVariant,
+                                ),
+                              ),
+                            ),
+                            for (final conv in entry.value)
+                              _ConversationHistoryTile(
+                                conversation: conv,
+                                selected: conv.id == data.activeId,
+                                onTap: () async {
+                                  await chat.selectConversation(conv.id);
+                                  if (inDrawer && context.mounted) {
+                                    Navigator.of(context).pop();
+                                  }
+                                },
+                                onAction: (action) async {
+                                  switch (action) {
+                                    case 'pin':
+                                      await chat.togglePinConversation(conv.id);
+                                    case 'rename':
+                                      await _renameConversationDialog(conv);
+                                    case 'delete':
+                                      await chat.deleteConversation(conv.id);
+                                  }
+                                },
+                              ),
+                          ],
+                        ],
+                      ),
+              ),
 
-          // 底部账号与 AI 引擎状态胶囊（对标图 4）
-          Divider(color: wsColors.subtleBorder),
-          Padding(
-            padding: const EdgeInsets.all(8),
-            child: _SidebarAccountEngineCapsule(
-              settings: settings,
-              cloud: cloud,
-              onTap: () {
-                if (inDrawer) Navigator.of(context).pop();
-                widget.onOpenAiSettings?.call();
-              },
-            ),
+              // 底部账号与 AI 引擎状态胶囊（对标图 4）
+              Divider(color: wsColors.subtleBorder),
+              Padding(
+                padding: const EdgeInsets.all(8),
+                child: _SidebarAccountEngineCapsule(
+                  settings: settings,
+                  cloud: cloud,
+                  onTap: () {
+                    if (inDrawer) Navigator.of(context).pop();
+                    widget.onOpenAiSettings?.call();
+                  },
+                ),
+              ),
+            ],
           ),
-        ],
-      ),
+        );
+      },
     );
   }
 
   Widget _buildMainCanvas(
     BuildContext context, {
-    required AiChatProvider chat,
     required SettingsProvider settings,
     required bool wide,
   }) {
-    final showThread = chat.activeMessages.isNotEmpty || chat.isStreaming;
-    if (!showThread) {
-      return _buildEmptyCanvas(
-        context,
-        chat: chat,
-        settings: settings,
-        wide: wide,
-      );
-    }
-    return _buildThreadCanvas(
-      context,
-      chat: chat,
-      settings: settings,
-      wide: wide,
+    return Selector<AiChatProvider, bool>(
+      selector: (_, c) => c.activeMessages.isNotEmpty || c.isStreaming,
+      builder: (context, showThread, _) {
+        if (!showThread) {
+          return _buildEmptyCanvas(
+            context,
+            settings: settings,
+            wide: wide,
+          );
+        }
+        return _buildThreadCanvas(
+          context,
+          settings: settings,
+          wide: wide,
+        );
+      },
     );
   }
 
   Widget _buildEmptyCanvas(
     BuildContext context, {
-    required AiChatProvider chat,
     required SettingsProvider settings,
     required bool wide,
   }) {
@@ -1376,49 +1493,55 @@ class _AiChatPageState extends State<AiChatPage> {
                     ),
                     const SizedBox(height: 22),
 
-                    if (chat.errorMessage != null) ...[
-                      _buildProviderErrorBanner(context, chat),
-                      const SizedBox(height: 12),
-                    ],
+                    _buildProviderErrorBannerSlot(
+                      context,
+                      bottomPadding: 12,
+                      hideIfLastMessageMatches: false,
+                    ),
 
                     _buildComposerCard(
                       context,
-                      chat: chat,
                       settings: settings,
                       wide: wide,
                     ),
                     const SizedBox(height: 14),
 
-                    // 快捷场景 Chips
-                    Wrap(
-                      spacing: 8,
-                      runSpacing: 8,
-                      alignment: WrapAlignment.center,
-                      children: [
-                        for (final tpl in _scenarios)
-                          ChoiceChip(
-                            avatar: Icon(tpl.icon, size: 14),
-                            label: Text(
-                              tpl.label,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: AppTypography.uiStyle(fontSize: 12),
-                            ),
-                            visualDensity: VisualDensity.compact,
-                            selected: chat.selectedWorkflow == tpl.kind,
-                            onSelected: (sel) {
-                              if (sel) {
-                                chat.setSelectedWorkflow(tpl.kind);
-                                if (_promptCtrl.text.trim().isEmpty) {
-                                  chat.setDraftPrompt(tpl.hintPrompt);
-                                }
-                                _promptFocus.requestFocus();
-                              } else {
-                                chat.setSelectedWorkflow(null);
-                              }
-                            },
-                          ),
-                      ],
+                    // 快捷场景 Chips（仅监听 selectedWorkflow，打字与流式零重建）
+                    Selector<AiChatProvider, AiWorkflowKind?>(
+                      selector: (_, c) => c.selectedWorkflow,
+                      builder: (context, selectedWorkflow, _) {
+                        final chat = context.read<AiChatProvider>();
+                        return Wrap(
+                          spacing: 8,
+                          runSpacing: 8,
+                          alignment: WrapAlignment.center,
+                          children: [
+                            for (final tpl in _scenarios)
+                              ChoiceChip(
+                                avatar: Icon(tpl.icon, size: 14),
+                                label: Text(
+                                  tpl.label,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: AppTypography.uiStyle(fontSize: 12),
+                                ),
+                                visualDensity: VisualDensity.compact,
+                                selected: selectedWorkflow == tpl.kind,
+                                onSelected: (sel) {
+                                  if (sel) {
+                                    chat.setSelectedWorkflow(tpl.kind);
+                                    if (_promptCtrl.text.trim().isEmpty) {
+                                      chat.setDraftPrompt(tpl.hintPrompt);
+                                    }
+                                    _promptFocus.requestFocus();
+                                  } else {
+                                    chat.setSelectedWorkflow(null);
+                                  }
+                                },
+                              ),
+                          ],
+                        );
+                      },
                     ),
                     const SizedBox(height: 12),
 
@@ -1580,15 +1703,10 @@ class _AiChatPageState extends State<AiChatPage> {
 
   Widget _buildThreadCanvas(
     BuildContext context, {
-    required AiChatProvider chat,
     required SettingsProvider settings,
     required bool wide,
   }) {
     final horizontalPad = wide ? 24.0 : 12.0;
-    final entries = _buildThreadEntries(
-      chat.activeMessages,
-      chat.activeCompactions,
-    );
 
     return Column(
       children: [
@@ -1597,40 +1715,89 @@ class _AiChatPageState extends State<AiChatPage> {
             alignment: Alignment.topCenter,
             child: ConstrainedBox(
               constraints: const BoxConstraints(maxWidth: 780),
-              child: ListView.builder(
-                controller: _threadScrollCtrl,
-                padding: EdgeInsets.fromLTRB(
-                  horizontalPad,
-                  16,
-                  horizontalPad,
-                  16,
+              child: Selector<
+                AiChatProvider,
+                ({
+                  List<AiChatMessage> messages,
+                  List<AiChatCompaction> compactions,
+                  bool isStreaming,
+                  int undoVersion,
+                })
+              >(
+                selector: (_, c) => (
+                  messages: c.activeMessages,
+                  compactions: c.activeCompactions,
+                  isStreaming: c.isStreaming,
+                  undoVersion: c.undoVersion,
                 ),
-                itemCount: entries.length + (chat.isStreaming ? 1 : 0),
-                itemBuilder: (context, index) {
-                  if (index < entries.length) {
-                    final entry = entries[index];
-                    final msg = entry.message;
-                    final bubble = msg.isUser
-                        ? _buildUserBubble(context, msg)
-                        : _buildAssistantTurn(
-                            context,
-                            chat: chat,
-                            message: msg,
-                            precedingUser: entry.precedingUser,
-                            toolSummaries: entry.toolSummaries,
-                          );
-                    if (entry.compactionAfter == null) {
-                      return bubble;
-                    }
-                    return Column(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: [
-                        bubble,
-                        _CompactionDivider(compaction: entry.compactionAfter!),
-                      ],
-                    );
-                  }
-                  return _buildStreamingAssistantTurn(context, chat);
+                builder: (context, threadData, _) {
+                  final chat = context.read<AiChatProvider>();
+                  final entries = _buildThreadEntries(
+                    threadData.messages,
+                    threadData.compactions,
+                  );
+                  return ListView.builder(
+                    controller: _threadScrollCtrl,
+                    padding: EdgeInsets.fromLTRB(
+                      horizontalPad,
+                      16,
+                      horizontalPad,
+                      16,
+                    ),
+                    itemCount:
+                        entries.length + (threadData.isStreaming ? 1 : 0),
+                    itemBuilder: (context, index) {
+                      if (index < entries.length) {
+                        final entry = entries[index];
+                        final msg = entry.message;
+                        final bubble = msg.isUser
+                            ? _buildUserBubble(
+                                context,
+                                msg,
+                                isStreaming: threadData.isStreaming,
+                              )
+                            : _buildAssistantTurn(
+                                context,
+                                chat: chat,
+                                message: msg,
+                                precedingUser: entry.precedingUser,
+                                toolSummaries: entry.toolSummaries,
+                                isStreaming: threadData.isStreaming,
+                              );
+                        if (entry.compactionAfter == null) {
+                          return bubble;
+                        }
+                        return Column(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [
+                            bubble,
+                            _CompactionDivider(
+                              compaction: entry.compactionAfter!,
+                            ),
+                          ],
+                        );
+                      }
+                      // 仅流式输出气泡自身监听 chunk/推理/工具进度变化，历史气泡零重建
+                      return Selector<
+                        AiChatProvider,
+                        ({
+                          String stageStatus,
+                          List<AiToolProgressItem> toolCalls,
+                          String reasoning,
+                          String text,
+                        })
+                      >(
+                        selector: (_, c) => (
+                          stageStatus: c.stageStatus,
+                          toolCalls: c.activeToolCalls,
+                          reasoning: c.streamingReasoning,
+                          text: c.streamingText,
+                        ),
+                        builder: (context, streamState, _) =>
+                            _buildStreamingAssistantTurn(context, streamState),
+                      );
+                    },
+                  );
                 },
               ),
             ),
@@ -1651,43 +1818,51 @@ class _AiChatPageState extends State<AiChatPage> {
                 mainAxisSize: MainAxisSize.min,
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  if (chat.errorMessage != null &&
-                      !(chat.activeMessages.isNotEmpty &&
-                          chat.activeMessages.last.hasError &&
-                          chat.activeMessages.last.errorMessage ==
-                              chat.errorMessage)) ...[
-                    _buildProviderErrorBanner(context, chat),
-                    const SizedBox(height: 8),
-                  ],
+                  _buildProviderErrorBannerSlot(
+                    context,
+                    bottomPadding: 8,
+                    hideIfLastMessageMatches: true,
+                  ),
                   // 会话画布内也展示持久撤销横幅，避免浮窗切全屏或切换历史后丢失撤销入口
-                  ValueListenableBuilder<AiUndoSnapshot?>(
-                    valueListenable: AiUndoHistory.instance.lastSnapshot,
-                    builder: (context, lastUndo, _) {
-                      if (lastUndo == null || lastUndo.isEmpty) {
-                        return const SizedBox.shrink();
-                      }
-                      final matchedOnCurrentThread = chat.activeMessages.any(
-                        (m) => AiChatProvider.snapshotsMatch(
-                          chat.undoSnapshotForMessage(m.id),
-                          lastUndo,
-                        ),
-                      );
-                      if (matchedOnCurrentThread) {
-                        return const SizedBox.shrink();
-                      }
-                      return Padding(
-                        padding: const EdgeInsets.only(bottom: 8),
-                        child: _GlobalUndoBanner(
-                          snapshot: lastUndo,
-                          undoing: _undoingHistory,
-                          onUndo: () => _undoGlobalHistory(lastUndo),
-                        ),
+                  Selector<
+                    AiChatProvider,
+                    ({List<AiChatMessage> messages, int undoVersion})
+                  >(
+                    selector: (_, c) => (
+                      messages: c.activeMessages,
+                      undoVersion: c.undoVersion,
+                    ),
+                    builder: (context, undoState, _) {
+                      final chat = context.read<AiChatProvider>();
+                      return ValueListenableBuilder<AiUndoSnapshot?>(
+                        valueListenable: AiUndoHistory.instance.lastSnapshot,
+                        builder: (context, lastUndo, _) {
+                          if (lastUndo == null || lastUndo.isEmpty) {
+                            return const SizedBox.shrink();
+                          }
+                          final matchedOnCurrentThread = undoState.messages.any(
+                            (m) => AiChatProvider.snapshotsMatch(
+                              chat.undoSnapshotForMessage(m.id),
+                              lastUndo,
+                            ),
+                          );
+                          if (matchedOnCurrentThread) {
+                            return const SizedBox.shrink();
+                          }
+                          return Padding(
+                            padding: const EdgeInsets.only(bottom: 8),
+                            child: _GlobalUndoBanner(
+                              snapshot: lastUndo,
+                              undoing: _undoingHistory,
+                              onUndo: () => _undoGlobalHistory(lastUndo),
+                            ),
+                          );
+                        },
                       );
                     },
                   ),
                   _buildComposerCard(
                     context,
-                    chat: chat,
                     settings: settings,
                     wide: wide,
                   ),
@@ -1700,7 +1875,11 @@ class _AiChatPageState extends State<AiChatPage> {
     );
   }
 
-  Widget _buildUserBubble(BuildContext context, AiChatMessage msg) {
+  Widget _buildUserBubble(
+    BuildContext context,
+    AiChatMessage msg, {
+    required bool isStreaming,
+  }) {
     final cs = Theme.of(context).colorScheme;
     final wsColors = WorkspaceColors.of(context);
     final chat = context.read<AiChatProvider>();
@@ -1807,7 +1986,7 @@ class _AiChatPageState extends State<AiChatPage> {
                         iconSize: 13.5,
                         color: cs.onSurfaceVariant,
                         icon: const Icon(Icons.edit_outlined),
-                        onPressed: chat.isStreaming
+                        onPressed: isStreaming
                             ? null
                             : () {
                                 chat.setDraftPrompt(msg.content);
@@ -1825,7 +2004,7 @@ class _AiChatPageState extends State<AiChatPage> {
                         iconSize: 13.5,
                         color: cs.onSurfaceVariant,
                         icon: const Icon(Icons.refresh_rounded),
-                        onPressed: chat.isStreaming
+                        onPressed: isStreaming
                             ? null
                             : () => _retryMessage(context, msg.id),
                       ),
@@ -1845,6 +2024,7 @@ class _AiChatPageState extends State<AiChatPage> {
     required AiChatMessage message,
     required AiChatMessage? precedingUser,
     List<_ToolSummaryPillData> toolSummaries = const [],
+    required bool isStreaming,
   }) {
     final cs = Theme.of(context).colorScheme;
     final wsColors = WorkspaceColors.of(context);
@@ -1853,11 +2033,7 @@ class _AiChatPageState extends State<AiChatPage> {
 
     final isAuthOrQuotaError =
         message.hasError &&
-        (message.errorMessage!.contains('设置') ||
-            message.errorMessage!.contains('API') ||
-            message.errorMessage!.contains('配额') ||
-            message.errorMessage!.contains('401') ||
-            message.errorMessage!.contains('429'));
+        UnifiedAiGateway.isAuthOrQuotaErrorMessage(message.errorMessage);
     final needsTextOnlyRetry =
         precedingUser != null &&
         precedingUser.hasAttachments &&
@@ -2011,111 +2187,116 @@ class _AiChatPageState extends State<AiChatPage> {
                   ),
 
                 if (message.hasError) ...[
-                  Container(
-                    margin: const EdgeInsets.only(top: 6),
-                    padding: const EdgeInsets.all(12),
-                    decoration: BoxDecoration(
-                      color: cs.error.withValues(alpha: 0.08),
-                      borderRadius: BorderRadius.circular(10),
-                      border: Border.all(
-                        color: cs.error.withValues(alpha: 0.35),
-                        width: 0.75,
+                  Semantics(
+                    liveRegion: true,
+                    child: Container(
+                      margin: const EdgeInsets.only(top: 6),
+                      padding: const EdgeInsets.all(12),
+                      decoration: BoxDecoration(
+                        color: cs.error.withValues(alpha: 0.08),
+                        borderRadius: BorderRadius.circular(10),
+                        border: Border.all(
+                          color: cs.error.withValues(alpha: 0.35),
+                          width: 0.75,
+                        ),
                       ),
-                    ),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Row(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Icon(
-                              Icons.error_outline,
-                              size: 16,
-                              color: cs.error,
-                            ),
-                            const SizedBox(width: 8),
-                            Expanded(
-                              child: Text(
-                                message.errorMessage!,
-                                style: AppTypography.uiStyle(
-                                  fontSize: 13,
-                                  color: cs.error,
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Row(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Icon(
+                                Icons.error_outline,
+                                size: 16,
+                                color: cs.error,
+                              ),
+                              const SizedBox(width: 8),
+                              Expanded(
+                                child: Text(
+                                  message.errorMessage!,
+                                  style: AppTypography.uiStyle(
+                                    fontSize: 13,
+                                    color: cs.error,
+                                  ),
                                 ),
                               ),
-                            ),
-                          ],
-                        ),
-                        if (needsTextOnlyRetry) ...[
-                          const SizedBox(height: 6),
-                          Text(
-                            '提示：原附件仅在生成时的会话内存中缓存，应用重启后如需重新解析文件请先添加附件，也可尝试纯文字重试。',
-                            style: AppTypography.uiStyle(
-                              fontSize: 11.5,
-                              color: cs.onSurfaceVariant,
-                            ),
+                            ],
                           ),
-                        ],
-                        const SizedBox(height: 8),
-                        Wrap(
-                          spacing: 8,
-                          runSpacing: 6,
-                          children: [
-                            if (!needsTextOnlyRetry)
-                              OutlinedButton.icon(
-                                onPressed: () =>
-                                    _retryMessage(context, message.id),
-                                icon: const Icon(Icons.refresh, size: 14),
-                                label: const Text('重试'),
-                              )
-                            else
-                              OutlinedButton.icon(
-                                onPressed: () => _retryMessage(
-                                  context,
-                                  message.id,
-                                  retryTextOnly: true,
-                                ),
-                                icon: const Icon(Icons.refresh, size: 14),
-                                label: const Text('纯文本重试'),
-                              ),
-                            if (isAuthOrQuotaError &&
-                                widget.onOpenAiSettings != null)
-                              TextButton(
-                                onPressed: widget.onOpenAiSettings,
-                                child: const Text('AI 设置'),
-                              ),
-                            if (message.errorDetail != null &&
-                                message.errorDetail!.trim().isNotEmpty)
-                              TextButton(
-                                onPressed: () => setState(() {
-                                  if (showDetail) {
-                                    _expandedErrorDetailIds.remove(message.id);
-                                  } else {
-                                    _expandedErrorDetailIds.add(message.id);
-                                  }
-                                }),
-                                child: Text(showDetail ? '收起详情' : '查看诊断详情'),
-                              ),
-                          ],
-                        ),
-                        if (showDetail && message.errorDetail != null) ...[
-                          const SizedBox(height: 6),
-                          Container(
-                            width: double.infinity,
-                            padding: const EdgeInsets.all(8),
-                            decoration: BoxDecoration(
-                              color: cs.surfaceContainerLow,
-                              borderRadius: BorderRadius.circular(6),
-                            ),
-                            child: SelectableText(
-                              message.errorDetail!,
-                              style: AppTypography.monoStyle(
+                          if (needsTextOnlyRetry) ...[
+                            const SizedBox(height: 6),
+                            Text(
+                              '提示：原附件仅在生成时的会话内存中缓存，应用重启后如需重新解析文件请先添加附件，也可尝试纯文字重试。',
+                              style: AppTypography.uiStyle(
                                 fontSize: 11.5,
                                 color: cs.onSurfaceVariant,
                               ),
                             ),
+                          ],
+                          const SizedBox(height: 8),
+                          Wrap(
+                            spacing: 8,
+                            runSpacing: 6,
+                            children: [
+                              if (!needsTextOnlyRetry)
+                                OutlinedButton.icon(
+                                  onPressed: () =>
+                                      _retryMessage(context, message.id),
+                                  icon: const Icon(Icons.refresh, size: 14),
+                                  label: const Text('重试'),
+                                )
+                              else
+                                OutlinedButton.icon(
+                                  onPressed: () => _retryMessage(
+                                    context,
+                                    message.id,
+                                    retryTextOnly: true,
+                                  ),
+                                  icon: const Icon(Icons.refresh, size: 14),
+                                  label: const Text('纯文本重试'),
+                                ),
+                              if (isAuthOrQuotaError &&
+                                  widget.onOpenAiSettings != null)
+                                TextButton(
+                                  onPressed: widget.onOpenAiSettings,
+                                  child: const Text('前往 AI 设置'),
+                                ),
+                              if (message.errorDetail != null &&
+                                  message.errorDetail!.trim().isNotEmpty)
+                                TextButton(
+                                  onPressed: () => setState(() {
+                                    if (showDetail) {
+                                      _expandedErrorDetailIds.remove(
+                                        message.id,
+                                      );
+                                    } else {
+                                      _expandedErrorDetailIds.add(message.id);
+                                    }
+                                  }),
+                                  child: Text(showDetail ? '收起详情' : '查看诊断详情'),
+                                ),
+                            ],
                           ),
+                          if (showDetail && message.errorDetail != null) ...[
+                            const SizedBox(height: 6),
+                            Container(
+                              width: double.infinity,
+                              padding: const EdgeInsets.all(8),
+                              decoration: BoxDecoration(
+                                color: cs.surfaceContainerLow,
+                                borderRadius: BorderRadius.circular(6),
+                              ),
+                              child: SelectableText(
+                                message.errorDetail!,
+                                style: AppTypography.monoStyle(
+                                  fontSize: 11.5,
+                                  color: cs.onSurfaceVariant,
+                                ),
+                              ),
+                            ),
+                          ],
                         ],
-                      ],
+                      ),
                     ),
                   ),
                 ],
@@ -2173,7 +2354,7 @@ class _AiChatPageState extends State<AiChatPage> {
                         ),
                       ),
                     TextButton.icon(
-                      onPressed: chat.isStreaming
+                      onPressed: isStreaming
                           ? null
                           : () => _retryMessage(context, message.id),
                       style: TextButton.styleFrom(
@@ -2205,7 +2386,13 @@ class _AiChatPageState extends State<AiChatPage> {
 
   Widget _buildStreamingAssistantTurn(
     BuildContext context,
-    AiChatProvider chat,
+    ({
+      String stageStatus,
+      List<AiToolProgressItem> toolCalls,
+      String reasoning,
+      String text,
+    })
+    streamState,
   ) {
     final cs = Theme.of(context).colorScheme;
     final wsColors = WorkspaceColors.of(context);
@@ -2229,37 +2416,40 @@ class _AiChatPageState extends State<AiChatPage> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                Row(
-                  children: [
-                    const SizedBox(
-                      width: 13,
-                      height: 13,
-                      child: CircularProgressIndicator(strokeWidth: 2),
-                    ),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: Text(
-                        chat.stageStatus.isNotEmpty
-                            ? chat.stageStatus
-                            : '正在思考…',
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: AppTypography.uiStyle(
-                          fontSize: 12.5,
-                          fontWeight: FontWeight.w600,
-                          color: cs.primary,
+                Semantics(
+                  liveRegion: true,
+                  child: Row(
+                    children: [
+                      const SizedBox(
+                        width: 13,
+                        height: 13,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          streamState.stageStatus.isNotEmpty
+                              ? streamState.stageStatus
+                              : '正在思考…',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: AppTypography.uiStyle(
+                            fontSize: 12.5,
+                            fontWeight: FontWeight.w600,
+                            color: cs.primary,
+                          ),
                         ),
                       ),
-                    ),
-                  ],
+                    ],
+                  ),
                 ),
-                if (chat.activeToolCalls.isNotEmpty) ...[
+                if (streamState.toolCalls.isNotEmpty) ...[
                   const SizedBox(height: 8),
                   Wrap(
                     spacing: 6,
                     runSpacing: 6,
                     children: [
-                      for (final item in chat.activeToolCalls)
+                      for (final item in streamState.toolCalls)
                         _ToolStatusPill(
                           label: item.label,
                           isCompleted: item.isCompleted,
@@ -2268,7 +2458,7 @@ class _AiChatPageState extends State<AiChatPage> {
                     ],
                   ),
                 ],
-                if (chat.streamingReasoning.trim().isNotEmpty) ...[
+                if (streamState.reasoning.trim().isNotEmpty) ...[
                   const SizedBox(height: 8),
                   InkWell(
                     borderRadius: BorderRadius.circular(8),
@@ -2304,8 +2494,8 @@ class _AiChatPageState extends State<AiChatPage> {
                               Expanded(
                                 child: Text(
                                   _streamingReasoningExpanded
-                                      ? '思考过程（${chat.streamingReasoning.trim().length} 字）'
-                                      : '思考过程 · ${chat.streamingReasoning.trim().replaceAll(RegExp(r'\s+'), ' ')}',
+                                      ? '思考过程（${streamState.reasoning.trim().length} 字）'
+                                      : '思考过程 · ${streamState.reasoning.trim().replaceAll(_whitespaceRx, ' ')}',
                                   maxLines: 1,
                                   overflow: TextOverflow.ellipsis,
                                   style: AppTypography.uiStyle(
@@ -2331,7 +2521,7 @@ class _AiChatPageState extends State<AiChatPage> {
                               constraints: const BoxConstraints(maxHeight: 220),
                               child: SingleChildScrollView(
                                 child: Text(
-                                  chat.streamingReasoning,
+                                  streamState.reasoning,
                                   style: AppTypography.uiStyle(
                                     fontSize: 12,
                                     color: cs.onSurfaceVariant,
@@ -2346,10 +2536,10 @@ class _AiChatPageState extends State<AiChatPage> {
                     ),
                   ),
                 ],
-                if (chat.streamingText.isNotEmpty) ...[
+                if (streamState.text.isNotEmpty) ...[
                   const SizedBox(height: 8),
                   AiMarkdownBody(
-                    markdown: chat.streamingText,
+                    markdown: streamState.text,
                     selectable: false,
                     isStreaming: true,
                     onOpenSubject: widget.onOpenSubject,
@@ -2363,18 +2553,55 @@ class _AiChatPageState extends State<AiChatPage> {
     );
   }
 
+  Widget _buildProviderErrorBannerSlot(
+    BuildContext context, {
+    required double bottomPadding,
+    required bool hideIfLastMessageMatches,
+  }) {
+    return Selector<
+      AiChatProvider,
+      ({String? message, int? statusCode, bool hidden})
+    >(
+      selector: (_, c) {
+        final msg = c.errorMessage;
+        final hidden =
+            msg == null ||
+            (hideIfLastMessageMatches &&
+                c.activeMessages.isNotEmpty &&
+                c.activeMessages.last.hasError &&
+                c.activeMessages.last.errorMessage == msg);
+        return (message: msg, statusCode: c.errorStatusCode, hidden: hidden);
+      },
+      builder: (context, errState, _) {
+        if (errState.hidden || errState.message == null) {
+          return const SizedBox.shrink();
+        }
+        return Padding(
+          padding: EdgeInsets.only(bottom: bottomPadding),
+          child: _buildProviderErrorBanner(
+            context,
+            context.read<AiChatProvider>(),
+            errState.message!,
+            errState.statusCode,
+          ),
+        );
+      },
+    );
+  }
+
   Widget _buildProviderErrorBanner(
     BuildContext context,
     AiChatProvider chat,
+    String msg,
+    int? statusCode,
   ) {
     final cs = Theme.of(context).colorScheme;
-    final msg = chat.errorMessage ?? '';
-    final isAuth =
-        chat.errorStatusCode == 401 ||
-        chat.errorStatusCode == 429 ||
-        msg.contains('设置') ||
-        msg.contains('API');
-    final isExpiredAttachment = msg.contains('重启后已失效') || msg.contains('仅基于文字重试');
+    final isAuth = UnifiedAiGateway.isAuthOrQuotaErrorMessage(
+      msg,
+      statusCode: statusCode,
+    );
+    final isExpiredAttachment =
+        msg.contains('重启后已失效') || msg.contains('仅基于文字重试');
 
     // 找到最近一条带附件的用户消息用于「仅基于文字重试」
     AiChatMessage? lastUserWithContent;
@@ -2387,74 +2614,87 @@ class _AiChatPageState extends State<AiChatPage> {
       }
     }
 
-    return Container(
-      padding: const EdgeInsets.all(11),
-      decoration: BoxDecoration(
-        color: cs.error.withValues(alpha: 0.08),
-        borderRadius: BorderRadius.circular(10),
-        border: Border.all(color: cs.error.withValues(alpha: 0.35), width: 0.75),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Icon(Icons.error_outline, size: 16, color: cs.error),
-              const SizedBox(width: 8),
-              Expanded(
-                child: Text(
-                  msg,
-                  style: AppTypography.uiStyle(fontSize: 12.5, color: cs.error),
-                ),
-              ),
-              IconButton(
-                visualDensity: VisualDensity.compact,
-                iconSize: 16,
-                padding: EdgeInsets.zero,
-                constraints: const BoxConstraints(minWidth: 24, minHeight: 24),
-                icon: const Icon(Icons.close),
-                onPressed: chat.clearError,
-              ),
-            ],
+    return Semantics(
+      liveRegion: true,
+      child: Container(
+        padding: const EdgeInsets.all(11),
+        decoration: BoxDecoration(
+          color: cs.error.withValues(alpha: 0.08),
+          borderRadius: BorderRadius.circular(10),
+          border: Border.all(
+            color: cs.error.withValues(alpha: 0.35),
+            width: 0.75,
           ),
-          if (isAuth && widget.onOpenAiSettings != null ||
-              (isExpiredAttachment && lastUserWithContent != null)) ...[
-            const SizedBox(height: 6),
-            Wrap(
-              spacing: 8,
-              runSpacing: 6,
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                if (isAuth && widget.onOpenAiSettings != null)
-                  OutlinedButton(
-                    onPressed: widget.onOpenAiSettings,
-                    child: const Text('AI 设置'),
-                  ),
-                if (isExpiredAttachment && lastUserWithContent != null)
-                  OutlinedButton(
-                    onPressed: () => _retryMessage(
-                      context,
-                      lastUserWithContent!.id,
-                      retryTextOnly: true,
+                Icon(Icons.error_outline, size: 16, color: cs.error),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    msg,
+                    style: AppTypography.uiStyle(
+                      fontSize: 12.5,
+                      color: cs.error,
                     ),
-                    child: const Text('仅基于文字重试'),
                   ),
+                ),
+                IconButton(
+                  tooltip: '关闭错误提示',
+                  visualDensity: VisualDensity.compact,
+                  iconSize: 16,
+                  padding: EdgeInsets.zero,
+                  constraints: const BoxConstraints(
+                    minWidth: 24,
+                    minHeight: 24,
+                  ),
+                  icon: const Icon(Icons.close),
+                  onPressed: chat.clearError,
+                ),
               ],
             ),
+            if (isAuth && widget.onOpenAiSettings != null ||
+                (isExpiredAttachment && lastUserWithContent != null)) ...[
+              const SizedBox(height: 6),
+              Wrap(
+                spacing: 8,
+                runSpacing: 6,
+                children: [
+                  if (isAuth && widget.onOpenAiSettings != null)
+                    OutlinedButton(
+                      onPressed: widget.onOpenAiSettings,
+                      child: const Text('前往 AI 设置'),
+                    ),
+                  if (isExpiredAttachment && lastUserWithContent != null)
+                    OutlinedButton(
+                      onPressed: () => _retryMessage(
+                        context,
+                        lastUserWithContent!.id,
+                        retryTextOnly: true,
+                      ),
+                      child: const Text('仅基于文字重试'),
+                    ),
+                ],
+              ),
+            ],
           ],
-        ],
+        ),
       ),
     );
   }
 
   Widget _buildComposerCard(
     BuildContext context, {
-    required AiChatProvider chat,
     required SettingsProvider settings,
     required bool wide,
   }) {
     final cs = Theme.of(context).colorScheme;
     final wsColors = WorkspaceColors.of(context);
+    final chat = context.read<AiChatProvider>();
 
     return CallbackShortcuts(
       bindings: {
@@ -2478,32 +2718,40 @@ class _AiChatPageState extends State<AiChatPage> {
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            // 附件列表条
-            if (chat.draftAttachments.isNotEmpty || _extractingFiles) ...[
-              Wrap(
-                spacing: 6,
-                runSpacing: 6,
-                children: [
-                  for (final att in chat.draftAttachments)
-                    _DraftAttachmentChip(
-                      attachment: att,
-                      onRemove: () => chat.removeDraftAttachment(att.id),
-                    ),
-                  if (_extractingFiles)
-                    const Padding(
-                      padding: EdgeInsets.all(6),
-                      child: SizedBox(
-                        width: 16,
-                        height: 16,
-                        child: CircularProgressIndicator(strokeWidth: 2),
-                      ),
-                    ),
-                ],
-              ),
-              const SizedBox(height: 8),
-            ],
+            // 附件列表条（仅监听 draftAttachments，流式 chunk 零重建）
+            Selector<AiChatProvider, List<AiAttachment>>(
+              selector: (_, c) => c.draftAttachments,
+              builder: (context, attachments, _) {
+                if (attachments.isEmpty && !_extractingFiles) {
+                  return const SizedBox.shrink();
+                }
+                return Padding(
+                  padding: const EdgeInsets.only(bottom: 8),
+                  child: Wrap(
+                    spacing: 6,
+                    runSpacing: 6,
+                    children: [
+                      for (final att in attachments)
+                        _DraftAttachmentChip(
+                          attachment: att,
+                          onRemove: () => chat.removeDraftAttachment(att.id),
+                        ),
+                      if (_extractingFiles)
+                        const Padding(
+                          padding: EdgeInsets.all(6),
+                          child: SizedBox(
+                            width: 16,
+                            height: 16,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          ),
+                        ),
+                    ],
+                  ),
+                );
+              },
+            ),
 
-            // 多行输入框
+            // 多行输入框（直接由 _promptCtrl 驱动，按键不触发整页 rebuild）
             TextField(
               key: const Key('ai_chat_input'),
               controller: _promptCtrl,
@@ -2528,121 +2776,158 @@ class _AiChatPageState extends State<AiChatPage> {
             ),
             const SizedBox(height: 8),
 
-            // 底部能力胶囊 + 附件 & 发送/停止按钮（Wrap 自适应 380dp）
-            Row(
-              crossAxisAlignment: CrossAxisAlignment.end,
-              children: [
-                Expanded(
-                  child: Wrap(
-                    spacing: 6,
-                    runSpacing: 6,
-                    crossAxisAlignment: WrapCrossAlignment.center,
-                    children: [
-                      _CapabilityTogglePill(
-                        icon: Icons.calendar_today_outlined,
-                        label: '携带课表',
-                        selected: settings.aiShareWorkspaceContext,
-                        onTap: () => settings.setAiShareWorkspaceContext(
-                          !settings.aiShareWorkspaceContext,
+            // 底部能力胶囊 + 附件 & 发送/停止按钮（仅监听状态变化，流式文本增量零重建）
+            Selector<
+              AiChatProvider,
+              ({
+                bool isStreaming,
+                bool isCompacting,
+                int usageTokens,
+                int windowLimit,
+              })
+            >(
+              selector: (_, c) => (
+                isStreaming: c.isStreaming,
+                isCompacting: c.isCompacting,
+                usageTokens: c.contextUsageTokens,
+                windowLimit: c.contextWindowLimit,
+              ),
+              builder: (context, composerState, _) => Row(
+                crossAxisAlignment: CrossAxisAlignment.end,
+                children: [
+                  Expanded(
+                    child: Wrap(
+                      spacing: 6,
+                      runSpacing: 6,
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      children: [
+                        _CapabilityTogglePill(
+                          icon: Icons.calendar_today_outlined,
+                          label: '携带课表',
+                          selected: settings.aiShareWorkspaceContext,
+                          onTap: () => settings.setAiShareWorkspaceContext(
+                            !settings.aiShareWorkspaceContext,
+                          ),
+                        ),
+                        _ContextUsageCompactPill(
+                          usageTokens: composerState.usageTokens,
+                          windowLimit: composerState.windowLimit,
+                          isCompacting: composerState.isCompacting,
+                          enabled:
+                              !composerState.isStreaming &&
+                              !composerState.isCompacting,
+                          onTap: _compactContext,
+                        ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  PopupMenuButton<String>(
+                    tooltip: '添加文档或图片',
+                    enabled: !_extractingFiles && !composerState.isStreaming,
+                    onSelected: (value) {
+                      switch (value) {
+                        case 'doc':
+                          _pickFiles(imagesOnly: false);
+                        case 'image':
+                          _pickFiles(imagesOnly: true);
+                        case 'paste':
+                          _pasteFromClipboard();
+                      }
+                    },
+                    itemBuilder: (_) => [
+                      PopupMenuItem(
+                        value: 'doc',
+                        child: Row(
+                          children: [
+                            const Icon(Icons.upload_file_outlined, size: 17),
+                            const SizedBox(width: 8),
+                            Text(
+                              '选文档',
+                              style: AppTypography.uiStyle(fontSize: 13),
+                            ),
+                          ],
                         ),
                       ),
-                      _ContextUsageCompactPill(
-                        usageTokens: chat.contextUsageTokens,
-                        windowLimit: chat.contextWindowLimit,
-                        isCompacting: chat.isCompacting,
-                        enabled: !chat.isStreaming && !chat.isCompacting,
-                        onTap: _compactContext,
+                      PopupMenuItem(
+                        value: 'image',
+                        child: Row(
+                          children: [
+                            const Icon(Icons.image_outlined, size: 17),
+                            const SizedBox(width: 8),
+                            Text(
+                              '选图片',
+                              style: AppTypography.uiStyle(fontSize: 13),
+                            ),
+                          ],
+                        ),
+                      ),
+                      PopupMenuItem(
+                        value: 'paste',
+                        child: Row(
+                          children: [
+                            const Icon(Icons.content_paste_outlined, size: 17),
+                            const SizedBox(width: 8),
+                            Text(
+                              '贴剪贴板 Ctrl+V',
+                              style: AppTypography.uiStyle(fontSize: 13),
+                            ),
+                          ],
+                        ),
                       ),
                     ],
-                  ),
-                ),
-                const SizedBox(width: 8),
-                PopupMenuButton<String>(
-                  tooltip: '添加文档或图片',
-                  enabled: !_extractingFiles && !chat.isStreaming,
-                  onSelected: (value) {
-                    switch (value) {
-                      case 'doc':
-                        _pickFiles(imagesOnly: false);
-                      case 'image':
-                        _pickFiles(imagesOnly: true);
-                      case 'paste':
-                        _pasteFromClipboard();
-                    }
-                  },
-                  itemBuilder: (_) => [
-                    PopupMenuItem(
-                      value: 'doc',
-                      child: Row(
-                        children: [
-                          const Icon(Icons.upload_file_outlined, size: 17),
-                          const SizedBox(width: 8),
-                          Text('选文档', style: AppTypography.uiStyle(fontSize: 13)),
-                        ],
-                      ),
-                    ),
-                    PopupMenuItem(
-                      value: 'image',
-                      child: Row(
-                        children: [
-                          const Icon(Icons.image_outlined, size: 17),
-                          const SizedBox(width: 8),
-                          Text('选图片', style: AppTypography.uiStyle(fontSize: 13)),
-                        ],
-                      ),
-                    ),
-                    PopupMenuItem(
-                      value: 'paste',
-                      child: Row(
-                        children: [
-                          const Icon(Icons.content_paste_outlined, size: 17),
-                          const SizedBox(width: 8),
-                          Text(
-                            '贴剪贴板 Ctrl+V',
-                            style: AppTypography.uiStyle(fontSize: 13),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ],
-                  child: Container(
-                    width: 34,
-                    height: 34,
-                    decoration: BoxDecoration(
-                      color: cs.onSurface.withValues(alpha: 0.04),
-                      shape: BoxShape.circle,
-                    ),
-                    child: Icon(
-                      Icons.attach_file,
-                      size: 18,
-                      color: cs.onSurfaceVariant,
-                    ),
-                  ),
-                ),
-                const SizedBox(width: 6),
-                Material(
-                  color: chat.isStreaming ? cs.error : cs.primary,
-                  shape: const CircleBorder(),
-                  child: InkWell(
-                    key: const Key('ai_chat_send_btn'),
-                    customBorder: const CircleBorder(),
-                    onTap: chat.isStreaming
-                        ? () => chat.cancelActive()
-                        : (_extractingFiles ? null : _send),
-                    child: SizedBox(
+                    child: Container(
                       width: 34,
                       height: 34,
+                      decoration: BoxDecoration(
+                        color: cs.onSurface.withValues(alpha: 0.04),
+                        shape: BoxShape.circle,
+                      ),
                       child: Icon(
-                        chat.isStreaming
-                            ? Icons.stop_rounded
-                            : Icons.arrow_upward_rounded,
+                        Icons.attach_file,
                         size: 18,
-                        color: chat.isStreaming ? cs.onError : cs.onPrimary,
+                        color: cs.onSurfaceVariant,
                       ),
                     ),
                   ),
-                ),
-              ],
+                  const SizedBox(width: 6),
+                  Tooltip(
+                    message: composerState.isStreaming
+                        ? '停止生成'
+                        : '发送消息 (Ctrl+Enter)',
+                    child: Semantics(
+                      button: true,
+                      label: composerState.isStreaming ? '停止生成' : '发送消息',
+                      child: Material(
+                        color: composerState.isStreaming
+                            ? cs.error
+                            : cs.primary,
+                        shape: const CircleBorder(),
+                        child: InkWell(
+                          key: const Key('ai_chat_send_btn'),
+                          customBorder: const CircleBorder(),
+                          onTap: composerState.isStreaming
+                              ? () => chat.cancelActive()
+                              : (_extractingFiles ? null : _send),
+                          child: SizedBox(
+                            width: 34,
+                            height: 34,
+                            child: Icon(
+                              composerState.isStreaming
+                                  ? Icons.stop_rounded
+                                  : Icons.arrow_upward_rounded,
+                              size: 18,
+                              color: composerState.isStreaming
+                                  ? cs.onError
+                                  : cs.onPrimary,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
             ),
           ],
         ),
@@ -2814,7 +3099,7 @@ class _SidebarAccountEngineCapsule extends StatelessWidget {
                           ? '官方托管 · 剩余 ${quota.remainingQuota}/${quota.dailyQuota}'
                           : '官方托管配额';
                     } else {
-                      engineLabel = 'BYOK · ${cfg.modelName}';
+                      engineLabel = '自备密钥 · ${cfg.modelName}';
                     }
                     return Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
@@ -2895,7 +3180,7 @@ class _ModelStatusPill extends StatelessWidget {
               ? cs.error
               : cs.primary;
         } else {
-          label = 'BYOK · ${cfg.modelName}';
+          label = '自备密钥 · ${cfg.modelName}';
           badgeColor = cs.onSurfaceVariant;
         }
 

@@ -61,6 +61,153 @@ class UnifiedAiGateway implements AgentAiGateway {
   static const int maxServerProxyImages = 3;
   static const int defaultJsonMaxTokens = 8192;
 
+  static final RegExp _trailingSlashRx = RegExp(r'/+$');
+  static final RegExp _whitespaceRx = RegExp(r'\s+');
+  static final RegExp _thinkTagRx = RegExp(r'</?think>', caseSensitive: false);
+  static final RegExp _thinkBlockRx = RegExp(
+    r'<think>[\s\S]*?</think>',
+    caseSensitive: false,
+  );
+  static final RegExp _closeThinkRx = RegExp(r'</think>', caseSensitive: false);
+  static final RegExp _unclosedThinkRx = RegExp(
+    r'<think>[\s\S]*$',
+    caseSensitive: false,
+  );
+  static final RegExp _openFenceRx = RegExp(r'```([a-zA-Z0-9_-]*)[^\r\n]*');
+  static final RegExp _closeFenceRx = RegExp(r'(?:^|\n)\s*```(?:\s*$|\r?\n)');
+  static final RegExp _trailingFenceRx = RegExp(r'\s*```\s*$');
+  static final RegExp _dartExceptionPrefixRx = RegExp(
+    r'^(?:(?:[A-Za-z_][A-Za-z0-9_]*)?(?:Exception|Error)|Bad state|Invalid argument(?:s)?)\s*:\s*',
+  );
+
+  /// 统一判断 AI 错误文案/状态码是否属于登录失效、免费额度用尽或接口配置问题（用于展示「前往 AI 设置」恢复入口）。
+  static bool isAuthOrQuotaErrorMessage(String? message, {int? statusCode}) {
+    if (statusCode == 401 ||
+        statusCode == 402 ||
+        statusCode == 403 ||
+        statusCode == 429) {
+      return true;
+    }
+    if (message == null || message.trim().isEmpty) return false;
+    final lower = message.toLowerCase();
+    return lower.contains('设置') ||
+        lower.contains('api') ||
+        lower.contains('配额') ||
+        lower.contains('额度') ||
+        lower.contains('余额') ||
+        lower.contains('登录') ||
+        lower.contains('凭证') ||
+        lower.contains('密钥') ||
+        lower.contains('未配置') ||
+        lower.contains('401') ||
+        lower.contains('429') ||
+        lower.contains('unauthorized') ||
+        lower.contains('quota');
+  }
+
+  /// 将底层 Dart/网络异常清洗为学生可理解的友好中文提示（原始堆栈与底层细节保留在 technicalDetail 诊断区）。
+  static String sanitizeUserErrorMessage(
+    Object error, {
+    String fallback = '请求失败，请稍后重试',
+  }) {
+    if (error is AiCancelledException) {
+      return error.message;
+    }
+    if (error is TimeoutException) {
+      return '请求超时，请检查网络或稍后重试';
+    }
+    if (error is SocketException) {
+      return '网络连接失败，请检查网络或代理设置后重试';
+    }
+    if (error is HandshakeException || error is TlsException) {
+      return '安全连接握手失败，请检查系统时间或网络代理设置';
+    }
+
+    final raw = (error is AiGatewayException
+            ? error.message
+            : (error is http.ClientException
+                  ? error.message
+                  : error.toString()))
+        .trim();
+    if (raw.isEmpty) return fallback;
+
+    final lower = raw.toLowerCase();
+    if (lower.contains('socketexception') ||
+        lower.contains('failed host lookup') ||
+        lower.contains('no address associated with hostname') ||
+        lower.contains('no such host') ||
+        lower.contains('network is unreachable') ||
+        lower.contains('connection refused') ||
+        lower.contains('errno = 11001') ||
+        lower.contains('errno = 7')) {
+      return '网络连接失败，请检查网络或代理设置后重试';
+    }
+    if (lower.contains('handshakeexception') ||
+        lower.contains('certificate_verify_failed') ||
+        lower.contains('tlsexception')) {
+      return '安全连接握手失败，请检查系统时间或网络代理设置';
+    }
+    if (lower.contains('connection closed before full header') ||
+        lower.contains('connection reset') ||
+        lower.contains('broken pipe')) {
+      return '与 AI 服务的连接意外中断，请点击重试';
+    }
+    if (lower.contains('timeoutexception') || lower.contains('timed out')) {
+      return '请求超时，请检查网络或稍后重试';
+    }
+    if (error is FormatException) {
+      return '返回数据格式异常，请稍后重试';
+    }
+
+    // 截取首行，避免把完整 Dart 堆栈直接暴露给学生
+    var cleaned = raw.split('\n').first.trim();
+    cleaned = cleaned.replaceFirst(_dartExceptionPrefixRx, '').trim();
+    cleaned = cleaned.replaceFirst(_dartExceptionPrefixRx, '').trim();
+    if (cleaned.isEmpty ||
+        cleaned.startsWith('Instance of ') ||
+        cleaned.contains('#0 ')) {
+      return fallback;
+    }
+    if (cleaned.length > 160) {
+      return '${cleaned.substring(0, 160)}…';
+    }
+    return cleaned;
+  }
+
+  /// 统一映射非 200 HTTP 响应（401 / 429 / 其余异常）为标准 [AiGatewayException]。
+  static void _throwIfNotOk(
+    http.Response response, {
+    required bool isServerProxy,
+  }) {
+    if (response.statusCode == 200) return;
+    if (response.statusCode == 401) {
+      throw AiGatewayException(
+        isServerProxy
+            ? '登录凭证已失效，请重新登录后重试'
+            : 'API Key 无效或已过期，请检查配置',
+        statusCode: 401,
+      );
+    }
+    if (response.statusCode == 429) {
+      throw AiGatewayException(
+        isServerProxy
+            ? '今日官方免费 AI 额度已用完，明日自动重置，或可切至「自备 API Key」继续使用'
+            : '模型服务触发速率限制或余额不足（HTTP 429）',
+        statusCode: 429,
+      );
+    }
+    throw AiGatewayException(
+      _extractErrorMessage(
+        response,
+        fallback: isServerProxy
+            ? '官方 AI 服务异常（HTTP ${response.statusCode}）'
+            : '模型请求失败（HTTP ${response.statusCode}）',
+      ),
+      statusCode: response.statusCode,
+      technicalDetail: _truncateResponseDetail(response),
+    );
+  }
+
   final AiGatewayConfig config;
 
   /// 可选的动态令牌提供者（通常绑定 `CloudSyncProvider.ensureValidAccessToken`），
@@ -205,7 +352,14 @@ class UnifiedAiGateway implements AgentAiGateway {
       } on AiGatewayException {
         rethrow;
       } catch (e) {
-        throw AiGatewayException(e.toString(), statusCode: 401);
+        throw AiGatewayException(
+          sanitizeUserErrorMessage(
+            e,
+            fallback: '登录凭证刷新失败，请重新登录后重试',
+          ),
+          statusCode: 401,
+          technicalDetail: _truncateDetail(e.toString()),
+        );
       }
       if (forceRefresh) {
         throw const AiGatewayException('登录凭证已失效，请重新登录后重试', statusCode: 401);
@@ -270,26 +424,7 @@ class UnifiedAiGateway implements AgentAiGateway {
         );
         _tryCaptureQuotaFromHeaders(response.headers);
         _tryCaptureQuota(response);
-
-        if (response.statusCode == 401) {
-          throw const AiGatewayException('登录凭证已失效，请重新登录后重试', statusCode: 401);
-        }
-        if (response.statusCode == 429) {
-          throw const AiGatewayException(
-            '今日官方免费 AI 额度已用完，明日自动重置，或可切至「自备 API Key」继续使用',
-            statusCode: 429,
-          );
-        }
-        if (response.statusCode != 200) {
-          throw AiGatewayException(
-            _extractErrorMessage(
-              response,
-              fallback: '官方 AI 服务异常（HTTP ${response.statusCode}）',
-            ),
-            statusCode: response.statusCode,
-            technicalDetail: _truncateResponseDetail(response),
-          );
-        }
+        _throwIfNotOk(response, isServerProxy: true);
 
         final decoded = _decodeJsonMap(response);
         final result = _parseServerProxyJsonResult(decoded);
@@ -384,7 +519,7 @@ class UnifiedAiGateway implements AgentAiGateway {
     }
 
     final uri = validateSecureUri(
-      '${baseUrl.replaceAll(RegExp(r'/+$'), '')}/functions/v1/ai-proxy',
+      '${baseUrl.replaceAll(_trailingSlashRx, '')}/functions/v1/ai-proxy',
       label: '云端 AI 代理地址',
     );
 
@@ -447,7 +582,7 @@ class UnifiedAiGateway implements AgentAiGateway {
     }
 
     final uri = validateSecureUri(
-      '${baseUrl.replaceAll(RegExp(r'/+$'), '')}/functions/v1/ai-proxy',
+      '${baseUrl.replaceAll(_trailingSlashRx, '')}/functions/v1/ai-proxy',
       label: '云端 AI 代理地址',
     );
 
@@ -560,20 +695,7 @@ class UnifiedAiGateway implements AgentAiGateway {
           body: body,
           cancelToken: cancelToken,
         );
-
-        if (response.statusCode == 401) {
-          throw const AiGatewayException('API Key 无效或已过期，请检查配置', statusCode: 401);
-        }
-        if (response.statusCode == 429) {
-          throw const AiGatewayException('模型服务触发速率限制或余额不足（HTTP 429）', statusCode: 429);
-        }
-        if (response.statusCode != 200) {
-          throw AiGatewayException(
-            _extractErrorMessage(response, fallback: '模型请求失败（HTTP ${response.statusCode}）'),
-            statusCode: response.statusCode,
-            technicalDetail: _truncateResponseDetail(response),
-          );
-        }
+        _throwIfNotOk(response, isServerProxy: false);
 
         final decoded = _decodeJsonMap(response);
         final result = _extractOpenAiChoiceResult(decoded);
@@ -702,20 +824,7 @@ class UnifiedAiGateway implements AgentAiGateway {
         body: body,
         cancelToken: cancelToken,
       );
-
-      if (response.statusCode == 401) {
-        throw const AiGatewayException('API Key 无效或已过期，请检查配置', statusCode: 401);
-      }
-      if (response.statusCode == 429) {
-        throw const AiGatewayException('模型服务触发速率限制或余额不足（HTTP 429）', statusCode: 429);
-      }
-      if (response.statusCode != 200) {
-        throw AiGatewayException(
-          _extractErrorMessage(response, fallback: '模型请求失败（HTTP ${response.statusCode}）'),
-          statusCode: response.statusCode,
-          technicalDetail: _truncateResponseDetail(response),
-        );
-      }
+      _throwIfNotOk(response, isServerProxy: false);
 
       final decoded = _decodeJsonMap(response);
       final result = _extractOpenAiChoiceResult(decoded);
@@ -878,34 +987,7 @@ class UnifiedAiGateway implements AgentAiGateway {
           _tryCaptureQuotaFromHeaders(full.headers);
           _tryCaptureQuota(full);
         }
-        if (full.statusCode == 401) {
-          throw AiGatewayException(
-            isServerProxy
-                ? '登录凭证已失效，请重新登录后重试'
-                : 'API Key 无效或已过期，请检查配置',
-            statusCode: 401,
-          );
-        }
-        if (full.statusCode == 429) {
-          throw AiGatewayException(
-            isServerProxy
-                ? '今日官方免费 AI 额度已用完，明日自动重置，或可切至「自备 API Key」继续使用'
-                : '模型服务触发速率限制或余额不足（HTTP 429）',
-            statusCode: 429,
-          );
-        }
-        if (full.statusCode != 200) {
-          throw AiGatewayException(
-            _extractErrorMessage(
-              full,
-              fallback: isServerProxy
-                  ? '官方 AI 服务异常（HTTP ${full.statusCode}）'
-                  : '模型请求失败（HTTP ${full.statusCode}）',
-            ),
-            statusCode: full.statusCode,
-            technicalDetail: _truncateResponseDetail(full),
-          );
-        }
+        _throwIfNotOk(full, isServerProxy: isServerProxy);
         final decoded = _decodeJsonMap(full);
         final result = isServerProxy
             ? _parseServerProxyJsonResult(decoded)
@@ -1137,11 +1219,24 @@ class UnifiedAiGateway implements AgentAiGateway {
       );
     } on TimeoutException {
       throw const AiGatewayException('AI 请求超时，请检查网络或稍后重试');
+    } on SocketException catch (e) {
+      throw AiGatewayException(
+        sanitizeUserErrorMessage(e),
+        technicalDetail: _truncateDetail(e.toString()),
+      );
+    } on HandshakeException catch (e) {
+      throw AiGatewayException(
+        sanitizeUserErrorMessage(e),
+        technicalDetail: _truncateDetail(e.toString()),
+      );
     } on http.ClientException catch (e) {
       if (cancelToken?.isCancelled ?? false) {
         throw const AiCancelledException();
       }
-      throw AiGatewayException('无法连接 AI 服务：${e.message}');
+      throw AiGatewayException(
+        sanitizeUserErrorMessage(e, fallback: '无法连接 AI 服务，请检查网络设置后重试'),
+        technicalDetail: _truncateDetail(e.toString()),
+      );
     } finally {
       cancelToken?.removeCancelListener(abort);
       if (ownsClient) client.close();
@@ -1179,11 +1274,24 @@ class UnifiedAiGateway implements AgentAiGateway {
       rethrow;
     } on TimeoutException {
       throw const AiGatewayException('AI 请求超时，请检查网络或稍后重试');
+    } on SocketException catch (e) {
+      throw AiGatewayException(
+        sanitizeUserErrorMessage(e),
+        technicalDetail: _truncateDetail(e.toString()),
+      );
+    } on HandshakeException catch (e) {
+      throw AiGatewayException(
+        sanitizeUserErrorMessage(e),
+        technicalDetail: _truncateDetail(e.toString()),
+      );
     } on http.ClientException catch (e) {
       if (cancelToken?.isCancelled ?? false) {
         throw const AiCancelledException();
       }
-      throw AiGatewayException('无法连接 AI 服务：${e.message}');
+      throw AiGatewayException(
+        sanitizeUserErrorMessage(e, fallback: '无法连接 AI 服务，请检查网络设置后重试'),
+        technicalDetail: _truncateDetail(e.toString()),
+      );
     } finally {
       cancelToken?.removeCancelListener(abort);
       if (ownsClient) client.close();
@@ -1418,7 +1526,7 @@ class UnifiedAiGateway implements AgentAiGateway {
   }
 
   static String? _truncateDetail(String raw, {int maxChars = 500}) {
-    final normalized = raw.replaceAll(RegExp(r'\s+'), ' ').trim();
+    final normalized = raw.replaceAll(_whitespaceRx, ' ').trim();
     if (normalized.isEmpty) return null;
     if (normalized.length <= maxChars) return normalized;
     return '${normalized.substring(0, maxChars)}…';
@@ -1444,7 +1552,7 @@ class UnifiedAiGateway implements AgentAiGateway {
 
   /// 智能补全用户常填的 Base URL（如 `https://api.deepseek.com` 或 `.../v1` → 自动补 `/chat/completions`）。
   static String normalizeChatCompletionsUrl(String rawUrl) {
-    final trimmed = rawUrl.trim().replaceAll(RegExp(r'/+$'), '');
+    final trimmed = rawUrl.trim().replaceAll(_trailingSlashRx, '');
     if (trimmed.isEmpty) return trimmed;
     final lower = trimmed.toLowerCase();
     if (lower.endsWith('/chat/completions') || lower.endsWith('/completions')) {
@@ -1459,10 +1567,8 @@ class UnifiedAiGateway implements AgentAiGateway {
     var text = _stripThinkBlocks(raw);
     if (!text.contains('{') &&
         !text.contains('[') &&
-        RegExp(r'</?think>', caseSensitive: false).hasMatch(raw)) {
-      text = raw
-          .replaceAll(RegExp(r'</?think>', caseSensitive: false), '')
-          .trim();
+        _thinkTagRx.hasMatch(raw)) {
+      text = raw.replaceAll(_thinkTagRx, '').trim();
     }
 
     final candidates = _collectJsonCandidates(text);
@@ -1488,16 +1594,10 @@ class UnifiedAiGateway implements AgentAiGateway {
   }
 
   static String _stripThinkBlocks(String input) {
-    var cleaned = input.replaceAll(
-      RegExp(r'<think>[\s\S]*?</think>', caseSensitive: false),
-      '',
-    );
+    var cleaned = input.replaceAll(_thinkBlockRx, '');
 
     // 处理孤立闭合标签 `</think>`（模型仅输出思考结束符而省略起始 `<think>` 的情况）
-    final closeMatches = RegExp(
-      r'</think>',
-      caseSensitive: false,
-    ).allMatches(cleaned).toList();
+    final closeMatches = _closeThinkRx.allMatches(cleaned).toList();
     if (closeMatches.isNotEmpty) {
       final lastClose = closeMatches.last;
       final trimmedLeft = cleaned.trimLeft();
@@ -1519,18 +1619,12 @@ class UnifiedAiGateway implements AgentAiGateway {
         if (afterClose.contains('{') || afterClose.contains('[')) {
           cleaned = afterClose;
         } else {
-          cleaned = cleaned.replaceAll(
-            RegExp(r'</think>', caseSensitive: false),
-            '',
-          );
+          cleaned = cleaned.replaceAll(_closeThinkRx, '');
         }
       }
     }
 
-    cleaned = cleaned.replaceAll(
-      RegExp(r'<think>[\s\S]*$', caseSensitive: false),
-      '',
-    );
+    cleaned = cleaned.replaceAll(_unclosedThinkRx, '');
     return cleaned.trim();
   }
 
@@ -1541,8 +1635,6 @@ class UnifiedAiGateway implements AgentAiGateway {
     if (trimmed.isEmpty) return const [];
 
     final candidates = <({String sanitized, bool isFencedJson})>[];
-    final openFenceRegex = RegExp(r'```([a-zA-Z0-9_-]*)[^\r\n]*');
-    final closeFenceRegex = RegExp(r'(?:^|\n)\s*```(?:\s*$|\r?\n)');
 
     var i = 0;
     while (i < trimmed.length) {
@@ -1550,7 +1642,7 @@ class UnifiedAiGateway implements AgentAiGateway {
 
       // 1. 识别顶层 Markdown 代码块围栏
       if (ch == '`' && trimmed.startsWith('```', i)) {
-        final fenceMatch = openFenceRegex.matchAsPrefix(trimmed, i);
+        final fenceMatch = _openFenceRx.matchAsPrefix(trimmed, i);
         if (fenceMatch != null) {
           final lang = (fenceMatch.group(1) ?? '').trim().toLowerCase();
           var contentStart = fenceMatch.end;
@@ -1572,7 +1664,7 @@ class UnifiedAiGateway implements AgentAiGateway {
                     ? trimmed.substring(span.start, span.end)
                     : trimmed
                         .substring(span.start)
-                        .replaceFirst(RegExp(r'\s*```\s*$'), '')
+                        .replaceFirst(_trailingFenceRx, '')
                         .trim();
                 final sanitized = sanitizeJsonCandidate(rawSlice);
                 candidates.add((sanitized: sanitized, isFencedJson: true));
@@ -1597,7 +1689,7 @@ class UnifiedAiGateway implements AgentAiGateway {
           }
 
           // 非 JSON 围栏（如 ```python ... ```）或非 JSON 起始：跳至匹配的闭合 ```
-          final closeMatch = closeFenceRegex.firstMatch(
+          final closeMatch = _closeFenceRx.firstMatch(
             trimmed.substring(fenceMatch.end),
           );
           if (closeMatch != null) {
@@ -1617,7 +1709,7 @@ class UnifiedAiGateway implements AgentAiGateway {
               ? trimmed.substring(span.start, span.end)
               : trimmed
                   .substring(span.start)
-                  .replaceFirst(RegExp(r'\s*```\s*$'), '')
+                  .replaceFirst(_trailingFenceRx, '')
                   .trim();
           final sanitized = sanitizeJsonCandidate(rawSlice);
           candidates.add((sanitized: sanitized, isFencedJson: false));

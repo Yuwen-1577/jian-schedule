@@ -27,6 +27,7 @@ class AiPlanBuilder {
     List<({String subjectName, String? sourceFile, QuizQuestion question})>
     stepBQuestions = const [],
     bool validateAgainstWorkspace = true,
+    bool runValidation = true,
   }) {
     final existingSubjects =
         validateAgainstWorkspace ? context.subjects : const <Subject>[];
@@ -430,12 +431,14 @@ class AiPlanBuilder {
       truncationNotes: truncationNotes,
     );
 
-    AiTargetResolver.validateAndAnnotatePlan(
-      plan: plan,
-      existingCourses: existingCourses,
-      existingTasks: existingTasks,
-      maxPeriod: context.maxPeriod,
-    );
+    if (runValidation) {
+      AiTargetResolver.validateAndAnnotatePlan(
+        plan: plan,
+        existingCourses: existingCourses,
+        existingTasks: existingTasks,
+        maxPeriod: context.maxPeriod,
+      );
+    }
     return plan;
   }
 
@@ -861,6 +864,15 @@ class AiPlanBuilder {
             truncationNotes: plan.truncationNotes,
           )
         : plan;
+
+    // 清理既有动态冲突/重复标注，确保重复调用时不会叠加重复告警文本
+    for (final slot in resultPlan.scheduleSlots) {
+      slot.conflictWarning = null;
+    }
+    for (final task in resultPlan.taskEvents) {
+      task.isPossibleDuplicate = false;
+      task.duplicateReason = null;
+    }
 
     AiTargetResolver.validateAndAnnotatePlan(
       plan: resultPlan,

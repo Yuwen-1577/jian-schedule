@@ -320,13 +320,18 @@ begin
 end;
 $$;
 
--- 8. sync_push_batch：applied / conflict_stale / created_at 兜底 / sync_status=0。
+-- 8. sync_push_batch：applied / update(含 jsonb 与未知字段过滤) / conflict_stale / created_at 兜底 / sync_status=0。
 do $$
 declare
   r record;
   r2 record;
+  r3 record;
+  r4 record;
+  r5 record;
   v_created timestamptz;
   v_sync integer;
+  v_name text;
+  v_weeks jsonb;
 begin
   select * into r
   from public.sync_push_batch(
@@ -367,44 +372,132 @@ begin
 
   perform pg_temp.assert_true(r2.status = 'conflict_stale', '过旧 base_updated_at 应返回 conflict_stale');
   perform pg_temp.assert_true(r2.server_updated_at = r.server_updated_at, '冲突响应应返回最新服务端时间戳');
+
+  -- 使用最新 base_updated_at 执行 UPDATE，同时携带受保护/未知字段，验证列类型映射缓存更新生效。
+  select * into r3
+  from public.sync_push_batch(
+    'semesters',
+    jsonb_build_array(jsonb_build_object(
+      'id', 'rpc-default',
+      'name', 'RPC 已更新学期',
+      'max_weeks', 20,
+      'sync_status', 1,
+      'unknown_ignored_col', 'should-not-fail',
+      'base_updated_at', r.server_updated_at::text
+    ))
+  );
+
+  perform pg_temp.assert_true(r3.status = 'applied', '携带最新 base_updated_at 的更新应返回 applied');
+  perform pg_temp.assert_true(r3.server_updated_at > r.server_updated_at, '更新后服务端时间戳应严格递增');
+
+  select name, sync_status into v_name, v_sync
+  from public.semesters
+  where owner_id = auth.uid() and id = 'rpc-default';
+
+  perform pg_temp.assert_true(v_name = 'RPC 已更新学期' and v_sync = 0, 'UPDATE 应写入新字段并保持 sync_status=0');
+
+  -- 验证 jsonb 列（schedule_slots.active_weeks）在更新路径的精确类型映射。
+  select * into r4
+  from public.sync_push_batch(
+    'schedule_slots',
+    jsonb_build_array(jsonb_build_object(
+      'id', 'rpc-slot-1',
+      'subject_id', 'subject-a1',
+      'day', 1,
+      'start_period', 1,
+      'duration', 2,
+      'room', '教一 101',
+      'active_weeks', '[1,2,3]'::jsonb
+    ))
+  );
+  perform pg_temp.assert_true(r4.status = 'applied', 'schedule_slots 插入应返回 applied');
+
+  select * into r5
+  from public.sync_push_batch(
+    'schedule_slots',
+    jsonb_build_array(jsonb_build_object(
+      'id', 'rpc-slot-1',
+      'room', '教二 202',
+      'active_weeks', '[2,4,6]'::jsonb,
+      'base_updated_at', r4.server_updated_at::text
+    ))
+  );
+  perform pg_temp.assert_true(r5.status = 'applied', 'schedule_slots jsonb 更新应返回 applied');
+
+  select active_weeks into v_weeks
+  from public.schedule_slots
+  where owner_id = auth.uid() and id = 'rpc-slot-1';
+
+  perform pg_temp.assert_true(v_weeks = '[2,4,6]'::jsonb, 'schedule_slots.active_weeks jsonb 更新值不匹配');
 end;
 $$;
 
 reset role;
 
--- 9. AI 配额：上限、幂等和退款释放。
+-- 9. AI 配额：上限、拒绝重放（reserved/succeeded）、退款后重试与释放。
 do $$
 declare
   r1 record;
   r2 record;
   r3 record;
   r4 record;
+  r5 record;
+  r6 record;
 begin
   select * into r1
   from public.reserve_ai_quota(
     '00000000-0000-4000-8000-0000000000a1', 'text', 'test-model', 1, 'smoke-request-1'
   );
-  perform pg_temp.assert_true(r1.allowed and r1.used_count = 1, '首次配额预占应允许');
+  perform pg_temp.assert_true(r1.allowed and r1.used_count = 1 and r1.log_id is not null, '首次配额预占应允许');
 
   select * into r2
   from public.reserve_ai_quota(
     '00000000-0000-4000-8000-0000000000a1', 'text', 'test-model', 1, 'smoke-request-1'
   );
-  perform pg_temp.assert_true(r2.allowed and r2.used_count = 1 and r2.log_id = r1.log_id, 'request_id 应幂等且不重复扣额');
+  perform pg_temp.assert_true(
+    not r2.allowed and r2.used_count = 1 and r2.log_id = r1.log_id,
+    'reserved 状态重复 request_id 必须拒绝重放并返回已有 log_id 供 409 识别'
+  );
 
   select * into r3
   from public.reserve_ai_quota(
     '00000000-0000-4000-8000-0000000000a1', 'text', 'test-model', 1, 'smoke-request-2'
   );
-  perform pg_temp.assert_true(not r3.allowed and r3.remaining_quota = 0, '达到上限应返回 allowed=false');
+  perform pg_temp.assert_true(
+    not r3.allowed and r3.log_id is null and r3.remaining_quota = 0,
+    '达到上限应返回 allowed=false 且 log_id 为 null 供 429 识别'
+  );
 
   perform public.finalize_ai_quota(r1.log_id, 'refunded');
 
   select * into r4
   from public.reserve_ai_quota(
-    '00000000-0000-4000-8000-0000000000a1', 'text', 'test-model', 1, 'smoke-request-3'
+    '00000000-0000-4000-8000-0000000000a1', 'text', 'test-model', 1, 'smoke-request-1'
   );
-  perform pg_temp.assert_true(r4.allowed and r4.used_count = 1, '退款后额度应正确释放');
+  perform pg_temp.assert_true(
+    r4.allowed and r4.log_id = r1.log_id and r4.used_count = 1,
+    '退款后的同一 request_id 在额度内应允许重试'
+  );
+
+  perform public.finalize_ai_quota(r4.log_id, 'succeeded');
+
+  select * into r5
+  from public.reserve_ai_quota(
+    '00000000-0000-4000-8000-0000000000a1', 'text', 'test-model', 5, 'smoke-request-1'
+  );
+  perform pg_temp.assert_true(
+    not r5.allowed and r5.log_id = r4.log_id and r5.used_count = 1 and r5.remaining_quota = 4,
+    'succeeded 状态重复 request_id 即使仍有余量也必须拒绝重放'
+  );
+
+  select * into r6
+  from public.reserve_ai_quota(
+    '00000000-0000-4000-8000-0000000000a1', 'text', 'test-model', 5, 'smoke-request-3'
+  );
+  perform pg_temp.assert_true(
+    r6.allowed and r6.used_count = 2 and r6.remaining_quota = 3,
+    '新 request_id 在剩余额度内应允许预占'
+  );
 end;
 $$;
 

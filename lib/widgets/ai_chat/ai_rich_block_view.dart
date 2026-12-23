@@ -1,3 +1,4 @@
+import 'dart:collection';
 import 'dart:convert';
 import 'dart:math' as math;
 
@@ -81,6 +82,20 @@ class AiRichBlockView extends StatelessWidget {
   final String languageHint;
   final ValueChanged<String>? onOpenSubject;
 
+  static const int _maxPayloadCacheEntries = 64;
+  static final RegExp _trailingCommaRx = RegExp(r',\s*([}\]])');
+  static final LinkedHashMap<String, Map<String, dynamic>?> _payloadCache =
+      LinkedHashMap<String, Map<String, dynamic>?>();
+
+  @visibleForTesting
+  static int debugDecodeCount = 0;
+
+  @visibleForTesting
+  static void clearDecodeCacheForTest() {
+    _payloadCache.clear();
+    debugDecodeCount = 0;
+  }
+
   static bool isRichBlockLanguage(String lang) {
     final normalized = lang.trim().toLowerCase();
     return normalized == 'ui' ||
@@ -98,23 +113,35 @@ class AiRichBlockView extends StatelessWidget {
   Map<String, dynamic>? _decodePayload() {
     final trimmed = rawJson.trim();
     if (trimmed.isEmpty) return null;
+    if (_payloadCache.containsKey(trimmed)) {
+      final hit = _payloadCache.remove(trimmed);
+      _payloadCache[trimmed] = hit;
+      return hit;
+    }
+
+    debugDecodeCount++;
+    Map<String, dynamic>? result;
     try {
       final decoded = jsonDecode(trimmed);
       if (decoded is Map) {
-        return Map<String, dynamic>.from(decoded);
+        result = Map<String, dynamic>.from(decoded);
       }
-      return null;
     } catch (_) {
       // 容错处理末尾多余逗号
       try {
-        final cleaned = trimmed.replaceAll(RegExp(r',\s*([}\]])'), r'$1');
+        final cleaned = trimmed.replaceAll(_trailingCommaRx, r'$1');
         final decoded = jsonDecode(cleaned);
         if (decoded is Map) {
-          return Map<String, dynamic>.from(decoded);
+          result = Map<String, dynamic>.from(decoded);
         }
       } catch (_) {}
-      return null;
     }
+
+    if (_payloadCache.length >= _maxPayloadCacheEntries) {
+      _payloadCache.remove(_payloadCache.keys.first);
+    }
+    _payloadCache[trimmed] = result;
+    return result;
   }
 
   String _inferType(Map<String, dynamic> payload) {
@@ -1838,10 +1865,18 @@ class _AiTimelineCard extends StatelessWidget {
   }
 }
 
-class _MalformedBlockFallback extends StatelessWidget {
+class _MalformedBlockFallback extends StatefulWidget {
   const _MalformedBlockFallback({required this.raw});
 
   final String raw;
+
+  @override
+  State<_MalformedBlockFallback> createState() =>
+      _MalformedBlockFallbackState();
+}
+
+class _MalformedBlockFallbackState extends State<_MalformedBlockFallback> {
+  bool _showRaw = false;
 
   @override
   Widget build(BuildContext context) {
@@ -1849,25 +1884,81 @@ class _MalformedBlockFallback extends StatelessWidget {
     final ws = WorkspaceColors.of(context);
     return Container(
       margin: const EdgeInsets.symmetric(vertical: 6),
-      padding: const EdgeInsets.all(10),
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
       decoration: BoxDecoration(
         color: cs.surfaceContainerLow,
         borderRadius: BorderRadius.circular(8),
         border: Border.all(color: ws.subtleBorder, width: 0.75),
       ),
-      child: SelectableText(
-        raw.trim(),
-        style: AppTypography.monoStyle(
-          fontSize: 12,
-          color: cs.onSurfaceVariant,
-          height: 1.45,
-        ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Row(
+            children: [
+              Icon(
+                Icons.info_outline_rounded,
+                size: 15,
+                color: cs.onSurfaceVariant,
+              ),
+              const SizedBox(width: 6),
+              Expanded(
+                child: Text(
+                  '此可视化卡片格式不完整，暂无法渲染',
+                  style: AppTypography.uiStyle(
+                    fontSize: 12,
+                    color: cs.onSurfaceVariant,
+                  ),
+                ),
+              ),
+              TextButton(
+                onPressed: () => setState(() => _showRaw = !_showRaw),
+                style: TextButton.styleFrom(
+                  visualDensity: VisualDensity.compact,
+                  padding: const EdgeInsets.symmetric(horizontal: 8),
+                  minimumSize: const Size(0, 26),
+                ),
+                child: Text(
+                  _showRaw ? '收起原始数据' : '查看原始数据',
+                  style: AppTypography.uiStyle(fontSize: 11.5),
+                ),
+              ),
+            ],
+          ),
+          ClipRect(
+            child: Align(
+              alignment: Alignment.topLeft,
+              heightFactor: _showRaw ? 1.0 : 0.0,
+              child: IgnorePointer(
+                ignoring: !_showRaw,
+                child: ExcludeSemantics(
+                  excluding: !_showRaw,
+                  child: Padding(
+                    padding: const EdgeInsets.only(top: 6),
+                    child: SelectableText(
+                      widget.raw.trim(),
+                      style: AppTypography.monoStyle(
+                        fontSize: 11.5,
+                        color: cs.onSurfaceVariant,
+                        height: 1.45,
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ],
       ),
     );
   }
 }
 
 // ── 工具函数 ─────────────────────────────────────────────────────────────
+
+final RegExp _shortMonthDayRx = RegExp(
+  r'^(\d{1,2})-(\d{1,2})(?:T(\d{1,2}):(\d{2}))?',
+);
 
 num? _asNum(dynamic v) {
   if (v is num) return v;
@@ -1910,9 +2001,7 @@ DateTime? _parseFlexibleDateTime(String raw) {
   final direct = DateTime.tryParse(normalized);
   if (direct != null) return direct;
   // 兼容 "12-09 09:00" 或 "12/09 09:00"（补当前年份）
-  final mdMatch = RegExp(
-    r'^(\d{1,2})-(\d{1,2})(?:T(\d{1,2}):(\d{2}))?',
-  ).firstMatch(normalized);
+  final mdMatch = _shortMonthDayRx.firstMatch(normalized);
   if (mdMatch != null) {
     final now = DateTime.now();
     return DateTime(

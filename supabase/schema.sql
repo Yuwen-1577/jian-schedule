@@ -376,6 +376,7 @@ declare
     'quiz_attempts'
   ];
   v_owner uuid := auth.uid();
+  v_col_types jsonb;
   v_row jsonb;
   v_id text;
   v_base_updated_at timestamptz;
@@ -398,6 +399,20 @@ begin
   if jsonb_array_length(p_rows) > 1000 then
     raise exception 'BATCH_TOO_LARGE' using errcode = '22023';
   end if;
+  if jsonb_array_length(p_rows) = 0 then
+    return;
+  end if;
+
+  -- 批量调用前一次性加载目标表的列名 -> SQL 类型映射，避免逐行逐列查询 pg_attribute。
+  select coalesce(
+    jsonb_object_agg(a.attname::text, format_type(a.atttypid, a.atttypmod)),
+    '{}'::jsonb
+  )
+  into v_col_types
+  from pg_attribute a
+  where a.attrelid = format('public.%I', p_table)::regclass
+    and a.attnum > 0
+    and not a.attisdropped;
 
   for v_row in select value from jsonb_array_elements(p_rows)
   loop
@@ -458,13 +473,7 @@ begin
           continue;
         end if;
 
-        select format_type(a.atttypid, a.atttypmod)
-        into v_coltype
-        from pg_attribute a
-        where a.attrelid = format('public.%I', p_table)::regclass
-          and a.attname = v_key
-          and a.attnum > 0
-          and not a.attisdropped;
+        v_coltype := v_col_types ->> v_key;
 
         if v_coltype is null then
           continue;
@@ -519,6 +528,10 @@ revoke all on function public.sync_push_batch(text, jsonb) from public, anon;
 grant execute on function public.sync_push_batch(text, jsonb) to authenticated;
 
 -- 原子 AI 配额预占：Edge Function 使用 service_role 调用。
+-- 返回契约（与既有 RETURNS TABLE 签名 100% 兼容，支持零停机 CREATE OR REPLACE）：
+--   - allowed = true,  log_id = <uuid> : 预占成功（含已退款 request_id 在额度内的重试）
+--   - allowed = false, log_id = <uuid> : 重复的 request_id（已处于 reserved 或 succeeded），拒绝重放（调用方返回 HTTP 409）
+--   - allowed = false, log_id = null   : 当日免费额度已耗尽（调用方返回 HTTP 429）
 create or replace function public.reserve_ai_quota(
   p_owner_id uuid,
   p_kind text,
@@ -533,6 +546,7 @@ set search_path = pg_catalog, public
 as $$
 declare
   v_day_start timestamptz;
+  v_request_id text;
   v_count integer;
   v_existing_id uuid;
   v_existing_status text;
@@ -551,6 +565,8 @@ begin
     raise exception 'INVALID_REQUEST_ID' using errcode = '22023';
   end if;
 
+  v_request_id := nullif(btrim(p_request_id), '');
+
   perform pg_advisory_xact_lock(
     hashtextextended('ai_quota:' || p_owner_id::text, 0)
   );
@@ -559,12 +575,12 @@ begin
     date_trunc('day', now() at time zone 'UTC') at time zone 'UTC'
   );
 
-  if p_request_id is not null then
+  if v_request_id is not null then
     select l.id, l.status
     into v_existing_id, v_existing_status
     from public.ai_usage_logs l
     where l.owner_id = p_owner_id
-      and l.request_id = p_request_id;
+      and l.request_id = v_request_id;
 
     if found and v_existing_status in ('reserved', 'succeeded') then
       select count(*)
@@ -574,7 +590,7 @@ begin
         and l.created_at >= v_day_start
         and l.status in ('reserved', 'succeeded');
 
-      allowed := true;
+      allowed := false;
       log_id := v_existing_id;
       used_count := v_count;
       remaining_quota := greatest(0, p_daily_limit - v_count);
@@ -612,7 +628,7 @@ begin
       owner_id, request_id, kind, model, status
     )
     values (
-      p_owner_id, p_request_id, p_kind, p_model, 'reserved'
+      p_owner_id, v_request_id, p_kind, p_model, 'reserved'
     )
     returning id into v_new_log_id;
   end if;

@@ -46,6 +46,16 @@ class AiTargetResolver {
     r'[\(（]\s*([a-z0-9一二三四五六七八九十ⅠⅡⅢⅣ上中下]+)\s*[\)）]\s*$',
     caseSensitive: false,
   );
+  static final RegExp _trailingCourseWordRx = RegExp(r'(课程|课)$');
+  static final RegExp _nameNoiseCharsRx = RegExp(r'[\s\-_·•]+');
+  static final RegExp _compactSuffixRx = RegExp(
+    r'[\(（][a-z0-9一二三四五六七八九十ⅠⅡⅢⅣ上中下]+[\)）]$',
+    caseSensitive: false,
+  );
+  static final RegExp _teacherTitleNoiseRx = RegExp(
+    r'(教授|副教授|讲师|老师|博士|先生|女士|\s+)',
+  );
+  static final RegExp _answerLetterRx = RegExp(r'[A-Z]');
 
   static const Map<String, String> _suffixCanonicalMap = {
     '一': '1',
@@ -70,7 +80,7 @@ class AiTargetResolver {
 
   /// 提取课程名尾部的身份区分后缀（如 `(一)`、`(二)`、`(A)`、`（上）`），统一归一化为可比 token。
   static String? extractIdentitySuffix(String raw) {
-    final trimmed = raw.trim().replaceAll(RegExp(r'(课程|课)$'), '').trim();
+    final trimmed = raw.trim().replaceAll(_trailingCourseWordRx, '').trim();
     final match = _identitySuffixRx.firstMatch(trimmed);
     if (match == null) return null;
     final token = match.group(1)!.trim().toLowerCase();
@@ -79,13 +89,10 @@ class AiTargetResolver {
 
   static String _normalizeBaseName(String raw) {
     var s = raw.trim().toLowerCase();
-    s = s.replaceAll(RegExp(r'[\s\-_·•]+'), '');
-    s = s.replaceAll(RegExp(r'(课程|课)$'), '');
-    s = s.replaceAll(
-      RegExp(r'[\(（][a-z0-9一二三四五六七八九十ⅠⅡⅢⅣ上中下]+[\)）]$', caseSensitive: false),
-      '',
-    );
-    s = s.replaceAll(RegExp(r'(课程|课)$'), '');
+    s = s.replaceAll(_nameNoiseCharsRx, '');
+    s = s.replaceAll(_trailingCourseWordRx, '');
+    s = s.replaceAll(_compactSuffixRx, '');
+    s = s.replaceAll(_trailingCourseWordRx, '');
     return s;
   }
 
@@ -105,19 +112,18 @@ class AiTargetResolver {
     if (pRaw.isEmpty || eRaw.isEmpty) return 0.0;
     if (pRaw == eRaw) return 1.0;
 
-    final pNorm = normalizeName(proposed);
-    final eNorm = normalizeName(existing);
-    if (pNorm.isEmpty || eNorm.isEmpty) return 0.0;
-    if (pNorm == eNorm) return 0.98;
-
-    final pSuffix = extractIdentitySuffix(proposed);
-    final eSuffix = extractIdentitySuffix(existing);
-    final hasSuffixConflict =
-        pSuffix != null && eSuffix != null && pSuffix != eSuffix;
-
     final pBase = _normalizeBaseName(proposed);
     final eBase = _normalizeBaseName(existing);
     if (pBase.isEmpty || eBase.isEmpty) return 0.0;
+
+    final pSuffix = extractIdentitySuffix(proposed);
+    final eSuffix = extractIdentitySuffix(existing);
+    final pNorm = pSuffix == null ? pBase : '$pBase($pSuffix)';
+    final eNorm = eSuffix == null ? eBase : '$eBase($eSuffix)';
+    if (pNorm == eNorm) return 0.98;
+
+    final hasSuffixConflict =
+        pSuffix != null && eSuffix != null && pSuffix != eSuffix;
 
     double baseScore;
     if (pBase == eBase) {
@@ -179,10 +185,7 @@ class AiTargetResolver {
   }
 
   static String _normalizeTeacher(String raw) {
-    return raw
-        .trim()
-        .toLowerCase()
-        .replaceAll(RegExp(r'(教授|副教授|讲师|老师|博士|先生|女士|\s+)'), '');
+    return raw.trim().toLowerCase().replaceAll(_teacherTitleNoiseRx, '');
   }
 
   /// 为单个课程名在当前学期 `existingSubjects` 中生成置信度与消歧建议。
@@ -482,7 +485,7 @@ class AiTargetResolver {
         return '客观题缺少有效选项（至少需要 2 个选项）';
       }
       final optionKeys = q.options.keys.map((k) => k.trim().toUpperCase()).toSet();
-      final letters = RegExp(r'[A-Z]')
+      final letters = _answerLetterRx
           .allMatches(answer.toUpperCase())
           .map((m) => m.group(0)!)
           .toSet();

@@ -41,7 +41,6 @@ class AgentRunState {
   final DateTime now;
 
   AiActionPlan? stagedPlan;
-  final List<String> executedTools = [];
 }
 
 /// 原生工具注册中心（OpenAI Function Calling Schema + P1-20 隐私过滤）。
@@ -60,20 +59,25 @@ class AgentToolRegistry {
     toolQueryStudyData,
   };
 
+  static const List<AiToolDefinition> _fullDefinitions = [
+    _queryScheduleDef,
+    _queryTasksDef,
+    _queryStudyDataDef,
+    _stageWorkspacePlanDef,
+    _generateQuizzesDef,
+  ];
+
+  static const List<AiToolDefinition> _privacyDefinitions = [
+    _stageWorkspacePlanDef,
+    _generateQuizzesDef,
+  ];
+
   /// 根据 P1-20 隐私开关返回允许暴露给远端模型的工具定义列表。
   /// 当 [includeWorkspaceContext] 为 `false` 时，直接省略 3 个只读查询工具。
   static List<AiToolDefinition> definitionsFor({
     required bool includeWorkspaceContext,
   }) {
-    return [
-      if (includeWorkspaceContext) ...[
-        _queryScheduleDef,
-        _queryTasksDef,
-        _queryStudyDataDef,
-      ],
-      _stageWorkspacePlanDef,
-      _generateQuizzesDef,
-    ];
+    return includeWorkspaceContext ? _fullDefinitions : _privacyDefinitions;
   }
 
   /// 生成用于前端进度胶囊的人类可读工具状态文案。
@@ -387,6 +391,8 @@ class AgentToolRegistry {
 class AgentToolExecutor {
   AgentToolExecutor._();
 
+  static final RegExp _whitespaceRx = RegExp(r'\s+');
+
   static Future<String> execute({
     required String name,
     required Map<String, dynamic> arguments,
@@ -404,8 +410,6 @@ class AgentToolExecutor {
         'message': '用户已关闭「携带课表」，禁止读取本地学习数据。',
       });
     }
-
-    state.executedTools.add(name);
 
     return switch (name) {
       AgentToolRegistry.toolQuerySchedule => _executeQuerySchedule(
@@ -902,6 +906,8 @@ class AgentToolExecutor {
           ),
       ],
       validateAgainstWorkspace: state.includeWorkspaceContext,
+      // 由下方 mergePlans 统一执行单次全实体校验，避免重复校验与冲突告警翻倍
+      runValidation: false,
     );
 
     final merged = AiPlanBuilder.mergePlans(
@@ -1199,7 +1205,7 @@ class AgentToolExecutor {
             'chapter': generated[i].chapter,
             'kind': generated[i].kind.value,
             'stemPreview': _truncateText(
-              generated[i].stem.replaceAll(RegExp(r'\s+'), ' ').trim(),
+              generated[i].stem.replaceAll(_whitespaceRx, ' ').trim(),
               80,
             ),
             'answer': generated[i].answer,

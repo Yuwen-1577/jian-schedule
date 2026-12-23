@@ -72,6 +72,8 @@ class CloudSyncProvider extends ChangeNotifier {
   int _authGeneration = 0;
   int _consecutiveBgFailures = 0;
   Future<void> _opQueue = Future<void>.value();
+  Future<AuthSession?>? _tokenRefreshInFlight;
+  int _tokenRefreshInFlightGen = -1;
   Timer? _autoSyncTimer;
   Timer? _retryTimer;
   VoidCallback? _boundDataMergedCallback;
@@ -362,9 +364,11 @@ class CloudSyncProvider extends ChangeNotifier {
 
   Future<void> refreshPendingDirtyCount() async {
     try {
-      final dirty = await _db.collectDirtyChanges(ownerId: _session?.userId);
-      _pendingDirtyCount = dirty.totalChanges;
-      _safeNotify();
+      final nextCount = await _db.countDirtyChanges(ownerId: _session?.userId);
+      if (_pendingDirtyCount != nextCount) {
+        _pendingDirtyCount = nextCount;
+        _safeNotify();
+      }
     } catch (_) {}
   }
 
@@ -454,8 +458,88 @@ class CloudSyncProvider extends ChangeNotifier {
     }
   }
 
+  /// 单飞（single-flight）Token 续期通道：独立于 `_opQueue`，避免交互式 AI 请求在慢速全量同步期间阻塞，
+  /// 同时对并发续期（含同步 401 续期与 AI 续期并发）去重，防止重复消费单次旋转 refresh_token。
+  Future<AuthSession?> _refreshSessionSingleFlight({
+    required bool throwOnStale,
+    bool updateErrorStateOnAuthFail = true,
+  }) async {
+    final gen = _authGeneration;
+    final origin = normalizeServerOrigin(_supabaseUrl);
+    bool isStale() =>
+        _disposed ||
+        gen != _authGeneration ||
+        normalizeServerOrigin(_supabaseUrl) != origin;
+
+    final inFlight = _tokenRefreshInFlight;
+    if (inFlight != null && _tokenRefreshInFlightGen == gen) {
+      final shared = await inFlight;
+      if (isStale()) {
+        if (throwOnStale) {
+          throw const CloudServerException('会话已变更，已中止在途同步');
+        }
+        return null;
+      }
+      return shared;
+    }
+
+    final latest = _session;
+    if (latest == null) return null;
+    final refreshToken = latest.refreshToken?.trim() ?? '';
+    if (refreshToken.isEmpty) return null;
+
+    final auth = _resolveAuthGateway();
+    if (auth is! SupabaseAuthGateway) return null;
+
+    final future = () async {
+      try {
+        final refreshed = await auth.refreshSession(refreshToken);
+        if (isStale()) {
+          return null;
+        }
+        await _persistSession(refreshed, serverOrigin: origin);
+        _sessionExpired = false;
+        _safeNotify();
+        return refreshed;
+      } on CloudServerException catch (e) {
+        // Refresh Token 已被服务端吊销或过期（400/401）：标记需重新登录，阻止后台无限重打
+        if (e.statusCode == 400 || e.statusCode == 401) {
+          if (!isStale()) {
+            _sessionExpired = true;
+            cancelPendingAutoSync();
+            if (updateErrorStateOnAuthFail) {
+              _lastError = '登录凭证已过期，请重新登录';
+              _status = CloudSyncStatus.error;
+              _safeNotify();
+            }
+          }
+        }
+        rethrow;
+      }
+    }();
+
+    _tokenRefreshInFlight = future;
+    _tokenRefreshInFlightGen = gen;
+    try {
+      final refreshed = await future;
+      if (isStale()) {
+        if (throwOnStale) {
+          throw const CloudServerException('会话已变更，已中止在途同步');
+        }
+        return null;
+      }
+      return refreshed;
+    } finally {
+      if (identical(_tokenRefreshInFlight, future)) {
+        _tokenRefreshInFlight = null;
+        _tokenRefreshInFlightGen = -1;
+      }
+    }
+  }
+
   /// 获取可用的云端 Access Token；若已过期或即将在 60 秒内过期（或 [forceRefresh] 为 true），
-  /// 在串行队列中自动使用 `refresh_token` 静默续期并持久化，彻底避免官方托管 AI 1 小时后 401 断连。
+  /// 通过独立单飞续期锁使用 `refresh_token` 静默续期并持久化，彻底避免官方托管 AI 1 小时后 401 断连，
+  /// 且不会被慢速全量同步 `_opQueue` 阻塞。
   Future<String?> ensureValidAccessToken({bool forceRefresh = false}) async {
     final current = _session;
     if (current == null) return null;
@@ -463,61 +547,33 @@ class CloudSyncProvider extends ChangeNotifier {
       return current.accessToken;
     }
 
-    return _runExclusive(() async {
-      final latest = _session;
-      if (latest == null) return null;
-      // 若前一个排队请求已完成续期，则直接复用最新 token，避免重复消费单次旋转的 refresh_token。
-      if (!forceRefresh && !latest.willExpireWithin(_tokenRefreshLeadTime)) {
-        return latest.accessToken;
-      }
-      if (forceRefresh &&
-          latest.accessToken != current.accessToken &&
-          !latest.willExpireWithin(_tokenRefreshLeadTime)) {
-        return latest.accessToken;
-      }
+    final refreshToken = current.refreshToken?.trim() ?? '';
+    if (refreshToken.isEmpty) {
+      return current.isExpired ? null : current.accessToken;
+    }
 
-      final refreshToken = latest.refreshToken?.trim() ?? '';
-      if (refreshToken.isEmpty) {
-        return latest.isExpired ? null : latest.accessToken;
-      }
+    final auth = _resolveAuthGateway();
+    if (auth is! SupabaseAuthGateway) {
+      return current.accessToken;
+    }
 
-      final gen = _authGeneration;
-      final origin = normalizeServerOrigin(_supabaseUrl);
-      final auth = _resolveAuthGateway();
-      if (auth is! SupabaseAuthGateway) {
-        return latest.accessToken;
-      }
-
-      try {
-        final refreshed = await auth.refreshSession(refreshToken);
-        if (_disposed ||
-            gen != _authGeneration ||
-            normalizeServerOrigin(_supabaseUrl) != origin) {
-          return null;
-        }
-        await _persistSession(refreshed, serverOrigin: origin);
-        _sessionExpired = false;
-        _safeNotify();
-        return refreshed.accessToken;
-      } on CloudServerException catch (e) {
-        // Refresh Token 已被服务端吊销或过期（400/401）：标记需重新登录，阻止后台无限重打
-        if (e.statusCode == 400 || e.statusCode == 401) {
-          if (gen == _authGeneration) {
-            _sessionExpired = true;
-            cancelPendingAutoSync();
-            _lastError = '登录凭证已过期，请重新登录';
-            _status = CloudSyncStatus.error;
-            _safeNotify();
-          }
-          rethrow;
-        }
-        // 瞬时网络波动：若当前 token 尚未彻底过期则回退原 token，否则透传异常
-        if (!latest.isExpired && !forceRefresh) {
-          return latest.accessToken;
-        }
+    try {
+      final refreshed = await _refreshSessionSingleFlight(
+        throwOnStale: false,
+        updateErrorStateOnAuthFail: true,
+      );
+      return refreshed?.accessToken;
+    } on CloudServerException catch (e) {
+      if (e.statusCode == 400 || e.statusCode == 401) {
         rethrow;
       }
-    });
+      // 瞬时网络波动：若当前 token 尚未彻底过期则回退原 token，否则透传异常
+      final latest = _session;
+      if (latest != null && !latest.isExpired && !forceRefresh) {
+        return latest.accessToken;
+      }
+      rethrow;
+    }
   }
 
   /// 发送密码重置邮件（Supabase GoTrue `/auth/v1/recover`）。
@@ -664,29 +720,28 @@ class CloudSyncProvider extends ChangeNotifier {
 
       Future<AuthSession?> tryRefreshAfter401() async {
         if (refreshedInThisSync) return null;
+        // 若同步在途期间交互请求已通过单飞通道完成了续期，直接复用新会话，避免重复消费 refresh_token
+        final currentLatest = _session;
+        if (currentLatest != null &&
+            currentLatest.accessToken != activeSession.accessToken &&
+            !currentLatest.willExpireWithin(_tokenRefreshLeadTime)) {
+          refreshedInThisSync = true;
+          activeSession = currentLatest;
+          return currentLatest;
+        }
         final rt = activeSession.refreshToken?.trim() ?? '';
         if (rt.isEmpty) return null;
         final auth = _resolveAuthGateway();
         if (auth is! SupabaseAuthGateway) return null;
         refreshedInThisSync = true;
-        try {
-          final refreshed = await auth.refreshSession(rt);
-          if (isStale()) {
-            throw const CloudServerException('会话已变更，已中止在途同步');
-          }
-          await _persistSession(refreshed, serverOrigin: origin);
-          _sessionExpired = false;
+        final refreshed = await _refreshSessionSingleFlight(
+          throwOnStale: true,
+          updateErrorStateOnAuthFail: false,
+        );
+        if (refreshed != null) {
           activeSession = refreshed;
-          return refreshed;
-        } on CloudServerException catch (e) {
-          if (e.statusCode == 400 || e.statusCode == 401) {
-            if (!isStale()) {
-              _sessionExpired = true;
-              cancelPendingAutoSync();
-            }
-          }
-          rethrow;
         }
+        return refreshed;
       }
 
       // 1. 如 Access Token 已过期或即将在 60 秒内过期且持有 refreshToken，自动静默续期
@@ -799,10 +854,9 @@ class CloudSyncProvider extends ChangeNotifier {
       _consecutiveBgFailures = 0;
       await _saveScopedCursors(origin, activeSession.userId);
 
-      final remainingDirty = await _db.collectDirtyChanges(
+      _pendingDirtyCount = await _db.countDirtyChanges(
         ownerId: activeSession.userId,
       );
-      _pendingDirtyCount = remainingDirty.totalChanges;
       _status = CloudSyncStatus.synced;
       _safeNotify();
 

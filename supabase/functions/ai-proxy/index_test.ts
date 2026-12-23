@@ -6,9 +6,12 @@ import {
 } from "@std/assert";
 import {
   buildGuardedSystemPrompt,
+  buildQuotaDeniedResponse,
   detectImageMime,
   extractOpenAiResponse,
+  firstQuotaRow,
   handleRequest,
+  handleRequestWithDeps,
   pipeUpstreamSseStream,
   ProxyError,
   publicErrorMessage,
@@ -566,4 +569,157 @@ Deno.test("handleRequest responds 200 on GET /health and 405 on other GET", asyn
     }),
   );
   assertEquals(methodRes.status, 405);
+});
+
+Deno.test("buildQuotaDeniedResponse distinguishes 409 DUPLICATE_REQUEST_ID from 429 DAILY_QUOTA_EXCEEDED", async () => {
+  assertEquals(
+    buildQuotaDeniedResponse(
+      { allowed: true, log_id: "log-1", used_count: 1, remaining_quota: 19 },
+      20,
+    ),
+    null,
+  );
+
+  const dupRes = buildQuotaDeniedResponse(
+    { allowed: false, log_id: "existing-log-uuid", used_count: 1, remaining_quota: 19 },
+    20,
+  );
+  assertEquals(dupRes?.status, 409);
+  const dupBody = await dupRes?.json();
+  assertEquals(dupBody.code, "DUPLICATE_REQUEST_ID");
+  assertEquals(dupBody.dailyQuota, 20);
+  assertEquals(dupBody.remainingQuota, 19);
+
+  const exhaustedRes = buildQuotaDeniedResponse(
+    { allowed: false, log_id: null, used_count: 20, remaining_quota: 0 },
+    20,
+  );
+  assertEquals(exhaustedRes?.status, 429);
+  const exhaustedBody = await exhaustedRes?.json();
+  assertEquals(exhaustedBody.code, "DAILY_QUOTA_EXCEEDED");
+  assertEquals(exhaustedBody.dailyQuota, 20);
+  assertEquals(exhaustedBody.remainingQuota, 0);
+
+  // Blank log_id normalizes to null -> treated as quota exhaustion rather than duplicate.
+  const normalized = firstQuotaRow([{
+    allowed: false,
+    log_id: "   ",
+    used_count: 20,
+    remaining_quota: 0,
+  }]);
+  assertEquals(normalized?.log_id, null);
+});
+
+Deno.test("handleRequestWithDeps rejects replayed requestId with 409 without calling upstream or finalize_ai_quota", async () => {
+  const rpcCalls: Array<{ name: string; args?: Record<string, unknown> }> = [];
+  let upstreamCalls = 0;
+
+  const envMap: Record<string, string> = {
+    SUPABASE_URL: "https://demo.supabase.co",
+    SUPABASE_ANON_KEY: "anon-key",
+    SUPABASE_SERVICE_ROLE_KEY: "service-role-key",
+    DEEPSEEK_API_URL: "https://api.deepseek.com/chat/completions",
+    DEEPSEEK_API_KEY: "sk-test-key",
+    DEEPSEEK_MODEL: "deepseek-chat",
+    DAILY_AI_QUOTA: "20",
+  };
+
+  const response = await handleRequestWithDeps(
+    new Request("https://example.com/functions/v1/ai-proxy", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: "Bearer valid-jwt",
+      },
+      body: JSON.stringify({
+        userPrompt: "replayed prompt",
+        requestId: "req-already-succeeded",
+      }),
+    }),
+    {
+      getEnv: (key) => envMap[key],
+      envObject: () => ({ ...envMap }),
+      getAuthUser: () => Promise.resolve({ id: "00000000-0000-4000-8000-0000000000a1" }),
+      createAdminClient: () => ({
+        rpc: (name, args) => {
+          rpcCalls.push({ name, args });
+          return Promise.resolve({
+            data: [{
+              allowed: false,
+              log_id: "11111111-1111-4111-8111-111111111111",
+              used_count: 3,
+              remaining_quota: 17,
+            }],
+            error: null,
+          });
+        },
+      }),
+      fetchFn: () => {
+        upstreamCalls++;
+        return Promise.resolve(new Response("should not be called", { status: 500 }));
+      },
+    },
+  );
+
+  assertEquals(response.status, 409);
+  const body = await response.json();
+  assertEquals(body.code, "DUPLICATE_REQUEST_ID");
+  assertEquals(body.dailyQuota, 20);
+  assertEquals(body.remainingQuota, 17);
+  assertEquals(upstreamCalls, 0);
+  assertEquals(rpcCalls.map((c) => c.name), ["reserve_ai_quota"]);
+});
+
+Deno.test("handleRequestWithDeps returns 429 DAILY_QUOTA_EXCEEDED when log_id is null", async () => {
+  let upstreamCalls = 0;
+  const envMap: Record<string, string> = {
+    SUPABASE_URL: "https://demo.supabase.co",
+    SUPABASE_ANON_KEY: "anon-key",
+    SUPABASE_SERVICE_ROLE_KEY: "service-role-key",
+    DEEPSEEK_API_URL: "https://api.deepseek.com/chat/completions",
+    DEEPSEEK_API_KEY: "sk-test-key",
+    DEEPSEEK_MODEL: "deepseek-chat",
+    DAILY_AI_QUOTA: "20",
+  };
+
+  const response = await handleRequestWithDeps(
+    new Request("https://example.com/functions/v1/ai-proxy", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: "Bearer valid-jwt",
+      },
+      body: JSON.stringify({
+        userPrompt: "fresh prompt",
+        requestId: "req-over-limit",
+      }),
+    }),
+    {
+      getEnv: (key) => envMap[key],
+      envObject: () => ({ ...envMap }),
+      getAuthUser: () => Promise.resolve({ id: "00000000-0000-4000-8000-0000000000a1" }),
+      createAdminClient: () => ({
+        rpc: () =>
+          Promise.resolve({
+            data: [{
+              allowed: false,
+              log_id: null,
+              used_count: 20,
+              remaining_quota: 0,
+            }],
+            error: null,
+          }),
+      }),
+      fetchFn: () => {
+        upstreamCalls++;
+        return Promise.resolve(new Response("should not be called", { status: 500 }));
+      },
+    },
+  );
+
+  assertEquals(response.status, 429);
+  const body = await response.json();
+  assertEquals(body.code, "DAILY_QUOTA_EXCEEDED");
+  assertEquals(body.remainingQuota, 0);
+  assertEquals(upstreamCalls, 0);
 });

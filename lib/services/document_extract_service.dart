@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 import 'dart:typed_data';
 import 'dart:ui' as ui;
 
@@ -126,6 +127,37 @@ class DocumentExtractService {
   };
 
   static const _uuid = Uuid();
+
+  static final RegExp _multiNewlineRx = RegExp(r'\n{3,}');
+  static final RegExp _whitespaceRx = RegExp(r'\s+');
+  static final RegExp _dtdEntityRx = RegExp(
+    r'<!(?:DOCTYPE|ENTITY)\b',
+    caseSensitive: false,
+  );
+  static final RegExp _pptxSlideRx = RegExp(
+    r'^ppt/slides/slide(\d+)\.xml$',
+    caseSensitive: false,
+  );
+  static final RegExp _pptxNoteRx = RegExp(
+    r'^ppt/notesslides/notesslide(\d+)\.xml$',
+    caseSensitive: false,
+  );
+  static final RegExp _xlsxSheetRx = RegExp(
+    r'^xl/worksheets/sheet(\d+)\.xml$',
+    caseSensitive: false,
+  );
+  static final RegExp _headingsDetectRx = RegExp(
+    r'^(?:#{1,3}\s+.+|第[一二三四五六七八九十\d]+[章讲节周].*)$',
+    multiLine: true,
+  );
+  static final RegExp _highSignalRx = RegExp(
+    r'(考核|成绩|占比|平时|期中|期末|考试|作业|实验|截止|DDL|提交|教学日历|进度|第\s*\d+\s*周|学分|参考书|教材|重点|难点|核心|目录|大纲)',
+    caseSensitive: false,
+  );
+  static final RegExp _splitHeadingRx = RegExp(
+    r'^(?:#{1,3}\s+|---\s*第\s*\d+\s*页\s*---|第[一二三四五六七八九十\d]+[章讲单元]\s*)',
+  );
+  static const int _textIsolateThresholdBytes = 8 * 1024;
 
   /// 从本地文件路径读取并解析附件（调用 AI 之前完成零 Token 格式与大小校验）。
   static Future<AiAttachment> extractFromFile(
@@ -401,8 +433,11 @@ class DocumentExtractService {
 
     try {
       if (supportedTextExts.contains(ext)) {
-        final rawText = _decodeTextBytes(bytes);
-        final budgeted = budgetDocumentText(rawText, maxChars: textBudgetChars);
+        final budgeted = bytes.length >= _textIsolateThresholdBytes
+            ? await Isolate.run(
+                () => _extractTextBudgetedInIsolate(bytes, textBudgetChars),
+              )
+            : _extractTextBudgetedInIsolate(bytes, textBudgetChars);
         return AiAttachment(
           id: _uuid.v4(),
           name: fileName,
@@ -417,8 +452,10 @@ class DocumentExtractService {
       }
 
       if (ext == '.docx') {
-        final rawText = extractDocxText(bytes);
-        if (rawText.trim().isEmpty) {
+        final budgeted = await Isolate.run(
+          () => _extractDocxBudgetedInIsolate(bytes, textBudgetChars),
+        );
+        if (budgeted == null) {
           return AiAttachment(
             id: _uuid.v4(),
             name: fileName,
@@ -429,7 +466,6 @@ class DocumentExtractService {
             errorMessage: '未在「$fileName」中提取到有效文字（可能全为图片）',
           );
         }
-        final budgeted = budgetDocumentText(rawText, maxChars: textBudgetChars);
         return AiAttachment(
           id: _uuid.v4(),
           name: fileName,
@@ -444,8 +480,10 @@ class DocumentExtractService {
       }
 
       if (ext == '.pptx') {
-        final (rawText, slideCount) = extractPptxText(bytes);
-        if (rawText.trim().isEmpty) {
+        final result = await Isolate.run(
+          () => _extractPptxBudgetedInIsolate(bytes, textBudgetChars),
+        );
+        if (result.budgeted == null) {
           return AiAttachment(
             id: _uuid.v4(),
             name: fileName,
@@ -453,11 +491,11 @@ class DocumentExtractService {
             kind: AiAttachmentKind.document,
             mimeType: mimeTypeForExtension(ext),
             sizeBytes: bytes.length,
-            pageCount: slideCount,
+            pageCount: result.slideCount,
             errorMessage: '未在「$fileName」的幻灯片中提取到文字内容（可能为纯图 PPT）',
           );
         }
-        final budgeted = budgetDocumentText(rawText, maxChars: textBudgetChars);
+        final budgeted = result.budgeted!;
         return AiAttachment(
           id: _uuid.v4(),
           name: fileName,
@@ -465,7 +503,7 @@ class DocumentExtractService {
           kind: AiAttachmentKind.document,
           mimeType: mimeTypeForExtension(ext),
           sizeBytes: bytes.length,
-          pageCount: slideCount,
+          pageCount: result.slideCount,
           extractedText: budgeted.text,
           wasTruncated: budgeted.wasTruncated,
           truncationNote: budgeted.truncationNote,
@@ -473,8 +511,10 @@ class DocumentExtractService {
       }
 
       if (ext == '.xlsx') {
-        final (rawText, sheetCount) = extractXlsxText(bytes);
-        if (rawText.trim().isEmpty) {
+        final result = await Isolate.run(
+          () => _extractXlsxBudgetedInIsolate(bytes, textBudgetChars),
+        );
+        if (result.budgeted == null) {
           return AiAttachment(
             id: _uuid.v4(),
             name: fileName,
@@ -482,11 +522,11 @@ class DocumentExtractService {
             kind: AiAttachmentKind.document,
             mimeType: mimeTypeForExtension(ext),
             sizeBytes: bytes.length,
-            pageCount: sheetCount,
+            pageCount: result.sheetCount,
             errorMessage: '未在表格「$fileName」中读取到单元格数据',
           );
         }
-        final budgeted = budgetDocumentText(rawText, maxChars: textBudgetChars);
+        final budgeted = result.budgeted!;
         return AiAttachment(
           id: _uuid.v4(),
           name: fileName,
@@ -494,7 +534,7 @@ class DocumentExtractService {
           kind: AiAttachmentKind.document,
           mimeType: mimeTypeForExtension(ext),
           sizeBytes: bytes.length,
-          pageCount: sheetCount,
+          pageCount: result.sheetCount,
           extractedText: budgeted.text,
           wasTruncated: budgeted.wasTruncated,
           truncationNote: budgeted.truncationNote,
@@ -553,15 +593,61 @@ class DocumentExtractService {
     );
   }
 
-  static Future<AiAttachment> _extractPdfAttachment({
+  static BudgetedTextResult _extractTextBudgetedInIsolate(
+    Uint8List bytes,
+    int textBudgetChars,
+  ) {
+    final rawText = _decodeTextBytes(bytes);
+    return budgetDocumentText(rawText, maxChars: textBudgetChars);
+  }
+
+  static BudgetedTextResult? _extractDocxBudgetedInIsolate(
+    Uint8List bytes,
+    int textBudgetChars,
+  ) {
+    final rawText = extractDocxText(bytes);
+    if (rawText.trim().isEmpty) return null;
+    return budgetDocumentText(rawText, maxChars: textBudgetChars);
+  }
+
+  static ({int slideCount, BudgetedTextResult? budgeted})
+  _extractPptxBudgetedInIsolate(Uint8List bytes, int textBudgetChars) {
+    final (rawText, slideCount) = extractPptxText(bytes);
+    if (rawText.trim().isEmpty) {
+      return (slideCount: slideCount, budgeted: null);
+    }
+    return (
+      slideCount: slideCount,
+      budgeted: budgetDocumentText(rawText, maxChars: textBudgetChars),
+    );
+  }
+
+  static ({int sheetCount, BudgetedTextResult? budgeted})
+  _extractXlsxBudgetedInIsolate(Uint8List bytes, int textBudgetChars) {
+    final (rawText, sheetCount) = extractXlsxText(bytes);
+    if (rawText.trim().isEmpty) {
+      return (sheetCount: sheetCount, budgeted: null);
+    }
+    return (
+      sheetCount: sheetCount,
+      budgeted: budgetDocumentText(rawText, maxChars: textBudgetChars),
+    );
+  }
+
+  static ({
+    int pageCount,
+    int scannedPages,
+    bool stoppedEarlyForBudget,
+    bool isLikelyScanned,
+    BudgetedTextResult budgeted,
+    List<Uint8List> embeddedJpegs,
+  })
+  _extractPdfInIsolate({
     required Uint8List bytes,
-    required String fileName,
-    String? filePath,
-    required AiRouteMode routeMode,
     required int textBudgetChars,
-    Future<List<Uint8List>> Function(String path, {int maxPages})?
-    pdfPageRenderer,
-  }) async {
+    required int maxSingleEmbeddedJpegBytes,
+    required bool scanEmbeddedJpegsIfScanned,
+  }) {
     PdfDocument? document;
     try {
       document = PdfDocument(inputBytes: bytes);
@@ -584,9 +670,9 @@ class DocumentExtractService {
         );
         final cleaned = rawPage
             .replaceAll('\r\n', '\n')
-            .replaceAll(RegExp(r'\n{3,}'), '\n\n')
+            .replaceAll(_multiNewlineRx, '\n\n')
             .trim();
-        totalEffectiveChars += cleaned.replaceAll(RegExp(r'\s+'), '').length;
+        totalEffectiveChars += cleaned.replaceAll(_whitespaceRx, '').length;
         if (cleaned.isNotEmpty) {
           final remaining = maxPdfExtractedChars - totalExtractedChars;
           if (remaining <= 0) {
@@ -610,79 +696,99 @@ class DocumentExtractService {
           ? totalEffectiveChars / scannedPages
           : 0.0;
       final isLikelyScanned = pageCount > 0 && avgCharsPerPage < 50;
+      final combinedText = pageTexts.join('\n\n');
+      final budgeted = budgetDocumentText(
+        combinedText,
+        maxChars: textBudgetChars,
+      );
+      final embeddedJpegs = (isLikelyScanned && scanEmbeddedJpegsIfScanned)
+          ? extractEmbeddedJpegsFromPdf(
+              bytes,
+              maxImages: 3,
+              maxSingleBytes: maxSingleEmbeddedJpegBytes,
+            )
+          : const <Uint8List>[];
 
-      if (isLikelyScanned) {
-        final renderedImages = <AiImagePayload>[];
-        if (filePath != null && filePath.isNotEmpty) {
-          final renderer =
-              pdfPageRenderer ?? PlatformShareService.instance.renderPdfPages;
-          final rendered = await renderer(filePath, maxPages: 3);
-          for (var i = 0; i < rendered.length; i++) {
-            renderedImages.add(
-              AiImagePayload(
-                bytes: rendered[i],
-                mimeType: 'image/jpeg',
-                label: '$fileName 第${i + 1}页',
-              ),
-            );
-          }
-        }
-        // Windows 等无原生 PdfRenderer 环境：尝试直接提取扫描 PDF 中内嵌的 JPEG 图像流
-        if (renderedImages.isEmpty) {
-          final embeddedJpegs = extractEmbeddedJpegsFromPdf(
-            bytes,
-            maxImages: 3,
-            maxSingleBytes: routeMode == AiRouteMode.serverManaged
-                ? 2200 * 1024
-                : 5 * 1024 * 1024,
-          );
-          for (var i = 0; i < embeddedJpegs.length; i++) {
-            renderedImages.add(
-              AiImagePayload(
-                bytes: embeddedJpegs[i],
-                mimeType: 'image/jpeg',
-                label: '$fileName 扫描页${i + 1}',
-              ),
-            );
-          }
-        }
+      return (
+        pageCount: pageCount,
+        scannedPages: scannedPages,
+        stoppedEarlyForBudget: stoppedEarlyForBudget,
+        isLikelyScanned: isLikelyScanned,
+        budgeted: budgeted,
+        embeddedJpegs: embeddedJpegs,
+      );
+    } finally {
+      document?.dispose();
+    }
+  }
 
-        final combinedText = pageTexts.join('\n\n');
-        final budgeted = budgetDocumentText(
-          combinedText,
-          maxChars: textBudgetChars,
-        );
+  static Future<AiAttachment> _extractPdfAttachment({
+    required Uint8List bytes,
+    required String fileName,
+    String? filePath,
+    required AiRouteMode routeMode,
+    required int textBudgetChars,
+    Future<List<Uint8List>> Function(String path, {int maxPages})?
+    pdfPageRenderer,
+  }) async {
+    final maxSingleEmbeddedJpegBytes = routeMode == AiRouteMode.serverManaged
+        ? 2200 * 1024
+        : 5 * 1024 * 1024;
+    final hasFilePath = filePath != null && filePath.isNotEmpty;
 
-        if (renderedImages.isNotEmpty) {
-          return AiAttachment(
-            id: _uuid.v4(),
-            name: fileName,
-            path: filePath,
-            kind: AiAttachmentKind.document,
-            mimeType: 'application/pdf',
-            sizeBytes: bytes.length,
-            pageCount: pageCount,
-            extractedText: budgeted.text,
-            scannedImages: renderedImages,
-            warningMessage:
-                '检测到扫描版 PDF（共 $pageCount 页），已自动提取前 ${renderedImages.length} 页图像走视觉模型识别',
-          );
-        }
+    final parsed = await Isolate.run(
+      () => _extractPdfInIsolate(
+        bytes: bytes,
+        textBudgetChars: textBudgetChars,
+        maxSingleEmbeddedJpegBytes: maxSingleEmbeddedJpegBytes,
+        scanEmbeddedJpegsIfScanned: !hasFilePath,
+      ),
+    );
 
-        if (budgeted.text.trim().isEmpty) {
-          return AiAttachment(
-            id: _uuid.v4(),
-            name: fileName,
-            path: filePath,
-            kind: AiAttachmentKind.document,
-            mimeType: 'application/pdf',
-            sizeBytes: bytes.length,
-            pageCount: pageCount,
-            errorMessage:
-                '检测到纯图扫描版 PDF（共 $pageCount 页，无可选文字层且非 JPEG 图像流），请截图关键页后按 Ctrl+V 粘贴或拖入图片',
+    final pageCount = parsed.pageCount;
+    final scannedPages = parsed.scannedPages;
+    final stoppedEarlyForBudget = parsed.stoppedEarlyForBudget;
+    final budgeted = parsed.budgeted;
+
+    if (parsed.isLikelyScanned) {
+      final renderedImages = <AiImagePayload>[];
+      if (hasFilePath) {
+        final renderer =
+            pdfPageRenderer ?? PlatformShareService.instance.renderPdfPages;
+        final rendered = await renderer(filePath, maxPages: 3);
+        for (var i = 0; i < rendered.length; i++) {
+          renderedImages.add(
+            AiImagePayload(
+              bytes: rendered[i],
+              mimeType: 'image/jpeg',
+              label: '$fileName 第${i + 1}页',
+            ),
           );
         }
+      }
+      // Windows 等无原生 PdfRenderer 环境：在后台 Isolate 中提取扫描 PDF 内嵌 JPEG 图像流
+      if (renderedImages.isEmpty) {
+        final embeddedJpegs = hasFilePath
+            ? await Isolate.run(
+                () => extractEmbeddedJpegsFromPdf(
+                  bytes,
+                  maxImages: 3,
+                  maxSingleBytes: maxSingleEmbeddedJpegBytes,
+                ),
+              )
+            : parsed.embeddedJpegs;
+        for (var i = 0; i < embeddedJpegs.length; i++) {
+          renderedImages.add(
+            AiImagePayload(
+              bytes: embeddedJpegs[i],
+              mimeType: 'image/jpeg',
+              label: '$fileName 扫描页${i + 1}',
+            ),
+          );
+        }
+      }
 
+      if (renderedImages.isNotEmpty) {
         return AiAttachment(
           id: _uuid.v4(),
           name: fileName,
@@ -692,17 +798,26 @@ class DocumentExtractService {
           sizeBytes: bytes.length,
           pageCount: pageCount,
           extractedText: budgeted.text,
-          wasTruncated: budgeted.wasTruncated,
-          truncationNote: budgeted.truncationNote,
-          warningMessage: 'PDF 文字稀疏（疑似含扫描页），若识别不完整建议截图补充',
+          scannedImages: renderedImages,
+          warningMessage:
+              '检测到扫描版 PDF（共 $pageCount 页），已自动提取前 ${renderedImages.length} 页图像走视觉模型识别',
         );
       }
 
-      final combined = pageTexts.join('\n\n');
-      final budgeted = budgetDocumentText(combined, maxChars: textBudgetChars);
-      final pageCapNote = (pageCount > maxPdfPagesToInspect || stoppedEarlyForBudget)
-          ? 'PDF 共 $pageCount 页，已按安全上限提取前 $scannedPages 页内容；如需处理后半部分请拆页或指定章节'
-          : null;
+      if (budgeted.text.trim().isEmpty) {
+        return AiAttachment(
+          id: _uuid.v4(),
+          name: fileName,
+          path: filePath,
+          kind: AiAttachmentKind.document,
+          mimeType: 'application/pdf',
+          sizeBytes: bytes.length,
+          pageCount: pageCount,
+          errorMessage:
+              '检测到纯图扫描版 PDF（共 $pageCount 页，无可选文字层且非 JPEG 图像流），请截图关键页后按 Ctrl+V 粘贴或拖入图片',
+        );
+      }
+
       return AiAttachment(
         id: _uuid.v4(),
         name: fileName,
@@ -712,13 +827,29 @@ class DocumentExtractService {
         sizeBytes: bytes.length,
         pageCount: pageCount,
         extractedText: budgeted.text,
-        wasTruncated: budgeted.wasTruncated || pageCapNote != null,
-        truncationNote: pageCapNote ?? budgeted.truncationNote,
-        warningMessage: pageCapNote,
+        wasTruncated: budgeted.wasTruncated,
+        truncationNote: budgeted.truncationNote,
+        warningMessage: 'PDF 文字稀疏（疑似含扫描页），若识别不完整建议截图补充',
       );
-    } finally {
-      document?.dispose();
     }
+
+    final pageCapNote =
+        (pageCount > maxPdfPagesToInspect || stoppedEarlyForBudget)
+        ? 'PDF 共 $pageCount 页，已按安全上限提取前 $scannedPages 页内容；如需处理后半部分请拆页或指定章节'
+        : null;
+    return AiAttachment(
+      id: _uuid.v4(),
+      name: fileName,
+      path: filePath,
+      kind: AiAttachmentKind.document,
+      mimeType: 'application/pdf',
+      sizeBytes: bytes.length,
+      pageCount: pageCount,
+      extractedText: budgeted.text,
+      wasTruncated: budgeted.wasTruncated || pageCapNote != null,
+      truncationNote: pageCapNote ?? budgeted.truncationNote,
+      warningMessage: pageCapNote,
+    );
   }
 
   /// 在零解压分配下预先校验 ZIP 中央目录（防条目泛滥、超大规模解压与高压缩比 ZIP 炸弹，修复 P1-18）。
@@ -772,8 +903,7 @@ class DocumentExtractService {
     }
     final text = utf8.decode(raw, allowMalformed: true);
     final headerProbe = text.length > 2048 ? text.substring(0, 2048) : text;
-    if (RegExp(r'<!(?:DOCTYPE|ENTITY)\b', caseSensitive: false)
-        .hasMatch(headerProbe)) {
+    if (_dtdEntityRx.hasMatch(headerProbe)) {
       throw const FormatException('文档 XML 包含不受支持的实体/DTD 声明，已拒绝解析');
     }
     return text;
@@ -1050,25 +1180,17 @@ class DocumentExtractService {
   /// 提取 `.pptx` 按页号排序的幻灯片正文与演讲者备注。
   static (String, int) extractPptxText(Uint8List bytes) {
     final archive = _decodeArchiveSafely(bytes);
-    final slidePattern = RegExp(
-      r'^ppt/slides/slide(\d+)\.xml$',
-      caseSensitive: false,
-    );
-    final notePattern = RegExp(
-      r'^ppt/notesslides/notesslide(\d+)\.xml$',
-      caseSensitive: false,
-    );
 
     final slides = <(int, ArchiveFile)>[];
     final notesBySlide = <int, ArchiveFile>{};
 
     for (final file in archive.files) {
-      final mSlide = slidePattern.firstMatch(file.name);
+      final mSlide = _pptxSlideRx.firstMatch(file.name);
       if (mSlide != null) {
         slides.add((int.parse(mSlide.group(1)!), file));
         continue;
       }
-      final mNote = notePattern.firstMatch(file.name);
+      final mNote = _pptxNoteRx.firstMatch(file.name);
       if (mNote != null) {
         notesBySlide[int.parse(mNote.group(1)!)] = file;
       }
@@ -1159,13 +1281,9 @@ class DocumentExtractService {
       }
     }
 
-    final sheetPattern = RegExp(
-      r'^xl/worksheets/sheet(\d+)\.xml$',
-      caseSensitive: false,
-    );
     final sheets = <(int, ArchiveFile)>[];
     for (final file in archive.files) {
-      final m = sheetPattern.firstMatch(file.name);
+      final m = _xlsxSheetRx.firstMatch(file.name);
       if (m != null) {
         sheets.add((int.parse(m.group(1)!), file));
       }
@@ -1364,9 +1482,9 @@ class DocumentExtractService {
   }) {
     final normalized = rawText
         .replaceAll('\r\n', '\n')
-        .replaceAll(RegExp(r'\n{3,}'), '\n\n')
+        .replaceAll(_multiNewlineRx, '\n\n')
         .trim();
-    final headings = RegExp(r'^(?:#{1,3}\s+.+|第[一二三四五六七八九十\d]+[章讲节周].*)$', multiLine: true)
+    final headings = _headingsDetectRx
         .allMatches(normalized)
         .map((m) => m.group(0)!.trim())
         .toList();
@@ -1386,15 +1504,11 @@ class DocumentExtractService {
       normalized,
       maxChunkChars: chunkCap,
     );
-    final highSignal = RegExp(
-      r'(考核|成绩|占比|平时|期中|期末|考试|作业|实验|截止|DDL|提交|教学日历|进度|第\s*\d+\s*周|学分|参考书|教材|重点|难点|核心|目录|大纲)',
-      caseSensitive: false,
-    );
 
     final scored = <({int index, String text, int score})>[];
     for (var i = 0; i < chunks.length; i++) {
       final c = chunks[i];
-      var score = highSignal.allMatches(c).length * 10;
+      var score = _highSignalRx.allMatches(c).length * 10;
       if (i < 2) score += 50; // 始终保留开头课程基本信息与目录
       if (c.contains('| --- |')) score += 20; // 表格往往包含教学进度/成绩占比
       scored.add((index: i, text: c, score: score));
@@ -1446,9 +1560,6 @@ class DocumentExtractService {
     final blocks = <String>[];
     final lines = text.split('\n');
     final current = StringBuffer();
-    final headingRx = RegExp(
-      r'^(?:#{1,3}\s+|---\s*第\s*\d+\s*页\s*---|第[一二三四五六七八九十\d]+[章讲单元]\s*)',
-    );
 
     void flush() {
       final s = current.toString().trim();
@@ -1458,7 +1569,7 @@ class DocumentExtractService {
 
     for (final line in lines) {
       final trimmed = line.trim();
-      if (headingRx.hasMatch(trimmed) && current.isNotEmpty) {
+      if (_splitHeadingRx.hasMatch(trimmed) && current.isNotEmpty) {
         flush();
       } else if (trimmed.isEmpty && current.length >= maxChunkChars ~/ 4) {
         flush();

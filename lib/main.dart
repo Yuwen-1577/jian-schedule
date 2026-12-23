@@ -28,40 +28,60 @@ Future<void> main() async {
     databaseFactory = databaseFactoryFfi;
   }
 
-  // HomeWidget 与原生分享通道在 Android 启动期提前注册，防止早到 onSharedPayload 落空。
+  // 阶段 1：并行执行互不依赖的启动 I/O（设置读取、Android 小组件/分享通道注册与 SQLite 连接预热）
   if (!kIsWeb && Platform.isAndroid) {
     PlatformShareService.instance;
-    try {
-      await HomeWidget.registerInteractivityCallback(backgroundCallback);
-    } catch (e) {
-      debugPrint('HomeWidget callback registration failed: $e');
-    }
   }
   final settings = SettingsProvider();
-  try {
-    await settings.init();
-  } catch (e) {
-    debugPrint('SettingsProvider init degraded: $e');
-  }
+  await Future.wait<void>([
+    () async {
+      try {
+        await settings.init();
+      } catch (e) {
+        debugPrint('SettingsProvider init degraded: $e');
+      }
+    }(),
+    if (!kIsWeb && Platform.isAndroid)
+      () async {
+        try {
+          await HomeWidget.registerInteractivityCallback(backgroundCallback);
+        } catch (e) {
+          debugPrint('HomeWidget callback registration failed: $e');
+        }
+      }(),
+    () async {
+      try {
+        await DatabaseService().database;
+      } catch (e) {
+        debugPrint('DatabaseService prewarm degraded: $e');
+      }
+    }(),
+  ]);
 
-  // Windows 桌面提醒依赖已加载的 SettingsProvider 配置（修复启动竞态）；
-  // 移动端通知初始化延后至首帧渲染完成后再异步启动，避免阻塞冷启动与首帧前弹系统权限窗。
-  if (NotificationService.isWindowsDesktop) {
-    try {
-      await NotificationService().initialize();
-    } catch (e) {
-      debugPrint('NotificationService Windows initialize degraded: $e');
-    }
-  }
+  // 阶段 2：在 SettingsProvider 就绪后并行启动依赖设置的独立初始化
+  // （Windows 桌面提醒依赖 desktopRemindersEnabled；CloudSync 依赖 supabaseUrl/AnonKey；
+  // 移动端通知初始化仍延后至首帧渲染完成后再异步启动，避免阻塞冷启动与首帧前弹系统权限窗）
   final cloudSync = CloudSyncProvider();
-  try {
-    await cloudSync.init(
-      supabaseUrl: settings.supabaseUrl,
-      supabaseAnonKey: settings.supabaseAnonKey,
-    );
-  } catch (e) {
-    debugPrint('CloudSyncProvider init degraded to offline mode: $e');
-  }
+  await Future.wait<void>([
+    if (NotificationService.isWindowsDesktop)
+      () async {
+        try {
+          await NotificationService().initialize();
+        } catch (e) {
+          debugPrint('NotificationService Windows initialize degraded: $e');
+        }
+      }(),
+    () async {
+      try {
+        await cloudSync.init(
+          supabaseUrl: settings.supabaseUrl,
+          supabaseAnonKey: settings.supabaseAnonKey,
+        );
+      } catch (e) {
+        debugPrint('CloudSyncProvider init degraded to offline mode: $e');
+      }
+    }(),
+  ]);
   runApp(
     MultiProvider(
       providers: [

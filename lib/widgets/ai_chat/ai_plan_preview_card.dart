@@ -4,6 +4,7 @@ import 'package:uuid/uuid.dart';
 
 import '../../models/ai/ai_action_plan.dart';
 import '../../models/ai/ai_chat_models.dart';
+import '../../models/time_slot.dart';
 import '../../models/workspace/workspace_models.dart';
 import '../../theme/app_theme.dart';
 import '../../utils/constants.dart';
@@ -74,6 +75,267 @@ class _AiPlanPreviewCardState extends State<AiPlanPreviewCard> {
   void _notifyChanged() {
     setState(() {});
     widget.onPlanChanged?.call(widget.plan);
+  }
+
+  static List<int> _parseWeeksExpression(String raw) {
+    final cleaned = raw
+        .replaceAll('，', ',')
+        .replaceAll('、', ',')
+        .replaceAll('–', '-')
+        .replaceAll('—', '-')
+        .replaceAll('~', '-')
+        .replaceAll('周', '')
+        .replaceAll('第', '')
+        .trim();
+    if (cleaned.isEmpty) return const [];
+    final out = <int>{};
+    for (final part in cleaned.split(',')) {
+      final token = part.trim();
+      if (token.isEmpty) continue;
+      if (token.contains('-')) {
+        final bounds = token.split('-');
+        if (bounds.length == 2) {
+          final start = int.tryParse(bounds[0].trim());
+          final end = int.tryParse(bounds[1].trim());
+          if (start != null && end != null) {
+            final lo = start <= end ? start : end;
+            final hi = start <= end ? end : start;
+            for (var w = lo; w <= hi; w++) {
+              if (w >= 1 && w <= maxWeekCount) out.add(w);
+            }
+          }
+        }
+      } else {
+        final w = int.tryParse(token);
+        if (w != null && w >= 1 && w <= maxWeekCount) out.add(w);
+      }
+    }
+    return out.toList()..sort();
+  }
+
+  static String _formatWeeksForInput(List<int> weeks) {
+    if (weeks.isEmpty) return '1-16';
+    final sorted = weeks.toSet().toList()..sort();
+    final ranges = <String>[];
+    var start = sorted.first;
+    var prev = sorted.first;
+    for (var i = 1; i < sorted.length; i++) {
+      final cur = sorted[i];
+      if (cur == prev + 1) {
+        prev = cur;
+      } else {
+        ranges.add(start == prev ? '$start' : '$start-$prev');
+        start = cur;
+        prev = cur;
+      }
+    }
+    ranges.add(start == prev ? '$start' : '$start-$prev');
+    return ranges.join(',');
+  }
+
+  Future<void> _editSubjectDialog(StagedSubjectOp subject) async {
+    final nameCtrl = TextEditingController(text: subject.name);
+    String? errorText;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) => AlertDialog(
+          title: const Text('修正课程名称'),
+          content: TextField(
+            controller: nameCtrl,
+            autofocus: true,
+            decoration: InputDecoration(
+              labelText: '课程名称（1–80 字）',
+              errorText: errorText,
+              isDense: true,
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(ctx).pop(false),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              onPressed: () {
+                final v = nameCtrl.text.trim();
+                if (v.isEmpty) {
+                  setDialogState(() => errorText = '课程名称不能为空');
+                  return;
+                }
+                if (v.length > 80) {
+                  setDialogState(() => errorText = '课程名称不能超过 80 字');
+                  return;
+                }
+                Navigator.of(ctx).pop(true);
+              },
+              child: const Text('确认修正'),
+            ),
+          ],
+        ),
+      ),
+    );
+    final nextName = nameCtrl.text.trim();
+    WidgetsBinding.instance.addPostFrameCallback((_) => nameCtrl.dispose());
+    if (confirmed != true || !mounted) return;
+    subject.name = nextName;
+    subject.validationWarning = null;
+    subject.selected = true;
+    _notifyChanged();
+  }
+
+  Future<void> _editScheduleSlotDialog(StagedScheduleSlotOp slot) async {
+    var selectedDay = slot.day.clamp(1, 7);
+    final startCtrl = TextEditingController(
+      text: slot.startPeriod.clamp(1, defaultTimeSlots.length).toString(),
+    );
+    final durationCtrl = TextEditingController(
+      text: slot.duration.clamp(1, 4).toString(),
+    );
+    final roomCtrl = TextEditingController(text: slot.room);
+    final weeksCtrl = TextEditingController(
+      text: _formatWeeksForInput(slot.activeWeeks),
+    );
+    String? errorText;
+
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) => AlertDialog(
+          title: Text('修正排课 · ${slot.subjectName}'),
+          content: SizedBox(
+            width: 360,
+            child: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  DropdownButtonFormField<int>(
+                    initialValue: selectedDay,
+                    decoration: const InputDecoration(
+                      labelText: '星期',
+                      isDense: true,
+                    ),
+                    items: [
+                      for (var d = 1; d <= 7; d++)
+                        DropdownMenuItem(
+                          value: d,
+                          child: Text(weekdayNames[d - 1]),
+                        ),
+                    ],
+                    onChanged: (v) {
+                      if (v != null) setDialogState(() => selectedDay = v);
+                    },
+                  ),
+                  const SizedBox(height: 10),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: TextField(
+                          controller: startCtrl,
+                          keyboardType: TextInputType.number,
+                          decoration: const InputDecoration(
+                            labelText: '开始节次',
+                            isDense: true,
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: TextField(
+                          controller: durationCtrl,
+                          keyboardType: TextInputType.number,
+                          decoration: const InputDecoration(
+                            labelText: '持续节数',
+                            isDense: true,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 10),
+                  TextField(
+                    controller: weeksCtrl,
+                    decoration: const InputDecoration(
+                      labelText: '上课周次（如 1-16 或 1,3,5）',
+                      isDense: true,
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  TextField(
+                    controller: roomCtrl,
+                    decoration: const InputDecoration(
+                      labelText: '教室（选填）',
+                      isDense: true,
+                    ),
+                  ),
+                  if (errorText != null) ...[
+                    const SizedBox(height: 8),
+                    Text(
+                      errorText!,
+                      style: AppTypography.uiStyle(
+                        fontSize: 12,
+                        color: Theme.of(ctx).colorScheme.error,
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(ctx).pop(false),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              onPressed: () {
+                final start = int.tryParse(startCtrl.text.trim());
+                final duration = int.tryParse(durationCtrl.text.trim());
+                final weeks = _parseWeeksExpression(weeksCtrl.text);
+                if (start == null || start < 1 || start > 16) {
+                  setDialogState(() => errorText = '请填写有效的开始节次（1–16）');
+                  return;
+                }
+                if (duration == null || duration < 1 || start + duration - 1 > 16) {
+                  setDialogState(() => errorText = '请填写有效的持续节数');
+                  return;
+                }
+                if (weeks.isEmpty) {
+                  setDialogState(
+                    () => errorText = '请填写至少一个有效周次（1–$maxWeekCount，如 1-16 或 8）',
+                  );
+                  return;
+                }
+                Navigator.of(ctx).pop(true);
+              },
+              child: const Text('确认修正'),
+            ),
+          ],
+        ),
+      ),
+    );
+
+    final parsedStart = int.tryParse(startCtrl.text.trim()) ?? slot.startPeriod;
+    final parsedDuration =
+        int.tryParse(durationCtrl.text.trim()) ?? slot.duration;
+    final parsedWeeks = _parseWeeksExpression(weeksCtrl.text);
+    final parsedRoom = roomCtrl.text.trim();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      startCtrl.dispose();
+      durationCtrl.dispose();
+      roomCtrl.dispose();
+      weeksCtrl.dispose();
+    });
+
+    if (confirmed != true || !mounted || parsedWeeks.isEmpty) return;
+    slot.day = selectedDay;
+    slot.startPeriod = parsedStart;
+    slot.duration = parsedDuration;
+    slot.room = parsedRoom;
+    slot.activeWeeks = parsedWeeks;
+    slot.validationWarning = null;
+    slot.selected = true;
+    _notifyChanged();
   }
 
   String? _resolvePrimarySubjectId(AiActionPlan plan) {
@@ -561,34 +823,54 @@ class _AiPlanPreviewCardState extends State<AiPlanPreviewCard> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Wrap(
-            spacing: 6,
-            runSpacing: 4,
-            crossAxisAlignment: WrapCrossAlignment.center,
+          Row(
             children: [
-              Container(
-                width: 10,
-                height: 10,
-                decoration: BoxDecoration(
-                  color: intToColor(s.colorValue),
-                  shape: BoxShape.circle,
+              Expanded(
+                child: Wrap(
+                  spacing: 6,
+                  runSpacing: 4,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    Container(
+                      width: 10,
+                      height: 10,
+                      decoration: BoxDecoration(
+                        color: intToColor(s.colorValue),
+                        shape: BoxShape.circle,
+                      ),
+                    ),
+                    Text(
+                      s.name,
+                      style: AppTypography.uiStyle(
+                        fontSize: 13.5,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    _PlanTag(
+                      label: s.isNew ? '新建科目' : '复用已有 · 补充信息',
+                      color: s.isNew ? cs.primary : wsColors.done,
+                    ),
+                    if (s.sourceFile != null)
+                      _PlanTag(
+                        label: '来源: ${s.sourceFile}',
+                        color: cs.onSurfaceVariant,
+                      ),
+                    if (s.validationWarning != null)
+                      _PlanTag(
+                        label: '需修正：${s.validationWarning}',
+                        color: cs.error,
+                      ),
+                  ],
                 ),
               ),
-              Text(
-                s.name,
-                style: AppTypography.uiStyle(
-                  fontSize: 13.5,
-                  fontWeight: FontWeight.w600,
+              if (!_isLocked && s.validationWarning != null)
+                IconButton(
+                  tooltip: '修正课程名称',
+                  visualDensity: VisualDensity.compact,
+                  iconSize: 16,
+                  icon: const Icon(Icons.edit_outlined),
+                  onPressed: () => _editSubjectDialog(s),
                 ),
-              ),
-              _PlanTag(
-                label: s.isNew ? '新建科目' : '复用已有 · 补充信息',
-                color: s.isNew ? cs.primary : wsColors.done,
-              ),
-              if (s.sourceFile != null)
-                _PlanTag(label: '来源: ${s.sourceFile}', color: cs.onSurfaceVariant),
-              if (s.validationWarning != null)
-                _PlanTag(label: '需修正：${s.validationWarning}', color: cs.error),
             ],
           ),
           if (s.teacher.isNotEmpty || s.note.isNotEmpty) ...[
@@ -631,26 +913,40 @@ class _AiPlanPreviewCardState extends State<AiPlanPreviewCard> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Wrap(
-            spacing: 6,
-            runSpacing: 4,
-            crossAxisAlignment: WrapCrossAlignment.center,
+          Row(
             children: [
-              Text(
-                slot.subjectName,
-                style: AppTypography.uiStyle(
-                  fontSize: 13.5,
-                  fontWeight: FontWeight.w600,
+              Expanded(
+                child: Wrap(
+                  spacing: 6,
+                  runSpacing: 4,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    Text(
+                      slot.subjectName,
+                      style: AppTypography.uiStyle(
+                        fontSize: 13.5,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    _PlanTag(
+                      label: slot.isReschedule ? '调课变更' : '新增排课',
+                      color: slot.isReschedule ? wsColors.exam : cs.primary,
+                    ),
+                    if (slot.sourceFile != null)
+                      _PlanTag(
+                        label: '来源: ${slot.sourceFile}',
+                        color: cs.onSurfaceVariant,
+                      ),
+                  ],
                 ),
               ),
-              _PlanTag(
-                label: slot.isReschedule ? '调课变更' : '新增排课',
-                color: slot.isReschedule ? wsColors.exam : cs.primary,
-              ),
-              if (slot.sourceFile != null)
-                _PlanTag(
-                  label: '来源: ${slot.sourceFile}',
-                  color: cs.onSurfaceVariant,
+              if (!_isLocked)
+                IconButton(
+                  tooltip: '修改排课时间与周次',
+                  visualDensity: VisualDensity.compact,
+                  iconSize: 16,
+                  icon: const Icon(Icons.edit_outlined),
+                  onPressed: () => _editScheduleSlotDialog(slot),
                 ),
             ],
           ),
@@ -685,7 +981,7 @@ class _AiPlanPreviewCardState extends State<AiPlanPreviewCard> {
           if (slot.validationWarning != null) ...[
             const SizedBox(height: 4),
             Text(
-              '需修正：${slot.validationWarning}',
+              '需修正：${slot.validationWarning}（点击右上角编辑补全即可勾选）',
               style: AppTypography.uiStyle(fontSize: 11.5, color: cs.error),
             ),
           ],
@@ -841,6 +1137,11 @@ class _AiPlanPreviewCardState extends State<AiPlanPreviewCard> {
                     ),
                     _PlanTag(label: op.subjectName, color: cs.onSurfaceVariant),
                     if (note.isPinned) _PlanTag(label: '置顶', color: cs.primary),
+                    if (op.validationWarning != null)
+                      _PlanTag(
+                        label: '需修正：${op.validationWarning}',
+                        color: cs.error,
+                      ),
                   ],
                 ),
               ),
@@ -893,6 +1194,16 @@ class _AiPlanPreviewCardState extends State<AiPlanPreviewCard> {
               maxLines: 2,
               overflow: TextOverflow.ellipsis,
             ),
+          if (op.validationWarning != null) ...[
+            const SizedBox(height: 4),
+            Text(
+              '该篇速记内容不完整，确认写入时将自动跳过；其余勾选项不受影响',
+              style: AppTypography.uiStyle(
+                fontSize: 11,
+                color: cs.onSurfaceVariant,
+              ),
+            ),
+          ],
         ],
       ),
     );
@@ -960,6 +1271,16 @@ class _AiPlanPreviewCardState extends State<AiPlanPreviewCard> {
             maxLines: 2,
             overflow: TextOverflow.ellipsis,
           ),
+          if (op.validationWarning != null) ...[
+            const SizedBox(height: 4),
+            Text(
+              '该题校验未通过，确认写入时将自动跳过；其余勾选项不受影响',
+              style: AppTypography.uiStyle(
+                fontSize: 11,
+                color: cs.onSurfaceVariant,
+              ),
+            ),
+          ],
         ],
       ),
     );
@@ -1068,6 +1389,20 @@ class _AiPlanPreviewCardState extends State<AiPlanPreviewCard> {
         plan.selectedCount == 0 ||
         widget.onCommit == null;
 
+    final hasInvalidItems =
+        plan.subjects.any((e) => !e.isValid) ||
+        plan.scheduleSlots.any((e) => !e.isValid) ||
+        plan.taskEvents.any((e) => !e.isValid) ||
+        plan.courseNotes.any((e) => !e.isValid) ||
+        plan.quizQuestions.any((e) => !e.isValid);
+    final footerHint = plan.hasUnresolvedAmbiguity
+        ? '请先在上方确认模糊课程的归属科目'
+        : (plan.selectedCount == 0
+              ? (hasInvalidItems
+                    ? '待修正项需先点击编辑补全，或勾选其他有效条目后写入'
+                    : '请至少勾选 1 项后再确认写入')
+              : '预览确认后再落库，写入后支持一键撤销');
+
     return Wrap(
       spacing: 8,
       runSpacing: 8,
@@ -1075,7 +1410,7 @@ class _AiPlanPreviewCardState extends State<AiPlanPreviewCard> {
       crossAxisAlignment: WrapCrossAlignment.center,
       children: [
         Text(
-          '预览确认后再落库，写入后支持一键撤销',
+          footerHint,
           style: AppTypography.uiStyle(
             fontSize: 11.5,
             color: cs.onSurfaceVariant,

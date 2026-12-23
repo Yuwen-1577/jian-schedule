@@ -129,6 +129,7 @@ class DatabaseService {
 
   @visibleForTesting
   Future<void> onOpen(Database db) async {
+    await WorkspaceDatabaseSchema.ensurePerformanceIndexes(db);
     await WorkspaceDatabaseSchema.ensureUniqueConstraints(db);
     await WorkspaceDatabaseSchema.ensureAiChatTables(db);
   }
@@ -488,6 +489,30 @@ class DatabaseService {
     });
 
     return updatedTotal;
+  }
+
+  /// 轻量级统计所有同步表中的待推送本地脏记录总数（与 [collectDirtyChanges] 使用完全一致的过滤条件，
+  /// 仅在单次 SQL 中执行索引覆盖 `COUNT(*)`，避免反序列化全量行内容）。
+  Future<int> countDirtyChanges({String? ownerId}) async {
+    final db = await database;
+    final where = ownerId == null
+        ? 'sync_status = ?'
+        : 'sync_status = ? AND (owner_id = ? OR owner_id IS NULL)';
+    final subqueries = [
+      for (final table in WorkspaceDatabaseSchema.syncableTables)
+        '(SELECT COUNT(*) FROM $table WHERE $where)',
+    ];
+    final args = <Object?>[
+      for (var i = 0; i < WorkspaceDatabaseSchema.syncableTables.length; i++) ...[
+        SyncStatus.dirty.code,
+        if (ownerId != null) ownerId,
+      ],
+    ];
+    final rows = await db.rawQuery(
+      'SELECT ${subqueries.join(' + ')} AS total',
+      args,
+    );
+    return Sqflite.firstIntValue(rows) ?? 0;
   }
 
   /// 按外键父→子拓扑顺序收集所有待推送至服务器的本地脏记录（含软删除墓碑）。
@@ -1410,6 +1435,25 @@ class DatabaseService {
 
   // ============ 向下兼容投影接口（供现有课表网格 / 小部件 / 通知平滑过渡） ============
 
+  static const String _courseJoinSelect = '''
+      SELECT
+        sl.id AS id,
+        su.id AS subject_id,
+        su.name AS name,
+        sl.room AS room,
+        su.teacher AS teacher,
+        sl.day AS day,
+        sl.start_period AS startPeriod,
+        sl.duration AS duration,
+        sl.active_weeks AS activeWeeks,
+        su.color_value AS colorValue,
+        su.note AS note,
+        su.semester_id AS scheduleSetId,
+        sl.reminder_minutes_before AS reminderMinutesBefore
+      FROM schedule_slots sl
+      INNER JOIN subjects su ON su.id = sl.subject_id
+  ''';
+
   Future<List<ScheduleSet>> getScheduleSets() async {
     final semesters = await getSemesters();
     return semesters
@@ -1419,6 +1463,7 @@ class DatabaseService {
             name: s.name,
             semesterStart: s.semesterStart,
             sortOrder: s.sortOrder,
+            maxWeeks: s.maxWeeks,
           ),
         )
         .toList();
@@ -1432,6 +1477,7 @@ class DatabaseService {
       name: s.name,
       semesterStart: s.semesterStart,
       sortOrder: s.sortOrder,
+      maxWeeks: s.maxWeeks,
     );
   }
 
@@ -1443,6 +1489,7 @@ class DatabaseService {
       id: set.id,
       name: set.name,
       semesterStart: set.semesterStart,
+      maxWeeks: set.maxWeeks,
       sortOrder: set.sortOrder,
       sync: sync,
     );
@@ -1484,11 +1531,13 @@ class DatabaseService {
               id: set.id,
               name: set.name,
               semesterStart: set.semesterStart,
+              maxWeeks: set.maxWeeks,
               sortOrder: set.sortOrder,
             ))
         .copyWith(
           name: set.name,
           semesterStart: set.semesterStart,
+          maxWeeks: set.maxWeeks,
           sortOrder: set.sortOrder,
         );
     await upsertSemester(updated);
@@ -1496,97 +1545,52 @@ class DatabaseService {
 
   Future<void> deleteScheduleSet(String id) => softDeleteSemester(id);
 
-  Future<List<Course>> getCoursesBySet(String setId) async {
+  Future<List<Course>> _queryJoinedCourses({
+    required String whereClause,
+    List<Object?>? whereArgs,
+    String orderBy = 'ORDER BY sl.day ASC, sl.start_period ASC',
+    int? limit,
+  }) async {
     final db = await database;
-    final ownerId = await getCurrentOwnerId();
+    final limitSql = limit == null ? '' : ' LIMIT $limit';
     final rows = await db.rawQuery(
-      '''
-      SELECT
-        sl.id AS id,
-        su.id AS subject_id,
-        su.name AS name,
-        sl.room AS room,
-        su.teacher AS teacher,
-        sl.day AS day,
-        sl.start_period AS startPeriod,
-        sl.duration AS duration,
-        sl.active_weeks AS activeWeeks,
-        su.color_value AS colorValue,
-        su.note AS note,
-        su.semester_id AS scheduleSetId,
-        sl.reminder_minutes_before AS reminderMinutesBefore
-      FROM schedule_slots sl
-      INNER JOIN subjects su ON su.id = sl.subject_id
-      WHERE su.semester_id = ?
-        AND su.deleted_at IS NULL
-        AND sl.deleted_at IS NULL
-        ${_ownerFilterSql(ownerId, alias: 'su')}
-      ORDER BY sl.day ASC, sl.start_period ASC
-      ''',
-      [setId, if (ownerId != null) ownerId],
+      '$_courseJoinSelect WHERE $whereClause $orderBy$limitSql',
+      whereArgs,
     );
     return rows.map(Course.fromMap).toList();
+  }
+
+  Future<List<Course>> getCoursesBySet(String setId) async {
+    final ownerId = await getCurrentOwnerId();
+    return _queryJoinedCourses(
+      whereClause:
+          'su.semester_id = ? AND su.deleted_at IS NULL AND sl.deleted_at IS NULL'
+          '${_ownerFilterSql(ownerId, alias: 'su')}',
+      whereArgs: [setId, if (ownerId != null) ownerId],
+    );
   }
 
   Future<List<Course>> getCourses() async {
-    final db = await database;
     final ownerId = await getCurrentOwnerId();
-    final rows = await db.rawQuery(
-      '''
-      SELECT
-        sl.id AS id,
-        su.id AS subject_id,
-        su.name AS name,
-        sl.room AS room,
-        su.teacher AS teacher,
-        sl.day AS day,
-        sl.start_period AS startPeriod,
-        sl.duration AS duration,
-        sl.active_weeks AS activeWeeks,
-        su.color_value AS colorValue,
-        su.note AS note,
-        su.semester_id AS scheduleSetId,
-        sl.reminder_minutes_before AS reminderMinutesBefore
-      FROM schedule_slots sl
-      INNER JOIN subjects su ON su.id = sl.subject_id
-      WHERE su.deleted_at IS NULL
-        AND sl.deleted_at IS NULL
-        ${_ownerFilterSql(ownerId, alias: 'su')}
-      ORDER BY sl.day ASC, sl.start_period ASC
-      ''',
-      ownerId == null ? null : [ownerId],
+    return _queryJoinedCourses(
+      whereClause:
+          'su.deleted_at IS NULL AND sl.deleted_at IS NULL'
+          '${_ownerFilterSql(ownerId, alias: 'su')}',
+      whereArgs: ownerId == null ? null : [ownerId],
     );
-    return rows.map(Course.fromMap).toList();
   }
 
   Future<Course?> getCourse(String id) async {
-    final db = await database;
     final ownerId = await getCurrentOwnerId();
-    final rows = await db.rawQuery(
-      '''
-      SELECT
-        sl.id AS id,
-        su.id AS subject_id,
-        su.name AS name,
-        sl.room AS room,
-        su.teacher AS teacher,
-        sl.day AS day,
-        sl.start_period AS startPeriod,
-        sl.duration AS duration,
-        sl.active_weeks AS activeWeeks,
-        su.color_value AS colorValue,
-        su.note AS note,
-        su.semester_id AS scheduleSetId,
-        sl.reminder_minutes_before AS reminderMinutesBefore
-      FROM schedule_slots sl
-      INNER JOIN subjects su ON su.id = sl.subject_id
-      WHERE sl.id = ? AND su.deleted_at IS NULL AND sl.deleted_at IS NULL
-      ${_ownerFilterSql(ownerId, alias: 'su')}
-      LIMIT 1
-      ''',
-      [id, if (ownerId != null) ownerId],
+    final courses = await _queryJoinedCourses(
+      whereClause:
+          'sl.id = ? AND su.deleted_at IS NULL AND sl.deleted_at IS NULL'
+          '${_ownerFilterSql(ownerId, alias: 'su')}',
+      whereArgs: [id, if (ownerId != null) ownerId],
+      orderBy: '',
+      limit: 1,
     );
-    return rows.isEmpty ? null : Course.fromMap(rows.first);
+    return courses.isEmpty ? null : courses.first;
   }
 
   Future<void> insertCourse(Course course) async {
@@ -2304,6 +2308,40 @@ class DatabaseService {
     }
   }
 
+  /// 判断当前账号作用域内是否存在需要保护的真实用户数据
+  /// （任一有效课程、排课、DDL/考试、笔记、题库，或新建/自定义名称的学期）。
+  Future<bool> hasUserWorkspaceData() async {
+    final db = await database;
+    final ownerId = await getCurrentOwnerId();
+    final ownerSql = _ownerFilterSql(ownerId);
+    final ownerArgs = ownerId == null ? const <Object?>[] : <Object?>[ownerId];
+    final rows = await db.rawQuery(
+      '''
+      SELECT
+        (SELECT COUNT(*) FROM subjects WHERE deleted_at IS NULL$ownerSql) +
+        (SELECT COUNT(*) FROM schedule_slots WHERE deleted_at IS NULL$ownerSql) +
+        (SELECT COUNT(*) FROM task_events WHERE deleted_at IS NULL$ownerSql) +
+        (SELECT COUNT(*) FROM course_notes WHERE deleted_at IS NULL$ownerSql) +
+        (SELECT COUNT(*) FROM quiz_questions WHERE deleted_at IS NULL$ownerSql) +
+        (SELECT CASE WHEN COUNT(*) > 1 THEN 1 ELSE 0 END FROM semesters WHERE deleted_at IS NULL$ownerSql) +
+        (SELECT COUNT(*) FROM semesters WHERE deleted_at IS NULL AND (id != ? OR name != ?)$ownerSql)
+        AS total
+      ''',
+      [
+        ...ownerArgs,
+        ...ownerArgs,
+        ...ownerArgs,
+        ...ownerArgs,
+        ...ownerArgs,
+        ...ownerArgs,
+        defaultSetId,
+        '我的课表',
+        ...ownerArgs,
+      ],
+    );
+    return (Sqflite.firstIntValue(rows) ?? 0) > 0;
+  }
+
   /// 覆盖导入前自动将当前全量工作台数据落盘为安全恢复点（最多保留最近 [keepLatest] 份）。
   Future<String?> createAutoRestorePoint({
     Future<String> Function()? restorePointDirResolver,
@@ -2672,6 +2710,7 @@ class DatabaseService {
                       id: s.id,
                       name: s.name,
                       semesterStart: s.semesterStart,
+                      maxWeeks: s.maxWeeks,
                       sortOrder: s.sortOrder,
                       sync: sync,
                     ),
@@ -3223,223 +3262,163 @@ class DatabaseService {
     final skippedLabels = <String>[];
 
     await db.transaction((txn) async {
+      Future<void> revertCreatedRows({
+        required String table,
+        required List<String> ids,
+        String? labelColumn,
+        required String Function(Map<String, dynamic> row) buildSkipLabel,
+        Future<bool> Function(String id)? hasBlockingChildren,
+        Future<void> Function(String id)? deleteChildrenBeforeRow,
+      }) async {
+        for (final id in ids) {
+          final rows = await txn.query(
+            table,
+            columns: ['id', 'updated_at', if (labelColumn != null) labelColumn],
+            where: 'id = ? AND deleted_at IS NULL',
+            whereArgs: [id],
+            limit: 1,
+          );
+          if (rows.isEmpty) continue;
+          final blocked =
+              hasBlockingChildren != null && await hasBlockingChildren(id);
+          if (!matchesCommitVersion(rows.first) || blocked) {
+            skippedModifiedCount++;
+            skippedLabels.add(buildSkipLabel(rows.first));
+            continue;
+          }
+          if (deleteChildrenBeforeRow != null) {
+            await deleteChildrenBeforeRow(id);
+          }
+          await txn.update(
+            table,
+            dirtyDelete,
+            where: 'id = ?',
+            whereArgs: [id],
+          );
+          revertedCount++;
+        }
+      }
+
+      Future<void> restoreModifiedRows({
+        required String table,
+        required List<Map<String, dynamic>> previousRows,
+        String? labelColumn,
+        required String Function(Map<String, dynamic> row) buildSkipLabel,
+        required Map<String, Object?> Function(Map<String, dynamic> prev)
+        buildRestoreValues,
+      }) async {
+        for (final row in previousRows) {
+          final id = row['id'] as String?;
+          if (id == null || id.isEmpty) continue;
+          final currentRows = await txn.query(
+            table,
+            columns: ['id', 'updated_at', if (labelColumn != null) labelColumn],
+            where: 'id = ?',
+            whereArgs: [id],
+            limit: 1,
+          );
+          if (currentRows.isEmpty) continue;
+          if (!matchesCommitVersion(currentRows.first)) {
+            skippedModifiedCount++;
+            skippedLabels.add(buildSkipLabel(currentRows.first));
+            continue;
+          }
+          await txn.update(
+            table,
+            {
+              ...buildRestoreValues(row),
+              'updated_at': nowIso,
+              'sync_status': SyncStatus.dirty.code,
+            },
+            where: 'id = ?',
+            whereArgs: [id],
+          );
+          revertedCount++;
+        }
+      }
+
       // 子表 → 父表顺序软删除新建记录（仅删除未被事后编辑的记录）
-      for (final id in snapshot.createdQuestionIds) {
-        final rows = await txn.query(
-          'quiz_questions',
-          columns: ['id', 'updated_at'],
-          where: 'id = ? AND deleted_at IS NULL',
-          whereArgs: [id],
-          limit: 1,
-        );
-        if (rows.isEmpty) continue;
-        if (!matchesCommitVersion(rows.first)) {
-          skippedModifiedCount++;
-          skippedLabels.add('题目');
-          continue;
-        }
-        await txn.update(
-          'quiz_attempts',
-          dirtyDelete,
-          where: 'question_id = ? AND deleted_at IS NULL',
-          whereArgs: [id],
-        );
-        await txn.update(
-          'quiz_questions',
-          dirtyDelete,
-          where: 'id = ?',
-          whereArgs: [id],
-        );
-        revertedCount++;
-      }
+      await revertCreatedRows(
+        table: 'quiz_questions',
+        ids: snapshot.createdQuestionIds,
+        buildSkipLabel: (_) => '题目',
+        deleteChildrenBeforeRow: (id) async {
+          await txn.update(
+            'quiz_attempts',
+            dirtyDelete,
+            where: 'question_id = ? AND deleted_at IS NULL',
+            whereArgs: [id],
+          );
+        },
+      );
 
-      for (final id in snapshot.createdNoteIds) {
-        final rows = await txn.query(
-          'course_notes',
-          columns: ['id', 'title', 'updated_at'],
-          where: 'id = ? AND deleted_at IS NULL',
-          whereArgs: [id],
-          limit: 1,
-        );
-        if (rows.isEmpty) continue;
-        if (!matchesCommitVersion(rows.first)) {
-          skippedModifiedCount++;
-          skippedLabels.add('速记「${rows.first['title'] ?? ''}」');
-          continue;
-        }
-        await txn.update(
-          'course_notes',
-          dirtyDelete,
-          where: 'id = ?',
-          whereArgs: [id],
-        );
-        revertedCount++;
-      }
+      await revertCreatedRows(
+        table: 'course_notes',
+        ids: snapshot.createdNoteIds,
+        labelColumn: 'title',
+        buildSkipLabel: (row) => '速记「${row['title'] ?? ''}」',
+      );
 
-      for (final id in snapshot.createdTaskIds) {
-        final rows = await txn.query(
-          'task_events',
-          columns: ['id', 'title', 'updated_at'],
-          where: 'id = ? AND deleted_at IS NULL',
-          whereArgs: [id],
-          limit: 1,
-        );
-        if (rows.isEmpty) continue;
-        if (!matchesCommitVersion(rows.first)) {
-          skippedModifiedCount++;
-          skippedLabels.add('任务「${rows.first['title'] ?? ''}」');
-          continue;
-        }
-        await txn.update(
-          'task_events',
-          dirtyDelete,
-          where: 'id = ?',
-          whereArgs: [id],
-        );
-        revertedCount++;
-      }
+      await revertCreatedRows(
+        table: 'task_events',
+        ids: snapshot.createdTaskIds,
+        labelColumn: 'title',
+        buildSkipLabel: (row) => '任务「${row['title'] ?? ''}」',
+      );
 
-      for (final id in snapshot.createdSlotIds) {
-        final rows = await txn.query(
-          'schedule_slots',
-          columns: ['id', 'updated_at'],
-          where: 'id = ? AND deleted_at IS NULL',
-          whereArgs: [id],
-          limit: 1,
-        );
-        if (rows.isEmpty) continue;
-        if (!matchesCommitVersion(rows.first)) {
-          skippedModifiedCount++;
-          skippedLabels.add('排课槽位');
-          continue;
-        }
-        await txn.update(
-          'schedule_slots',
-          dirtyDelete,
-          where: 'id = ?',
-          whereArgs: [id],
-        );
-        revertedCount++;
-      }
+      await revertCreatedRows(
+        table: 'schedule_slots',
+        ids: snapshot.createdSlotIds,
+        buildSkipLabel: (_) => '排课槽位',
+      );
 
-      for (final id in snapshot.createdSubjectIds) {
-        final rows = await txn.query(
-          'subjects',
-          columns: ['id', 'name', 'updated_at'],
-          where: 'id = ? AND deleted_at IS NULL',
-          whereArgs: [id],
-          limit: 1,
-        );
-        if (rows.isEmpty) continue;
-        final hasRemainingChildren =
-            await _subjectHasActiveChildrenInTxn(txn, id);
-        if (!matchesCommitVersion(rows.first) || hasRemainingChildren) {
-          skippedModifiedCount++;
-          skippedLabels.add('课程「${rows.first['name'] ?? ''}」');
-          continue;
-        }
-        await txn.update(
-          'subjects',
-          dirtyDelete,
-          where: 'id = ?',
-          whereArgs: [id],
-        );
-        revertedCount++;
-      }
+      await revertCreatedRows(
+        table: 'subjects',
+        ids: snapshot.createdSubjectIds,
+        labelColumn: 'name',
+        buildSkipLabel: (row) => '课程「${row['name'] ?? ''}」',
+        hasBlockingChildren: (id) => _subjectHasActiveChildrenInTxn(txn, id),
+      );
 
       if (snapshot.createdSemesterId != null) {
-        final semId = snapshot.createdSemesterId!;
-        final rows = await txn.query(
-          'semesters',
-          columns: ['id', 'name', 'updated_at'],
-          where: 'id = ? AND deleted_at IS NULL',
-          whereArgs: [semId],
-          limit: 1,
-        );
-        if (rows.isNotEmpty) {
-          final hasRemainingSemChildren =
-              await _semesterHasActiveChildrenInTxn(txn, semId);
-          if (!matchesCommitVersion(rows.first) || hasRemainingSemChildren) {
-            skippedModifiedCount++;
-            skippedLabels.add('学期「${rows.first['name'] ?? ''}」');
-          } else {
+        await revertCreatedRows(
+          table: 'semesters',
+          ids: [snapshot.createdSemesterId!],
+          labelColumn: 'name',
+          buildSkipLabel: (row) => '学期「${row['name'] ?? ''}」',
+          hasBlockingChildren: (id) => _semesterHasActiveChildrenInTxn(txn, id),
+          deleteChildrenBeforeRow: (semId) async {
             await txn.update(
               'semester_time_slots',
               dirtyDelete,
               where: 'semester_id = ? AND deleted_at IS NULL',
               whereArgs: [semId],
             );
-            await txn.update(
-              'semesters',
-              dirtyDelete,
-              where: 'id = ?',
-              whereArgs: [semId],
-            );
-            revertedCount++;
-          }
-        }
+          },
+        );
       }
 
       // 原位局部还原被修改的旧科目与旧排课槽位（校验版本未被事后改动，绝不使用 REPLACE）
-      for (final row in snapshot.previousSubjectRows) {
-        final id = row['id'] as String?;
-        if (id == null || id.isEmpty) continue;
-        final currentRows = await txn.query(
-          'subjects',
-          columns: ['id', 'name', 'updated_at'],
-          where: 'id = ?',
-          whereArgs: [id],
-          limit: 1,
-        );
-        if (currentRows.isEmpty) continue;
-        if (!matchesCommitVersion(currentRows.first)) {
-          skippedModifiedCount++;
-          skippedLabels.add('课程「${currentRows.first['name'] ?? ''}」');
-          continue;
-        }
-        await txn.update(
-          'subjects',
-          {
-            'teacher': row['teacher'],
-            'note': row['note'],
-            'updated_at': nowIso,
-            'sync_status': SyncStatus.dirty.code,
-          },
-          where: 'id = ?',
-          whereArgs: [id],
-        );
-        revertedCount++;
-      }
+      await restoreModifiedRows(
+        table: 'subjects',
+        previousRows: snapshot.previousSubjectRows,
+        labelColumn: 'name',
+        buildSkipLabel: (row) => '课程「${row['name'] ?? ''}」',
+        buildRestoreValues: (prev) => {
+          'teacher': prev['teacher'],
+          'note': prev['note'],
+        },
+      );
 
-      for (final row in snapshot.previousSlotRows) {
-        final id = row['id'] as String?;
-        if (id == null || id.isEmpty) continue;
-        final currentRows = await txn.query(
-          'schedule_slots',
-          columns: ['id', 'updated_at'],
-          where: 'id = ?',
-          whereArgs: [id],
-          limit: 1,
-        );
-        if (currentRows.isEmpty) continue;
-        if (!matchesCommitVersion(currentRows.first)) {
-          skippedModifiedCount++;
-          skippedLabels.add('原排课槽位');
-          continue;
-        }
-        await txn.update(
-          'schedule_slots',
-          {
-            'active_weeks': row['active_weeks'],
-            'deleted_at': row['deleted_at'],
-            'updated_at': nowIso,
-            'sync_status': SyncStatus.dirty.code,
-          },
-          where: 'id = ?',
-          whereArgs: [id],
-        );
-        revertedCount++;
-      }
+      await restoreModifiedRows(
+        table: 'schedule_slots',
+        previousRows: snapshot.previousSlotRows,
+        buildSkipLabel: (_) => '原排课槽位',
+        buildRestoreValues: (prev) => {
+          'active_weeks': prev['active_weeks'],
+          'deleted_at': prev['deleted_at'],
+        },
+      );
     });
 
     return AiUndoResult(

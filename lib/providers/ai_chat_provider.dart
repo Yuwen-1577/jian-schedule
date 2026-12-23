@@ -40,6 +40,7 @@ class AiChatProvider extends ChangeNotifier {
 
   static const int maxAttachmentCacheEntries = 50;
   static const _uuid = Uuid();
+  static final RegExp _whitespaceRx = RegExp(r'\s+');
 
   final DatabaseService _db;
   final AiGateway? _gatewayOverride;
@@ -65,9 +66,8 @@ class AiChatProvider extends ChangeNotifier {
 
   // 草稿输入状态
   String _draftPrompt = '';
-  final List<AiAttachment> _draftAttachments = [];
+  List<AiAttachment> _draftAttachments = const [];
   AiWorkflowKind? _selectedWorkflow;
-  bool _generateQuizzes = true;
   int _quizCount = 6;
 
   // 活跃流式执行状态
@@ -98,6 +98,7 @@ class AiChatProvider extends ChangeNotifier {
 
   // 跨视图持久的会话级撤销快照映射（messageId -> AiUndoSnapshot），避免切屏/缩放丢失撤销
   final Map<String, AiUndoSnapshot> _sessionUndoByMessageId = {};
+  int _undoVersion = 0;
 
   void _safeNotify() {
     if (!_disposed) {
@@ -120,9 +121,10 @@ class AiChatProvider extends ChangeNotifier {
   bool get initialized => _initialized;
   bool get loadingConversations => _loadingConversations;
   bool get loadingMessages => _loadingMessages;
+  bool get hasGatewayOverride => _gatewayOverride != null;
+  int get undoVersion => _undoVersion;
 
-  List<AiChatConversation> get conversations =>
-      List<AiChatConversation>.unmodifiable(_conversations);
+  List<AiChatConversation> get conversations => _conversations;
 
   Map<AiChatTimeGroup, List<AiChatConversation>> get groupedConversations =>
       groupConversationsByTime(_conversations);
@@ -148,11 +150,13 @@ class AiChatProvider extends ChangeNotifier {
   void recordMessageUndo(String messageId, AiUndoSnapshot snapshot) {
     if (snapshot.isEmpty) return;
     _sessionUndoByMessageId[messageId] = snapshot;
+    _undoVersion++;
     _safeNotify();
   }
 
   void clearMessageUndo(String messageId) {
     if (_sessionUndoByMessageId.remove(messageId) != null) {
+      _undoVersion++;
       _safeNotify();
     }
   }
@@ -174,25 +178,20 @@ class AiChatProvider extends ChangeNotifier {
             a.summaryLabel == b.summaryLabel);
   }
 
-  List<AiChatMessage> get activeMessages =>
-      List<AiChatMessage>.unmodifiable(_activeMessages);
+  List<AiChatMessage> get activeMessages => _activeMessages;
 
-  List<AiChatCompaction> get activeCompactions =>
-      List<AiChatCompaction>.unmodifiable(_activeCompactions);
+  List<AiChatCompaction> get activeCompactions => _activeCompactions;
 
   String get draftPrompt => _draftPrompt;
-  List<AiAttachment> get draftAttachments =>
-      List<AiAttachment>.unmodifiable(_draftAttachments);
+  List<AiAttachment> get draftAttachments => _draftAttachments;
   AiWorkflowKind? get selectedWorkflow => _selectedWorkflow;
-  bool get generateQuizzes => _generateQuizzes;
   int get quizCount => _quizCount;
 
   bool get isStreaming => _isStreaming;
   String get streamingText => _streamingText;
   String get streamingReasoning => _streamingReasoning;
   String get stageStatus => _stageStatus;
-  List<AiToolProgressItem> get activeToolCalls =>
-      List<AiToolProgressItem>.unmodifiable(_activeToolCalls);
+  List<AiToolProgressItem> get activeToolCalls => _activeToolCalls;
   String? get activeStreamingConversationId => _activeStreamingConversationId;
 
   int get contextUsageTokens => _contextUsageTokens;
@@ -213,8 +212,9 @@ class AiChatProvider extends ChangeNotifier {
     await loadConversations();
     if (_activeConversationId != null && !_disposed) {
       try {
-        _activeCompactions =
-            await _db.listAiCompactions(_activeConversationId!);
+        _activeCompactions = List<AiChatCompaction>.unmodifiable(
+          await _db.listAiCompactions(_activeConversationId!),
+        );
         _recomputeContextUsageTokens();
         _safeNotify();
       } catch (e, st) {
@@ -232,14 +232,18 @@ class AiChatProvider extends ChangeNotifier {
           ? await _db.listAiConversations()
           : await _db.searchAiConversations(_searchQuery);
       if (_disposed) return;
-      _conversations = list;
-      _syncCachedActiveConversation(list);
+      _conversations = List<AiChatConversation>.unmodifiable(list);
+      _syncCachedActiveConversation(_conversations);
       _initialized = true;
       _recomputeContextUsageTokens();
     } catch (e, st) {
       debugPrint('AiChatProvider.loadConversations failed: $e\n$st');
       if (!_disposed) {
-        _errorMessage = '加载历史对话失败：$e';
+        _errorMessage = UnifiedAiGateway.sanitizeUserErrorMessage(
+          e,
+          fallback: '加载历史对话失败，请稍后重试',
+        );
+        _errorDetail = e.toString();
       }
     } finally {
       _loadingConversations = false;
@@ -276,39 +280,37 @@ class AiChatProvider extends ChangeNotifier {
 
   void addDraftAttachments(Iterable<AiAttachment> items) {
     final existingIds = _draftAttachments.map((e) => e.id).toSet();
+    final next = List<AiAttachment>.from(_draftAttachments);
     var changed = false;
     for (final item in items) {
       if (existingIds.add(item.id)) {
-        _draftAttachments.add(item);
+        next.add(item);
         changed = true;
       }
     }
-    if (changed) _safeNotify();
+    if (changed) {
+      _draftAttachments = List<AiAttachment>.unmodifiable(next);
+      _safeNotify();
+    }
   }
 
   void removeDraftAttachment(String attachmentId) {
-    final before = _draftAttachments.length;
-    _draftAttachments.removeWhere((a) => a.id == attachmentId);
-    if (_draftAttachments.length != before) {
+    final next = _draftAttachments.where((a) => a.id != attachmentId).toList();
+    if (next.length != _draftAttachments.length) {
+      _draftAttachments = List<AiAttachment>.unmodifiable(next);
       _safeNotify();
     }
   }
 
   void clearDraftAttachments() {
     if (_draftAttachments.isEmpty) return;
-    _draftAttachments.clear();
+    _draftAttachments = const [];
     _safeNotify();
   }
 
   void setSelectedWorkflow(AiWorkflowKind? workflow) {
     if (_selectedWorkflow == workflow) return;
     _selectedWorkflow = workflow;
-    _safeNotify();
-  }
-
-  void setGenerateQuizzes(bool value) {
-    if (_generateQuizzes == value) return;
-    _generateQuizzes = value;
     _safeNotify();
   }
 
@@ -321,8 +323,18 @@ class AiChatProvider extends ChangeNotifier {
 
   void clearDraft() {
     _draftPrompt = '';
-    _draftAttachments.clear();
+    _draftAttachments = const [];
     _safeNotify();
+  }
+
+  /// 在发送/授权前向 UI 报告 AI 服务尚未就绪的配置引导（不创建空会话、不触发外部请求）。
+  void reportConfigurationRequired(AiGatewayConfig config) {
+    _setError(
+      config.routeMode == AiRouteMode.serverManaged
+          ? '当前为「官方托管免费配额」模式，请先登录账号，或在「AI 与云同步设置」切至自备模型密钥'
+          : '请先在「设置 → AI 与云同步」填写 API 地址、API Key 与模型名称',
+      statusCode: 401,
+    );
   }
 
   void clearError() {
@@ -404,8 +416,12 @@ class AiChatProvider extends ChangeNotifier {
         _db.listAiCompactions(conversationId),
       ]);
       if (gen != _selectGeneration || _disposed) return;
-      _activeMessages = results[0] as List<AiChatMessage>;
-      _activeCompactions = results[1] as List<AiChatCompaction>;
+      _activeMessages = List<AiChatMessage>.unmodifiable(
+        results[0] as List<AiChatMessage>,
+      );
+      _activeCompactions = List<AiChatCompaction>.unmodifiable(
+        results[1] as List<AiChatCompaction>,
+      );
       await _refreshConversationsSilently();
       if (gen != _selectGeneration || _disposed) return;
       _recomputeContextUsageTokens();
@@ -503,7 +519,7 @@ class AiChatProvider extends ChangeNotifier {
       final liveIdx = next.indexWhere((m) => m.id == messageId);
       if (liveIdx != -1) {
         next[liveIdx] = updated;
-        _activeMessages = next;
+        _activeMessages = List<AiChatMessage>.unmodifiable(next);
         _recomputeContextUsageTokens();
         _safeNotify();
       }
@@ -549,7 +565,7 @@ class AiChatProvider extends ChangeNotifier {
       final liveIdx = next.indexWhere((m) => m.id == messageId);
       if (liveIdx != -1) {
         next[liveIdx] = updated;
-        _activeMessages = next;
+        _activeMessages = List<AiChatMessage>.unmodifiable(next);
         _recomputeContextUsageTokens();
         _safeNotify();
       }
@@ -620,7 +636,9 @@ class AiChatProvider extends ChangeNotifier {
         if (!await _db.aiConversationExists(convId)) return null;
 
         if (_activeConversationId == convId) {
-          _activeCompactions = await _db.listAiCompactions(convId);
+          _activeCompactions = List<AiChatCompaction>.unmodifiable(
+            await _db.listAiCompactions(convId),
+          );
         }
         await _refreshConversationsSilently();
         _recomputeContextUsageTokens();
@@ -629,7 +647,13 @@ class AiChatProvider extends ChangeNotifier {
         return null;
       } catch (e) {
         if (!token.isCancelled && !_disposed) {
-          _setError('上下文压缩失败：$e');
+          _setError(
+            UnifiedAiGateway.sanitizeUserErrorMessage(
+              e,
+              fallback: '上下文压缩失败，请稍后重试',
+            ),
+            detail: e.toString(),
+          );
         }
         return null;
       } finally {
@@ -681,7 +705,9 @@ class AiChatProvider extends ChangeNotifier {
         if (!await _db.aiConversationExists(conversationId)) return;
 
         if (_activeConversationId == conversationId) {
-          _activeCompactions = await _db.listAiCompactions(conversationId);
+          _activeCompactions = List<AiChatCompaction>.unmodifiable(
+            await _db.listAiCompactions(conversationId),
+          );
         }
         await _refreshConversationsSilently();
         _recomputeContextUsageTokens();
@@ -835,11 +861,14 @@ class AiChatProvider extends ChangeNotifier {
       }
 
       if (_activeConversationId == convId) {
-        _activeMessages = [..._activeMessages, persistedUserMsg];
+        _activeMessages = List<AiChatMessage>.unmodifiable([
+          ..._activeMessages,
+          persistedUserMsg,
+        ]);
       }
 
       if (promptOverride == null) _draftPrompt = '';
-      if (attachmentsOverride == null) _draftAttachments.clear();
+      if (attachmentsOverride == null) _draftAttachments = const [];
       await _refreshConversationsSilently();
       _recomputeContextUsageTokens();
       if (isStaleOrCancelled()) return null;
@@ -954,7 +983,9 @@ class AiChatProvider extends ChangeNotifier {
         await _db.archiveTurnTail(convId, userSeq: userMsg.seq);
         if (isStaleOrCancelled()) return null;
         if (_activeConversationId == convId) {
-          _activeMessages = await _db.listAiMessages(convId);
+          _activeMessages = List<AiChatMessage>.unmodifiable(
+            await _db.listAiMessages(convId),
+          );
         }
         executionUserMsg = userMsg;
       } else {
@@ -979,7 +1010,10 @@ class AiChatProvider extends ChangeNotifier {
           _cacheAttachments(executionUserMsg.id, resolvedAttachments);
         }
         if (_activeConversationId == convId) {
-          _activeMessages = [..._activeMessages, executionUserMsg];
+          _activeMessages = List<AiChatMessage>.unmodifiable([
+            ..._activeMessages,
+            executionUserMsg,
+          ]);
         }
       }
 
@@ -1134,7 +1168,7 @@ class AiChatProvider extends ChangeNotifier {
         },
         onToolCallsChanged: (items) {
           if (isStaleOrCancelled()) return;
-          _activeToolCalls = items;
+          _activeToolCalls = List<AiToolProgressItem>.unmodifiable(items);
           _safeNotify();
         },
         onDelta: (chunk) {
@@ -1155,7 +1189,7 @@ class AiChatProvider extends ChangeNotifier {
         onLedgerMessagesChanged: (updatedLedger) {
           if (isStaleOrCancelled()) return;
           if (_activeConversationId == conversationId) {
-            _activeMessages = updatedLedger;
+            _activeMessages = List<AiChatMessage>.unmodifiable(updatedLedger);
             _safeNotify();
           }
         },
@@ -1171,17 +1205,22 @@ class AiChatProvider extends ChangeNotifier {
 
       await _refreshConversationsSilently();
       if (_activeConversationId == conversationId) {
-        _activeMessages = await _db.listAiMessages(conversationId);
-        _activeCompactions = await _db.listAiCompactions(conversationId);
+        _activeMessages = List<AiChatMessage>.unmodifiable(
+          await _db.listAiMessages(conversationId),
+        );
+        _activeCompactions = List<AiChatCompaction>.unmodifiable(
+          await _db.listAiCompactions(conversationId),
+        );
       }
-      _recomputeContextUsageTokens();
+      final latestUsage = _recomputeContextUsageTokens();
       _safeNotify();
 
-      // 评估双水位迟滞自动压缩策略
+      // 评估双水位迟滞自动压缩策略（复用刚刚计算好的 ContextUsageSnapshot，避免重复扫描账本）
       _evaluateAndTriggerAutoCompaction(
         conversationId: conversationId,
         includeWorkspaceContext: includeWorkspaceContext,
         gateway: gateway,
+        precomputedUsage: latestUsage,
       );
 
       return runResult.finalMessage;
@@ -1197,7 +1236,10 @@ class AiChatProvider extends ChangeNotifier {
         conversationId: conversationId,
         runGen: runGen,
         sessionGen: sessionGen,
-        message: e.message,
+        message: UnifiedAiGateway.sanitizeUserErrorMessage(
+          e,
+          fallback: e.message,
+        ),
         statusCode: e.statusCode,
         technicalDetail: e.technicalDetail,
       );
@@ -1208,7 +1250,10 @@ class AiChatProvider extends ChangeNotifier {
         conversationId: conversationId,
         runGen: runGen,
         sessionGen: sessionGen,
-        message: '生成失败：$e',
+        message: UnifiedAiGateway.sanitizeUserErrorMessage(
+          e,
+          fallback: '生成失败，请稍后重试',
+        ),
         technicalDetail: e.toString(),
       );
       return null;
@@ -1219,6 +1264,7 @@ class AiChatProvider extends ChangeNotifier {
     required String conversationId,
     required bool includeWorkspaceContext,
     required AiGateway gateway,
+    ContextUsageSnapshot? precomputedUsage,
   }) {
     if (_disposed || _isCompacting) return;
     final conv = activeConversation;
@@ -1229,14 +1275,16 @@ class AiChatProvider extends ChangeNotifier {
     final tools = AgentToolRegistry.definitionsFor(
       includeWorkspaceContext: includeWorkspaceContext,
     );
-    final usage = ContextWindowBuilder.estimateUsage(
-      systemPrompt: AiAgentRunner.fixedSystemPrompt,
-      messages: _activeMessages,
-      conversation: conv,
-      latestCompaction: latestCompaction,
-      tools: tools,
-      contextWindowLimitOverride: _contextWindowLimit,
-    );
+    final usage =
+        precomputedUsage ??
+        ContextWindowBuilder.estimateUsage(
+          systemPrompt: AiAgentRunner.fixedSystemPrompt,
+          messages: _activeMessages,
+          conversation: conv,
+          latestCompaction: latestCompaction,
+          tools: tools,
+          contextWindowLimitOverride: _contextWindowLimit,
+        );
     final activeAfterCompact = [
       for (final m in _activeMessages)
         if (!m.isArchived && (cutoffSeq == 0 ? m.seq >= 0 : m.seq > cutoffSeq))
@@ -1297,7 +1345,10 @@ class AiChatProvider extends ChangeNotifier {
     if (_activeConversationId == conversationId &&
         runGen == _runGeneration &&
         sessionGen == _sessionGeneration) {
-      _activeMessages = [..._activeMessages, persisted];
+      _activeMessages = List<AiChatMessage>.unmodifiable([
+        ..._activeMessages,
+        persisted,
+      ]);
     }
     await _refreshConversationsSilently();
   }
@@ -1308,10 +1359,10 @@ class AiChatProvider extends ChangeNotifier {
     return prompt == '/compact' || prompt.startsWith('/compact ');
   }
 
-  void _recomputeContextUsageTokens() {
+  ContextUsageSnapshot? _recomputeContextUsageTokens() {
     if (_activeConversationId == null) {
       _contextUsageTokens = 0;
-      return;
+      return null;
     }
     final latestCompaction =
         _activeCompactions.isNotEmpty ? _activeCompactions.last : null;
@@ -1327,6 +1378,7 @@ class AiChatProvider extends ChangeNotifier {
       contextWindowLimitOverride: _contextWindowLimit,
     );
     _contextUsageTokens = usage.currentTokens;
+    return usage;
   }
 
   bool _hasAiConsent({
@@ -1349,12 +1401,7 @@ class AiChatProvider extends ChangeNotifier {
     if (settings != null) {
       final config = settings.buildAiGatewayConfig();
       if (!config.isReady) {
-        _setError(
-          config.routeMode == AiRouteMode.serverManaged
-              ? '当前为「官方托管免费配额」模式，请先登录账号，或在「AI 与云同步设置」切至自备 API Key'
-              : '请先在「设置 → AI 与云同步」填写 API 地址、API Key 与模型名称',
-          statusCode: 401,
-        );
+        reportConfigurationRequired(config);
         return null;
       }
       return UnifiedAiGateway(config: config);
@@ -1377,7 +1424,9 @@ class AiChatProvider extends ChangeNotifier {
         userSeq: userSeq,
       );
       if (archived > 0 && !_disposed && _activeConversationId == conversationId) {
-        _activeMessages = await _db.listAiMessages(conversationId);
+        _activeMessages = List<AiChatMessage>.unmodifiable(
+          await _db.listAiMessages(conversationId),
+        );
         _recomputeContextUsageTokens();
         _safeNotify();
       }
@@ -1429,8 +1478,8 @@ class AiChatProvider extends ChangeNotifier {
           ? await _db.listAiConversations()
           : await _db.searchAiConversations(_searchQuery);
       if (!_disposed) {
-        _conversations = list;
-        _syncCachedActiveConversation(list);
+        _conversations = List<AiChatConversation>.unmodifiable(list);
+        _syncCachedActiveConversation(_conversations);
         _initialized = true;
       }
     } catch (_) {}
@@ -1440,7 +1489,7 @@ class AiChatProvider extends ChangeNotifier {
     String prompt,
     List<AiAttachment> attachments,
   ) {
-    final singleLine = prompt.replaceAll(RegExp(r'\s+'), ' ').trim();
+    final singleLine = prompt.replaceAll(_whitespaceRx, ' ').trim();
     if (singleLine.isNotEmpty) {
       return singleLine.length > 26
           ? '${singleLine.substring(0, 26)}…'

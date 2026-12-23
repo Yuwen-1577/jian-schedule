@@ -919,32 +919,76 @@ export async function readResponseTextLimited(
   return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
 }
 
-interface QuotaReservation {
+export interface QuotaReservation {
   allowed: boolean;
   log_id: string | null;
   used_count: number;
   remaining_quota: number;
 }
 
-interface AdminClient {
+export interface AdminClient {
   rpc(
     name: string,
     args?: Record<string, unknown>,
-  ): PromiseLike<{ error: unknown }>;
+  ): PromiseLike<{ data?: unknown; error: unknown }>;
 }
 
-function firstQuotaRow(data: unknown): QuotaReservation | null {
+export interface HandleRequestDeps {
+  getEnv?: (key: string) => string | undefined;
+  envObject?: () => Record<string, string | undefined>;
+  getAuthUser?: (
+    authHeader: string,
+    supabaseUrl: string,
+    supabaseAnonKey: string,
+  ) => Promise<{ id: string } | null>;
+  createAdminClient?: (
+    supabaseUrl: string,
+    serviceRoleKey: string,
+  ) => AdminClient;
+  fetchFn?: typeof fetch;
+}
+
+export function firstQuotaRow(data: unknown): QuotaReservation | null {
   const row = Array.isArray(data) ? data[0] : data;
   if (!isRecord(row)) return null;
   if (typeof row.allowed !== "boolean") return null;
+  const rawLogId = typeof row.log_id === "string" ? row.log_id.trim() : "";
   return {
     allowed: row.allowed,
-    log_id: typeof row.log_id === "string" ? row.log_id : null,
+    log_id: rawLogId.length > 0 ? rawLogId : null,
     used_count: typeof row.used_count === "number" ? row.used_count : 0,
     remaining_quota: typeof row.remaining_quota === "number"
       ? row.remaining_quota
       : 0,
   };
+}
+
+export function buildQuotaDeniedResponse(
+  reservation: QuotaReservation,
+  dailyQuota: number,
+): Response | null {
+  if (reservation.allowed) return null;
+  const remainingQuota = Math.max(0, reservation.remaining_quota);
+  if (reservation.log_id !== null) {
+    return jsonResponse(
+      {
+        error: "重复的请求标识（requestId 已被使用或正在处理中），请重新发起请求",
+        code: "DUPLICATE_REQUEST_ID",
+        dailyQuota,
+        remainingQuota,
+      },
+      409,
+    );
+  }
+  return jsonResponse(
+    {
+      error: "今日官方免费 AI 额度已用完，明日 UTC 0 点自动重置",
+      code: "DAILY_QUOTA_EXCEEDED",
+      dailyQuota,
+      remainingQuota: 0,
+    },
+    429,
+  );
 }
 
 async function finalizeQuota(
@@ -1026,7 +1070,10 @@ export function pipeUpstreamSseStream(options: {
   });
 }
 
-export async function handleRequest(req: Request): Promise<Response> {
+export async function handleRequestWithDeps(
+  req: Request,
+  deps: HandleRequestDeps = {},
+): Promise<Response> {
   if (req.method === "OPTIONS") {
     return new Response("ok", { headers: corsHeaders });
   }
@@ -1038,13 +1085,40 @@ export async function handleRequest(req: Request): Promise<Response> {
     return jsonResponse({ error: "Method not allowed" }, 405);
   }
 
+  const getEnv = deps.getEnv ?? ((key: string) => Deno.env.get(key));
+  const envObject = deps.envObject ?? (() => Deno.env.toObject());
+  const getAuthUser = deps.getAuthUser ??
+    (async (
+      header: string,
+      sbUrl: string,
+      sbAnonKey: string,
+    ): Promise<{ id: string } | null> => {
+      const userClient = createClient(sbUrl, sbAnonKey, {
+        global: { headers: { Authorization: header } },
+        auth: { persistSession: false },
+      });
+      const {
+        data: { user },
+        error: authError,
+      } = await userClient.auth.getUser();
+      if (authError || !user) return null;
+      return { id: user.id };
+    });
+  const createAdminClient = deps.createAdminClient ??
+    ((sbUrl: string, key: string): AdminClient =>
+      createClient(sbUrl, key, {
+        auth: { persistSession: false },
+      }));
+  const fetchFn = deps.fetchFn ?? fetch;
+
+  let adminClient: AdminClient | null = null;
   let reservationLogId: string | null = null;
   let quotaFinalized = false;
 
   try {
-    const supabaseUrl = Deno.env.get("SUPABASE_URL") ?? "";
-    const supabaseAnonKey = Deno.env.get("SUPABASE_ANON_KEY") ?? "";
-    const serviceRoleKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? "";
+    const supabaseUrl = getEnv("SUPABASE_URL") ?? "";
+    const supabaseAnonKey = getEnv("SUPABASE_ANON_KEY") ?? "";
+    const serviceRoleKey = getEnv("SUPABASE_SERVICE_ROLE_KEY") ?? "";
 
     if (!supabaseUrl || !supabaseAnonKey || !serviceRoleKey) {
       throw new ProxyError("服务端 Supabase 环境变量未配置完整", 503);
@@ -1055,45 +1129,38 @@ export async function handleRequest(req: Request): Promise<Response> {
       throw new ProxyError("缺少登录凭证", 401);
     }
 
-    const userClient = createClient(supabaseUrl, supabaseAnonKey, {
-      global: { headers: { Authorization: authHeader } },
-      auth: { persistSession: false },
-    });
-    const {
-      data: { user },
-      error: authError,
-    } = await userClient.auth.getUser();
-    if (authError || !user) {
+    const user = await getAuthUser(authHeader, supabaseUrl, supabaseAnonKey);
+    if (!user) {
       throw new ProxyError("登录凭证无效或已过期", 401);
     }
 
     const rawBody = await readRequestBodyLimited(req);
     const body = validateProxyRequestBody(rawBody);
     const hasImage = body.images.length > 0;
-    const upstream = resolveUpstreamConfig(hasImage, Deno.env.toObject());
+    const upstream = resolveUpstreamConfig(hasImage, envObject());
 
     const parsedDailyQuota = Number.parseInt(
-      Deno.env.get("DAILY_AI_QUOTA") ?? "20",
+      getEnv("DAILY_AI_QUOTA") ?? "20",
       10,
     );
     const dailyQuota = Number.isFinite(parsedDailyQuota) && parsedDailyQuota > 0
       ? parsedDailyQuota
       : 20;
 
-    const adminClient = createClient(supabaseUrl, serviceRoleKey, {
-      auth: { persistSession: false },
-    });
+    const resolvedAdminClient = createAdminClient(supabaseUrl, serviceRoleKey);
+    adminClient = resolvedAdminClient;
 
-    const { data: quotaData, error: quotaError } = await adminClient.rpc(
-      "reserve_ai_quota",
-      {
-        p_owner_id: user.id,
-        p_kind: hasImage ? "vision" : "text",
-        p_model: upstream.model,
-        p_daily_limit: dailyQuota,
-        p_request_id: body.requestId,
-      },
-    );
+    const { data: quotaData, error: quotaError } = await resolvedAdminClient
+      .rpc(
+        "reserve_ai_quota",
+        {
+          p_owner_id: user.id,
+          p_kind: hasImage ? "vision" : "text",
+          p_model: upstream.model,
+          p_daily_limit: dailyQuota,
+          p_request_id: body.requestId,
+        },
+      );
     if (quotaError) {
       throw new ProxyError("AI 配额服务暂不可用", 503);
     }
@@ -1102,15 +1169,9 @@ export async function handleRequest(req: Request): Promise<Response> {
     if (!reservation) {
       throw new ProxyError("AI 配额服务返回异常", 503);
     }
-    if (!reservation.allowed) {
-      return jsonResponse(
-        {
-          error: "今日官方免费 AI 额度已用完，明日 UTC 0 点自动重置",
-          dailyQuota,
-          remainingQuota: 0,
-        },
-        429,
-      );
+    const deniedResponse = buildQuotaDeniedResponse(reservation, dailyQuota);
+    if (deniedResponse) {
+      return deniedResponse;
     }
     if (!reservation.log_id) {
       throw new ProxyError("AI 配额预占失败", 503);
@@ -1187,7 +1248,7 @@ export async function handleRequest(req: Request): Promise<Response> {
 
     const callUpstream = async (includeStreamOptions: boolean): Promise<Response> => {
       try {
-        return await fetch(upstream.url, {
+        return await fetchFn(upstream.url, {
           method: "POST",
           headers: {
             "Content-Type": "application/json",
@@ -1213,7 +1274,7 @@ export async function handleRequest(req: Request): Promise<Response> {
       if (/stream_options|include_usage/i.test(errPreview)) {
         upstreamResponse = await callUpstream(false);
       } else {
-        await finalizeQuota(adminClient, reservationLogId, "refunded");
+        await finalizeQuota(resolvedAdminClient, reservationLogId, "refunded");
         quotaFinalized = true;
         return jsonResponse({ error: "上游 AI 接口异常" }, 502);
       }
@@ -1233,7 +1294,8 @@ export async function handleRequest(req: Request): Promise<Response> {
       quotaFinalized = true;
       const streamBody = pipeUpstreamSseStream({
         upstreamBody: upstreamResponse.body,
-        onFinalize: (status) => finalizeQuota(adminClient, logIdForStream, status),
+        onFinalize: (status) =>
+          finalizeQuota(resolvedAdminClient, logIdForStream, status),
       });
       return new Response(streamBody, {
         status: 200,
@@ -1256,7 +1318,7 @@ export async function handleRequest(req: Request): Promise<Response> {
     }
 
     if (!upstreamResponse.ok) {
-      await finalizeQuota(adminClient, reservationLogId, "refunded");
+      await finalizeQuota(resolvedAdminClient, reservationLogId, "refunded");
       quotaFinalized = true;
       return jsonResponse(
         {
@@ -1276,7 +1338,7 @@ export async function handleRequest(req: Request): Promise<Response> {
     }
 
     const extracted = extractOpenAiResponse(upstreamJson);
-    await finalizeQuota(adminClient, reservationLogId, "succeeded");
+    await finalizeQuota(resolvedAdminClient, reservationLogId, "succeeded");
     quotaFinalized = true;
 
     return new Response(
@@ -1301,17 +1363,10 @@ export async function handleRequest(req: Request): Promise<Response> {
       },
     );
   } catch (error) {
-    if (reservationLogId && !quotaFinalized) {
+    if (reservationLogId && !quotaFinalized && adminClient) {
       try {
-        const supabaseUrl = Deno.env.get("SUPABASE_URL") ?? "";
-        const serviceRoleKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? "";
-        if (supabaseUrl && serviceRoleKey) {
-          const adminClient = createClient(supabaseUrl, serviceRoleKey, {
-            auth: { persistSession: false },
-          });
-          await finalizeQuota(adminClient, reservationLogId, "refunded");
-          quotaFinalized = true;
-        }
+        await finalizeQuota(adminClient, reservationLogId, "refunded");
+        quotaFinalized = true;
       } catch {
         // 退款失败时保留 reserved，仍计入当日用量，避免超发。
       }
@@ -1322,6 +1377,10 @@ export async function handleRequest(req: Request): Promise<Response> {
       error instanceof ProxyError ? error.status : 500,
     );
   }
+}
+
+export async function handleRequest(req: Request): Promise<Response> {
+  return handleRequestWithDeps(req);
 }
 
 if (import.meta.main) {

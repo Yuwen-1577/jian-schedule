@@ -43,6 +43,7 @@ class ScheduleProvider extends ChangeNotifier {
   int? get actualTeachingWeek => calculateCurrentTeachingWeek(_semesterStart);
   DateTime get selectedDate => _selectedDate;
   int get maxPeriod => _maxPeriod;
+  int get maxWeeks => activeSet?.maxWeeks ?? maxWeekCount;
   DateTime get semesterStart => _semesterStart;
   List<ScheduleSet> get scheduleSets => List.unmodifiable(_scheduleSets);
   String get activeSetId => _activeSetId;
@@ -272,7 +273,10 @@ class ScheduleProvider extends ChangeNotifier {
   }
 
   // 创建课表集
-  Future<ScheduleSet> createSet(String name) async {
+  Future<ScheduleSet> createSet(
+    String name, {
+    int maxWeeks = maxWeekCount,
+  }) async {
     final maxOrder = _scheduleSets.isEmpty
         ? 0
         : _scheduleSets.map((s) => s.sortOrder).reduce((a, b) => a > b ? a : b);
@@ -280,12 +284,31 @@ class ScheduleProvider extends ChangeNotifier {
       name: name,
       semesterStart: defaultSemesterStart,
       sortOrder: maxOrder + 1,
+      maxWeeks: maxWeeks,
     );
     await _db.insertScheduleSet(set);
     if (_disposed) return set;
     _scheduleSets.add(set);
     _safeNotify();
     return set;
+  }
+
+  /// 更新当前活跃学期的总教学周数（范围 1..maxWeekCount）并持久化到 SQLite。
+  Future<void> setMaxWeeks(int weeks) async {
+    final clamped = weeks.clamp(1, maxWeekCount).toInt();
+    final idx = _scheduleSets.indexWhere((s) => s.id == _activeSetId);
+    if (idx == -1) return;
+    final current = _scheduleSets[idx];
+    if (current.maxWeeks == clamped) return;
+    final updated = current.copyWith(maxWeeks: clamped);
+    await _db.updateScheduleSet(updated);
+    if (_disposed) return;
+    _scheduleSets[idx] = updated;
+    if (_viewedWeek > clamped) {
+      _viewedWeek = clamped;
+    }
+    _syncAll();
+    _safeNotify();
   }
 
   // 重命名课表集
@@ -484,19 +507,32 @@ class ScheduleProvider extends ChangeNotifier {
   }
 
   /// 清空现有数据并载入一套完整 2026 秋季学期演示工作台数据（含课表、DDL/考试、Markdown 笔记与多题型题库）。
-  Future<void> resetToDemoWorkspace() async {
+  ///
+  /// 若本地已有真实用户数据，重置前会自动生成一份本地安全恢复点快照（JSON v3.0），
+  /// 返回恢复点文件路径（无既有用户数据时返回 null）。
+  Future<String?> resetToDemoWorkspace({
+    Future<String> Function()? restorePointDirResolver,
+  }) async {
+    String? restorePointPath;
+    if (await _db.hasUserWorkspaceData()) {
+      restorePointPath = await _db.createAutoRestorePoint(
+        restorePointDirResolver: restorePointDirResolver,
+      );
+    }
+    if (_disposed) return restorePointPath;
     final targetId = await DemoWorkspaceSeeder.resetAndSeedShowcase(_db);
-    if (_disposed) return;
+    if (_disposed) return restorePointPath;
     _prefs ??= await SharedPreferences.getInstance();
-    if (_disposed) return;
+    if (_disposed) return restorePointPath;
     await _prefs?.setString('activeSetId', targetId);
     _activeSetId = targetId;
     await loadData();
-    if (_disposed) return;
+    if (_disposed) return restorePointPath;
     _selectedDate = _dateOnly(DateTime.now());
     _viewedWeek = calculateCurrentWeek(_semesterStart);
     _syncAll();
     _safeNotify();
+    return restorePointPath;
   }
 
   // 导入课程到当前课表集

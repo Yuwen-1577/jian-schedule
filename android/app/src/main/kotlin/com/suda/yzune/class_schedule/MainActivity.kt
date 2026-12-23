@@ -1,5 +1,6 @@
 package com.suda.yzune.class_schedule
 
+import android.content.ActivityNotFoundException
 import android.content.ContentResolver
 import android.content.Intent
 import android.graphics.Bitmap
@@ -13,6 +14,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.ParcelFileDescriptor
 import android.provider.OpenableColumns
+import android.provider.Settings
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
@@ -47,6 +49,7 @@ class MainActivity : FlutterActivity() {
     companion object {
         private const val TAG = "PlatformAi"
         private const val PLATFORM_AI_CHANNEL = "com.suda.yzune.class_schedule/platform_ai"
+        private const val SYSTEM_SETTINGS_CHANNEL = "com.suda.yzune.class_schedule/system_settings"
 
         // ---- AndroidKeyStore AES-256-GCM ----
         private const val KEY_ALIAS = "simple_schedule_ai_secret_v1"
@@ -138,6 +141,7 @@ class MainActivity : FlutterActivity() {
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private var platformAiChannel: MethodChannel? = null
+    private var systemSettingsChannel: MethodChannel? = null
 
     // ---- 以下分享状态只在主线程读写 ----
     /** 当前 Flutter 引擎代次；PDF/Keystore 的 Result 与 onSharedPayload 回调按代次判断是否过期。 */
@@ -194,6 +198,8 @@ class MainActivity : FlutterActivity() {
         pendingPayloads.clear()
         platformAiChannel?.setMethodCallHandler(null)
         platformAiChannel = null
+        systemSettingsChannel?.setMethodCallHandler(null)
+        systemSettingsChannel = null
         super.onDestroy()
     }
 
@@ -257,6 +263,70 @@ class MainActivity : FlutterActivity() {
 
                 else -> result.notImplemented()
             }
+        }
+
+        val settingsChannel = MethodChannel(
+            flutterEngine.dartExecutor.binaryMessenger,
+            SYSTEM_SETTINGS_CHANNEL,
+        )
+        systemSettingsChannel = settingsChannel
+        settingsChannel.setMethodCallHandler { call, result ->
+            when (call.method) {
+                "openNotificationSettings" -> result.success(openAppNotificationSettings())
+                "openExactAlarmSettings" -> result.success(openExactAlarmSettings())
+                else -> result.notImplemented()
+            }
+        }
+    }
+
+    // =====================================================================
+    // 系统设置跳转（通知权限 / Android 12+ 精确闹钟权限）
+    // =====================================================================
+
+    private fun openAppNotificationSettings(): Boolean {
+        if (destroyed || isFinishing) return false
+        val primary = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+                putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
+            }
+        } else {
+            Intent("android.settings.APP_NOTIFICATION_SETTINGS").apply {
+                putExtra("app_package", packageName)
+                putExtra("app_uid", applicationInfo.uid)
+            }
+        }
+        if (tryStartActivity(primary)) return true
+        val fallback = Intent(
+            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+            Uri.fromParts("package", packageName, null),
+        )
+        return tryStartActivity(fallback)
+    }
+
+    private fun openExactAlarmSettings(): Boolean {
+        if (destroyed || isFinishing) return false
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val withPackage = Intent(
+                Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM,
+                Uri.fromParts("package", packageName, null),
+            )
+            if (tryStartActivity(withPackage)) return true
+            val generic = Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM)
+            if (tryStartActivity(generic)) return true
+        }
+        return openAppNotificationSettings()
+    }
+
+    private fun tryStartActivity(intent: Intent): Boolean {
+        return try {
+            startActivity(intent)
+            true
+        } catch (_: ActivityNotFoundException) {
+            Log.w(TAG, "Unable to resolve settings intent: ${intent.action}")
+            false
+        } catch (_: SecurityException) {
+            Log.w(TAG, "SecurityException starting settings intent: ${intent.action}")
+            false
         }
     }
 
@@ -811,7 +881,6 @@ class MainActivity : FlutterActivity() {
     // =====================================================================
 
     private fun getOrCreateAesKey(): SecretKey? {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return null
         synchronized(keyLock) {
             return try {
                 val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
