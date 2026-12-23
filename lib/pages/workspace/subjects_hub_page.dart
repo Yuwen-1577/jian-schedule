@@ -40,6 +40,110 @@ class _SubjectsHubPageState extends State<SubjectsHubPage> {
     await CreateSubjectDialog.show(context);
   }
 
+  Widget _buildLoadErrorState(BuildContext context, WorkspaceProvider ws) {
+    final cs = Theme.of(context).colorScheme;
+    return Center(
+      child: Padding(
+        padding: const EdgeInsets.all(Gap.xl),
+        child: Semantics(
+          liveRegion: true,
+          container: true,
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 420),
+            child: Card(
+              child: Padding(
+                padding: const EdgeInsets.all(Gap.xl),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(Icons.error_outline, size: 36, color: cs.error),
+                    const SizedBox(height: Gap.sm),
+                    const Text(
+                      '加载课程数据失败',
+                      style: TextStyle(
+                        fontSize: 15.5,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    const SizedBox(height: Gap.xs),
+                    Text(
+                      ws.loadError!,
+                      textAlign: TextAlign.center,
+                      style: TextStyle(
+                        fontSize: 12.5,
+                        color: cs.onSurfaceVariant,
+                        height: 1.45,
+                      ),
+                    ),
+                    const SizedBox(height: Gap.md),
+                    FilledButton.tonalIcon(
+                      onPressed: ws.loading ? null : ws.refresh,
+                      icon: const Icon(Icons.refresh, size: 16),
+                      label: const Text('重试'),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildLoadErrorBanner(
+    BuildContext context,
+    WorkspaceProvider ws, {
+    EdgeInsetsGeometry margin = const EdgeInsets.fromLTRB(
+      Gap.lg,
+      Gap.sm,
+      Gap.lg,
+      0,
+    ),
+  }) {
+    final cs = Theme.of(context).colorScheme;
+    final wsColors = WorkspaceColors.of(context);
+    return Semantics(
+      liveRegion: true,
+      container: true,
+      child: Container(
+        margin: margin,
+        padding: const EdgeInsets.symmetric(
+          horizontal: Gap.md,
+          vertical: Gap.sm,
+        ),
+        decoration: BoxDecoration(
+          color: wsColors.urgentBg,
+          borderRadius: BorderRadius.circular(AppRadius.sm),
+          border: Border.all(
+            color: wsColors.urgent.withValues(alpha: 0.35),
+            width: 0.75,
+          ),
+        ),
+        child: Row(
+          children: [
+            Icon(Icons.error_outline, size: 18, color: wsColors.urgent),
+            const SizedBox(width: Gap.sm),
+            Expanded(
+              child: Text(
+                ws.loadError!,
+                style: TextStyle(fontSize: 12.5, color: cs.onSurface),
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+              ),
+            ),
+            const SizedBox(width: Gap.sm),
+            TextButton.icon(
+              onPressed: ws.loading ? null : ws.refresh,
+              icon: const Icon(Icons.refresh, size: 15),
+              label: const Text('重试'),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final ws = context.watch<WorkspaceProvider>();
@@ -89,35 +193,39 @@ class _SubjectsHubPageState extends State<SubjectsHubPage> {
               SizedBox(
                 width: 200,
                 height: 28,
-                child: TextField(
-                  controller: _searchController,
-                  textAlignVertical: TextAlignVertical.center,
-                  style: const TextStyle(fontSize: 12.5),
-                  onChanged: (v) =>
-                      setState(() => _query = v.trim().toLowerCase()),
-                  decoration: InputDecoration(
-                    isDense: true,
-                    hintText: '搜索课程或教师…',
-                    hintStyle: TextStyle(
-                      fontSize: 12,
-                      color: cs.onSurfaceVariant,
+                child: Semantics(
+                  label: '搜索课程或教师',
+                  child: TextField(
+                    controller: _searchController,
+                    textAlignVertical: TextAlignVertical.center,
+                    style: const TextStyle(fontSize: 12.5),
+                    onChanged: (v) =>
+                        setState(() => _query = v.trim().toLowerCase()),
+                    decoration: InputDecoration(
+                      isDense: true,
+                      hintText: '搜索课程或教师…',
+                      hintStyle: TextStyle(
+                        fontSize: 12,
+                        color: cs.onSurfaceVariant,
+                      ),
+                      prefixIcon: const Icon(Icons.search, size: 15),
+                      prefixIconConstraints: const BoxConstraints(
+                        minWidth: 30,
+                        maxHeight: 28,
+                      ),
+                      contentPadding: const EdgeInsets.symmetric(horizontal: 8),
+                      suffixIcon: _query.isNotEmpty
+                          ? IconButton(
+                              tooltip: '清空搜索',
+                              padding: EdgeInsets.zero,
+                              icon: const Icon(Icons.close, size: 14),
+                              onPressed: () {
+                                _searchController.clear();
+                                setState(() => _query = '');
+                              },
+                            )
+                          : null,
                     ),
-                    prefixIcon: const Icon(Icons.search, size: 15),
-                    prefixIconConstraints: const BoxConstraints(
-                      minWidth: 30,
-                      maxHeight: 28,
-                    ),
-                    contentPadding: const EdgeInsets.symmetric(horizontal: 8),
-                    suffixIcon: _query.isNotEmpty
-                        ? IconButton(
-                            padding: EdgeInsets.zero,
-                            icon: const Icon(Icons.close, size: 14),
-                            onPressed: () {
-                              _searchController.clear();
-                              setState(() => _query = '');
-                            },
-                          )
-                        : null,
                   ),
                 ),
               ),
@@ -139,8 +247,18 @@ class _SubjectsHubPageState extends State<SubjectsHubPage> {
               ),
             ],
           ),
+          if (ws.loadError != null && ws.subjects.isNotEmpty)
+            _buildLoadErrorBanner(
+              context,
+              ws,
+              margin: const EdgeInsets.fromLTRB(Gap.xl, Gap.md, Gap.xl, 0),
+            ),
           Expanded(
-            child: filtered.isEmpty
+            child: ws.loadError != null && ws.subjects.isEmpty
+                ? _buildLoadErrorState(context, ws)
+                : ws.loading && ws.subjects.isEmpty
+                ? const Center(child: CircularProgressIndicator())
+                : filtered.isEmpty
                 ? Center(
                     child: Text(
                       ws.subjects.isEmpty
@@ -226,29 +344,39 @@ class _SubjectsHubPageState extends State<SubjectsHubPage> {
               horizontal: Gap.lg,
               vertical: Gap.xs,
             ),
-            child: TextField(
-              controller: _searchController,
-              onChanged: (v) => setState(() => _query = v.trim().toLowerCase()),
-              decoration: InputDecoration(
-                isDense: true,
-                hintText: '搜索课程或教师…',
-                prefixIcon: const Icon(Icons.search, size: 19),
-                suffixIcon: _query.isNotEmpty
-                    ? IconButton(
-                        tooltip: '清空搜索',
-                        icon: const Icon(Icons.close, size: 18),
-                        onPressed: () {
-                          _searchController.clear();
-                          setState(() => _query = '');
-                        },
-                      )
-                    : null,
+            child: Semantics(
+              label: '搜索课程或教师',
+              child: TextField(
+                controller: _searchController,
+                onChanged: (v) =>
+                    setState(() => _query = v.trim().toLowerCase()),
+                decoration: InputDecoration(
+                  isDense: true,
+                  hintText: '搜索课程或教师…',
+                  prefixIcon: const Icon(Icons.search, size: 19),
+                  suffixIcon: _query.isNotEmpty
+                      ? IconButton(
+                          tooltip: '清空搜索',
+                          icon: const Icon(Icons.close, size: 18),
+                          onPressed: () {
+                            _searchController.clear();
+                            setState(() => _query = '');
+                          },
+                        )
+                      : null,
+                ),
               ),
             ),
           ),
+          if (ws.loadError != null && ws.subjects.isNotEmpty)
+            _buildLoadErrorBanner(context, ws),
           const SizedBox(height: Gap.xs),
           Expanded(
-            child: filtered.isEmpty
+            child: ws.loadError != null && ws.subjects.isEmpty
+                ? _buildLoadErrorState(context, ws)
+                : ws.loading && ws.subjects.isEmpty
+                ? const Center(child: CircularProgressIndicator())
+                : filtered.isEmpty
                 ? Center(
                     child: Padding(
                       padding: const EdgeInsets.all(Gap.xl),
@@ -335,8 +463,11 @@ class _SubjectSummaryCardState extends State<_SubjectSummaryCard> {
         ? cs.primary
         : (_hovered ? accent.withValues(alpha: 0.65) : ws.subtleBorder);
 
-    return SpringTapScale(
-      pressedScale: 0.985,
+    return Semantics(
+      button: true,
+      selected: widget.selected,
+      child: SpringTapScale(
+        pressedScale: 0.985,
       child: MouseRegion(
         onEnter: (_) => setState(() => _hovered = true),
         onExit: (_) => setState(() => _hovered = false),
@@ -524,6 +655,7 @@ class _SubjectSummaryCardState extends State<_SubjectSummaryCard> {
             ),
           ),
         ),
+      ),
       ),
       ),
       ),

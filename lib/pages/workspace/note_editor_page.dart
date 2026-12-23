@@ -268,8 +268,8 @@ class _NoteEditorPageState extends State<NoteEditorPage> {
   }
 
   /// 保存速记：
-  /// - 若 `closeAfterSave` 为 true（新建笔记或离开前保存），保存后关闭页面并返回笔记；
-  /// - 若为已有笔记点击「保存」，保存成功后平滑回到沉浸阅读视图，方便继续浏览。
+  /// - 若 `closeAfterSave` 为 true（离开前确认「保存并离开」），保存后关闭页面并返回笔记；
+  /// - 点击「保存」/ `Ctrl+S`（无论是新建还是编辑已有速记）均平滑切回沉浸阅读视图，避免打断创作节奏。
   Future<bool> _save({required bool closeAfterSave}) async {
     if (_saving) return false;
     final title = _titleController.text.trim();
@@ -284,6 +284,7 @@ class _NoteEditorPageState extends State<NoteEditorPage> {
       return false;
     }
 
+    final wasNew = !_isExistingNote;
     final note = _buildDraftNote();
     if (widget.onSave != null) {
       setState(() => _saving = true);
@@ -320,7 +321,7 @@ class _NoteEditorPageState extends State<NoteEditorPage> {
       _splitPreview = false;
       _mobilePreviewInEdit = false;
     });
-    AppToast.show(context, '已保存修改');
+    AppToast.show(context, wasNew ? '已保存速记' : '已保存修改');
     return true;
   }
 
@@ -788,47 +789,53 @@ class _NoteEditorPageState extends State<NoteEditorPage> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        TextField(
-          controller: _titleController,
-          onChanged: (_) => setState(() {}),
-          style: TextStyle(
-            fontSize: titleFontSize,
-            fontWeight: FontWeight.w700,
-            letterSpacing: -0.3,
-          ),
-          decoration: const InputDecoration(
-            hintText: '标题（例如：第 3 章重点 / 期末提纲）',
-            border: InputBorder.none,
-            enabledBorder: InputBorder.none,
-            focusedBorder: InputBorder.none,
-            filled: false,
-            contentPadding: EdgeInsets.zero,
+        Semantics(
+          label: '速记标题',
+          child: TextField(
+            controller: _titleController,
+            onChanged: (_) => setState(() {}),
+            style: TextStyle(
+              fontSize: titleFontSize,
+              fontWeight: FontWeight.w700,
+              letterSpacing: -0.3,
+            ),
+            decoration: const InputDecoration(
+              hintText: '标题（例如：第 3 章重点 / 期末提纲）',
+              border: InputBorder.none,
+              enabledBorder: InputBorder.none,
+              focusedBorder: InputBorder.none,
+              filled: false,
+              contentPadding: EdgeInsets.zero,
+            ),
           ),
         ),
         const SizedBox(height: 8),
         _buildMarkdownToolbar(context),
         const SizedBox(height: Gap.sm),
         Expanded(
-          child: TextField(
-            controller: _bodyController,
-            focusNode: _bodyFocus,
-            onChanged: (_) => setState(() {}),
-            maxLines: null,
-            expands: true,
-            textAlignVertical: TextAlignVertical.top,
-            style: TextStyle(fontSize: bodyFontSize, height: 1.72),
-            decoration: const InputDecoration(
-              hintText:
-                  '支持完整 Markdown 语法：\n'
-                  '# 一级标题 / ## 二级标题 / 表格 | A | B |\n'
-                  '- 要点列表 / 1. 有序列表 / - [ ] 待办\n'
-                  '> 引用重点 / **加粗** / *斜体* / `行内代码`\n'
-                  '点击上方「模板」可一键套用课堂速记、复习提纲或错题复盘…',
-              border: InputBorder.none,
-              enabledBorder: InputBorder.none,
-              focusedBorder: InputBorder.none,
-              filled: false,
-              contentPadding: EdgeInsets.zero,
+          child: Semantics(
+            label: '速记 Markdown 正文',
+            child: TextField(
+              controller: _bodyController,
+              focusNode: _bodyFocus,
+              onChanged: (_) => setState(() {}),
+              maxLines: null,
+              expands: true,
+              textAlignVertical: TextAlignVertical.top,
+              style: TextStyle(fontSize: bodyFontSize, height: 1.72),
+              decoration: const InputDecoration(
+                hintText:
+                    '支持完整 Markdown 语法：\n'
+                    '# 一级标题 / ## 二级标题 / 表格 | A | B |\n'
+                    '- 要点列表 / 1. 有序列表 / - [ ] 待办\n'
+                    '> 引用重点 / **加粗** / *斜体* / `行内代码`\n'
+                    '点击上方「模板」可一键套用课堂速记、复习提纲或错题复盘…',
+                border: InputBorder.none,
+                enabledBorder: InputBorder.none,
+                focusedBorder: InputBorder.none,
+                filled: false,
+                contentPadding: EdgeInsets.zero,
+              ),
             ),
           ),
         ),
@@ -854,15 +861,21 @@ class _NoteEditorPageState extends State<NoteEditorPage> {
           : (_isExistingNote ? '编辑速记' : '新建速记');
 
       return PopScope(
-        canPop: _allowPop || !_isDirty,
+        canPop: _allowPop || (!_isDirty && !(_isEditing && _isExistingNote)),
         onPopInvokedWithResult: (didPop, result) {
-          if (!didPop) _attemptClose();
+          if (!didPop) {
+            if (_isEditing && _isExistingNote) {
+              _cancelEditToReadMode();
+            } else {
+              _attemptClose();
+            }
+          }
         },
         child: CallbackShortcuts(
           bindings: {
             if (_isEditing)
               const SingleActivator(LogicalKeyboardKey.keyS, control: true):
-                  () => _save(closeAfterSave: !_isExistingNote),
+                  () => _save(closeAfterSave: false),
             if (!_isEditing)
               const SingleActivator(LogicalKeyboardKey.keyE, control: true):
                   _enterEditMode,
@@ -979,29 +992,32 @@ class _NoteEditorPageState extends State<NoteEditorPage> {
                         ),
                       ),
                     ] else ...[
-                      SizedBox(
-                        height: 28,
-                        child: OutlinedButton.icon(
-                          onPressed: () =>
-                              setState(() => _splitPreview = !_splitPreview),
-                          style: _splitPreview
-                              ? OutlinedButton.styleFrom(
-                                  backgroundColor: cs.primary.withValues(
-                                    alpha: 0.10,
-                                  ),
-                                  side: BorderSide(
-                                    color: cs.primary.withValues(alpha: 0.45),
-                                  ),
-                                  foregroundColor: cs.primary,
-                                )
-                              : null,
-                          icon: Icon(
-                            _splitPreview
-                                ? Icons.view_sidebar
-                                : Icons.view_sidebar_outlined,
-                            size: 14,
+                      Semantics(
+                        toggled: _splitPreview,
+                        child: SizedBox(
+                          height: 28,
+                          child: OutlinedButton.icon(
+                            onPressed: () =>
+                                setState(() => _splitPreview = !_splitPreview),
+                            style: _splitPreview
+                                ? OutlinedButton.styleFrom(
+                                    backgroundColor: cs.primary.withValues(
+                                      alpha: 0.10,
+                                    ),
+                                    side: BorderSide(
+                                      color: cs.primary.withValues(alpha: 0.45),
+                                    ),
+                                    foregroundColor: cs.primary,
+                                  )
+                                : null,
+                            icon: Icon(
+                              _splitPreview
+                                  ? Icons.view_sidebar
+                                  : Icons.view_sidebar_outlined,
+                              size: 14,
+                            ),
+                            label: Text(_splitPreview ? '关闭分栏' : '分栏预览'),
                           ),
-                          label: Text(_splitPreview ? '关闭分栏' : '分栏预览'),
                         ),
                       ),
                       const SizedBox(width: Gap.xs),
@@ -1044,7 +1060,7 @@ class _NoteEditorPageState extends State<NoteEditorPage> {
                         child: FilledButton(
                           onPressed: _saving
                               ? null
-                              : () => _save(closeAfterSave: !_isExistingNote),
+                              : () => _save(closeAfterSave: false),
                           child: Text(_saving ? '保存中…' : '保存 (Ctrl+S)'),
                         ),
                       ),
@@ -1150,16 +1166,28 @@ class _NoteEditorPageState extends State<NoteEditorPage> {
               : (_isExistingNote ? '编辑速记' : '新建速记'));
 
     return PopScope(
-      canPop: _allowPop || !_isDirty,
+      canPop: _allowPop || (!_isDirty && !(_isEditing && _isExistingNote)),
       onPopInvokedWithResult: (didPop, result) {
-        if (!didPop) _attemptClose();
+        if (!didPop) {
+          if (_isEditing && _isExistingNote) {
+            _cancelEditToReadMode();
+          } else {
+            _attemptClose();
+          }
+        }
       },
       child: Scaffold(
         appBar: AppBar(
           leading: IconButton(
-            icon: const Icon(Icons.arrow_back),
-            tooltip: '返回',
-            onPressed: _attemptClose,
+            icon: Icon(_isEditing ? Icons.close : Icons.arrow_back),
+            tooltip: !_isEditing
+                ? '返回'
+                : (_isExistingNote ? '取消编辑' : '放弃新建'),
+            onPressed: _saving
+                ? null
+                : (_isEditing && _isExistingNote
+                      ? _cancelEditToReadMode
+                      : _attemptClose),
           ),
           title: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
@@ -1225,7 +1253,7 @@ class _NoteEditorPageState extends State<NoteEditorPage> {
                 child: FilledButton(
                   onPressed: _saving
                       ? null
-                      : () => _save(closeAfterSave: !_isExistingNote),
+                      : () => _save(closeAfterSave: false),
                   child: Text(_saving ? '保存中…' : '保存'),
                 ),
               ),
@@ -1269,25 +1297,31 @@ class _ToolbarIconBtn extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
-    return Tooltip(
-      message: tooltip,
-      child: InkWell(
-        borderRadius: BorderRadius.circular(5),
-        onTap: onTap,
-        child: SizedBox(
-          width: 32,
-          height: 30,
-          child: Center(
-            child: icon != null
-                ? Icon(icon, size: 17, color: cs.onSurfaceVariant)
-                : Text(
-                    label ?? '',
-                    style: TextStyle(
-                      fontSize: 12,
-                      fontWeight: FontWeight.w700,
-                      color: cs.onSurfaceVariant,
-                    ),
-                  ),
+    return Semantics(
+      button: true,
+      label: tooltip,
+      child: ExcludeSemantics(
+        child: Tooltip(
+          message: tooltip,
+          child: InkWell(
+            borderRadius: BorderRadius.circular(5),
+            onTap: onTap,
+            child: SizedBox(
+              width: 32,
+              height: 30,
+              child: Center(
+                child: icon != null
+                    ? Icon(icon, size: 17, color: cs.onSurfaceVariant)
+                    : Text(
+                        label ?? '',
+                        style: TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w700,
+                          color: cs.onSurfaceVariant,
+                        ),
+                      ),
+              ),
+            ),
           ),
         ),
       ),

@@ -71,12 +71,29 @@ class TaskEventEditorSheet extends StatefulWidget {
 }
 
 class _TaskEventEditorSheetState extends State<TaskEventEditorSheet> {
+  static const _reminderPresets = <({int minutes, String label})>[
+    (minutes: 0, label: '不提醒'),
+    (minutes: 15, label: '提前 15 分钟'),
+    (minutes: 60, label: '提前 1 小时'),
+    (minutes: 180, label: '提前 3 小时'),
+    (minutes: 1440, label: '提前 1 天'),
+  ];
+
+  static String _formatReminderMinutes(int minutes) {
+    if (minutes <= 0) return '不提醒';
+    if (minutes % 1440 == 0) return '提前 ${minutes ~/ 1440} 天';
+    if (minutes % 60 == 0) return '提前 ${minutes ~/ 60} 小时';
+    return '提前 $minutes 分钟';
+  }
+
   late final TextEditingController _titleController;
   late final TextEditingController _locationController;
   late final TextEditingController _noteController;
 
   late TaskEventKind _kind;
   late DateTime _dueAt;
+  late int _reminderMinutesBefore;
+  int? _customReminderMinutes;
   String? _subjectId;
   String? _titleError;
   String? _saveError;
@@ -91,6 +108,11 @@ class _TaskEventEditorSheetState extends State<TaskEventEditorSheet> {
     _noteController = TextEditingController(text: existing?.note ?? '');
     _kind = existing?.kind ?? TaskEventKind.ddl;
     _subjectId = existing?.subjectId ?? widget.initialSubjectId;
+    _reminderMinutesBefore = existing?.reminderMinutesBefore ?? 60;
+    if (existing != null &&
+        !_reminderPresets.any((p) => p.minutes == _reminderMinutesBefore)) {
+      _customReminderMinutes = _reminderMinutesBefore;
+    }
 
     final now = DateTime.now();
     _dueAt = existing?.dueAt ??
@@ -141,6 +163,9 @@ class _TaskEventEditorSheetState extends State<TaskEventEditorSheet> {
       return;
     }
     final existing = widget.existing;
+    final location = _kind == TaskEventKind.exam
+        ? _locationController.text.trim()
+        : '';
     final event = existing != null
         ? existing.copyWith(
             subjectId: _subjectId,
@@ -148,8 +173,9 @@ class _TaskEventEditorSheetState extends State<TaskEventEditorSheet> {
             kind: _kind,
             title: title,
             dueAt: _dueAt,
-            location: _locationController.text.trim(),
+            location: location,
             note: _noteController.text.trim(),
+            reminderMinutesBefore: _reminderMinutesBefore,
           )
         : TaskEvent(
             semesterId: widget.semesterId,
@@ -157,8 +183,9 @@ class _TaskEventEditorSheetState extends State<TaskEventEditorSheet> {
             kind: _kind,
             title: title,
             dueAt: _dueAt,
-            location: _locationController.text.trim(),
+            location: location,
             note: _noteController.text.trim(),
+            reminderMinutesBefore: _reminderMinutesBefore,
           );
     if (widget.onSave != null) {
       setState(() {
@@ -218,7 +245,7 @@ class _TaskEventEditorSheetState extends State<TaskEventEditorSheet> {
               ),
               const Spacer(),
               IconButton(
-                onPressed: () => Navigator.of(context).pop(),
+                onPressed: _saving ? null : () => Navigator.of(context).pop(),
                 icon: const Icon(Icons.close, size: 20),
                 tooltip: '关闭',
               ),
@@ -262,52 +289,60 @@ class _TaskEventEditorSheetState extends State<TaskEventEditorSheet> {
           const SizedBox(height: Gap.md),
 
           // 截止时间 + 快捷胶囊
-          InkWell(
-            onTap: _pickDateTime,
-            borderRadius: BorderRadius.circular(AppRadius.sm),
-            child: Container(
-              padding: const EdgeInsets.symmetric(
-                horizontal: Gap.lg,
-                vertical: Gap.md,
-              ),
-              decoration: BoxDecoration(
-                color: ws.cardBg,
+          MergeSemantics(
+            child: Semantics(
+              button: true,
+              hint: '点击选择日期与时间',
+              child: InkWell(
+                onTap: _pickDateTime,
                 borderRadius: BorderRadius.circular(AppRadius.sm),
-                border: Border.all(color: ws.subtleBorder),
-              ),
-              child: Row(
-                children: [
-                  Icon(
-                    Icons.schedule_outlined,
-                    size: 18,
-                    color: _kind == TaskEventKind.exam ? ws.exam : cs.primary,
+                child: Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: Gap.lg,
+                    vertical: Gap.md,
                   ),
-                  const SizedBox(width: Gap.md),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          _kind == TaskEventKind.exam ? '考试时间' : '截止时间',
-                          style: TextStyle(
-                            fontSize: 12,
-                            color: cs.onSurfaceVariant,
-                          ),
-                        ),
-                        const SizedBox(height: 2),
-                        Text(
-                          dueLabel,
-                          style: const TextStyle(
-                            fontSize: 15,
-                            fontWeight: FontWeight.w500,
-                            fontFeatures: tabularFigureFeatures,
-                          ),
-                        ),
-                      ],
-                    ),
+                  decoration: BoxDecoration(
+                    color: ws.cardBg,
+                    borderRadius: BorderRadius.circular(AppRadius.sm),
+                    border: Border.all(color: ws.subtleBorder),
                   ),
-                  Icon(Icons.chevron_right, color: cs.onSurfaceVariant),
-                ],
+                  child: Row(
+                    children: [
+                      Icon(
+                        Icons.schedule_outlined,
+                        size: 18,
+                        color: _kind == TaskEventKind.exam
+                            ? ws.exam
+                            : cs.primary,
+                      ),
+                      const SizedBox(width: Gap.md),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              _kind == TaskEventKind.exam ? '考试时间' : '截止时间',
+                              style: TextStyle(
+                                fontSize: 12,
+                                color: cs.onSurfaceVariant,
+                              ),
+                            ),
+                            const SizedBox(height: 2),
+                            Text(
+                              dueLabel,
+                              style: const TextStyle(
+                                fontSize: 15,
+                                fontWeight: FontWeight.w500,
+                                fontFeatures: tabularFigureFeatures,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                      Icon(Icons.chevron_right, color: cs.onSurfaceVariant),
+                    ],
+                  ),
+                ),
               ),
             ),
           ),
@@ -332,6 +367,64 @@ class _TaskEventEditorSheetState extends State<TaskEventEditorSheet> {
                 label: const Text('下周'),
                 onPressed: () => _applyQuickOffset(7, hour: 9, minute: 0),
               ),
+            ],
+          ),
+
+          const SizedBox(height: Gap.md),
+          Row(
+            children: [
+              Icon(
+                _reminderMinutesBefore == 0
+                    ? Icons.notifications_off_outlined
+                    : Icons.notifications_active_outlined,
+                size: 16,
+                color: cs.onSurfaceVariant,
+              ),
+              const SizedBox(width: 6),
+              Text(
+                '提前提醒',
+                style: TextStyle(
+                  fontSize: 12.5,
+                  fontWeight: FontWeight.w600,
+                  color: cs.onSurfaceVariant,
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: Gap.xs),
+          Wrap(
+            spacing: Gap.sm,
+            runSpacing: Gap.xs,
+            children: [
+              for (final preset in _reminderPresets)
+                ChoiceChip(
+                  label: Text(preset.label),
+                  selected: _reminderMinutesBefore == preset.minutes,
+                  onSelected: _saving
+                      ? null
+                      : (selected) {
+                          if (selected) {
+                            setState(
+                              () => _reminderMinutesBefore = preset.minutes,
+                            );
+                          }
+                        },
+                ),
+              if (_customReminderMinutes != null)
+                ChoiceChip(
+                  label: Text(_formatReminderMinutes(_customReminderMinutes!)),
+                  selected: _reminderMinutesBefore == _customReminderMinutes,
+                  onSelected: _saving
+                      ? null
+                      : (selected) {
+                          if (selected) {
+                            setState(
+                              () => _reminderMinutesBefore =
+                                  _customReminderMinutes!,
+                            );
+                          }
+                        },
+                ),
             ],
           ),
 
@@ -379,9 +472,12 @@ class _TaskEventEditorSheetState extends State<TaskEventEditorSheet> {
           ),
           if (_saveError != null) ...[
             const SizedBox(height: Gap.md),
-            Text(
-              _saveError!,
-              style: TextStyle(fontSize: 12.5, color: cs.error),
+            Semantics(
+              liveRegion: true,
+              child: Text(
+                _saveError!,
+                style: TextStyle(fontSize: 12.5, color: cs.error),
+              ),
             ),
           ],
           const SizedBox(height: Gap.xl),

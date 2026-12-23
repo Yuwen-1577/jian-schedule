@@ -6,6 +6,7 @@ import '../../providers/schedule_provider.dart';
 import '../../providers/workspace_provider.dart';
 import '../../theme/app_theme.dart';
 import '../../theme/responsive.dart';
+import '../../utils/provider_extensions.dart';
 import '../../widgets/app_toast.dart';
 import '../../widgets/motion_widgets.dart';
 
@@ -73,10 +74,8 @@ class _AccountAuthDialogState extends State<AccountAuthDialog> {
   }
 
   Future<void> _submit() async {
-    CloudSyncProvider? cloud;
-    try {
-      cloud = context.read<CloudSyncProvider>();
-    } on ProviderNotFoundException {
+    final cloud = context.tryRead<CloudSyncProvider>();
+    if (cloud == null) {
       setState(() => _error = '当前环境未挂载云同步服务');
       return;
     }
@@ -148,10 +147,8 @@ class _AccountAuthDialogState extends State<AccountAuthDialog> {
   }
 
   Future<void> _sendPasswordReset() async {
-    CloudSyncProvider? cloud;
-    try {
-      cloud = context.read<CloudSyncProvider>();
-    } on ProviderNotFoundException {
+    final cloud = context.tryRead<CloudSyncProvider>();
+    if (cloud == null) {
       setState(() => _error = '当前环境未挂载云同步服务');
       return;
     }
@@ -198,12 +195,7 @@ class _AccountAuthDialogState extends State<AccountAuthDialog> {
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
     final ws = WorkspaceColors.of(context);
-    CloudSyncProvider? cloud;
-    try {
-      cloud = context.watch<CloudSyncProvider>();
-    } on ProviderNotFoundException {
-      cloud = null;
-    }
+    final cloud = context.tryWatch<CloudSyncProvider>();
     final configured = cloud?.isServerConfigured ?? false;
 
     return Container(
@@ -348,7 +340,7 @@ class _AccountAuthDialogState extends State<AccountAuthDialog> {
                 border: Border.all(color: ws.subtleBorder, width: 0.75),
               ),
               child: Text(
-                'Local-First 保护：登录后会自动合并本机所有离线课表、DDL、速记与题库到云端，退出登录不删除本机数据。',
+                '本地优先保护：登录后会自动合并本机所有离线课表、DDL、速记与题库到云端，退出登录不删除本机数据。',
                 style: TextStyle(
                   fontSize: 11.5,
                   color: cs.onSurfaceVariant,
@@ -464,12 +456,12 @@ class _AccountAuthDialogState extends State<AccountAuthDialog> {
           FilledButton(
             onPressed: _submitting ? null : _submit,
             child: _submitting
-                ? const SizedBox(
+                ? SizedBox(
                     width: 16,
                     height: 16,
                     child: CircularProgressIndicator(
                       strokeWidth: 2,
-                      color: Colors.white,
+                      color: cs.onPrimary,
                     ),
                   )
                 : Text(_isSignUp ? '注册并同步本机数据' : '登录并开始同步'),

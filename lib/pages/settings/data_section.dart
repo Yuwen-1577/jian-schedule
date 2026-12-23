@@ -9,10 +9,13 @@ import '../../providers/cloud_sync_provider.dart';
 import '../../providers/schedule_provider.dart';
 import '../../providers/workspace_provider.dart';
 import '../../services/ics_export_service.dart';
+import '../../services/ics_import_helper.dart';
 import '../../services/schedule_backup_file_service.dart';
 import '../../services/schedule_data_validator.dart';
 import '../../services/user_file_save_service.dart';
 import '../../services/wakeup_bin_import_helper.dart';
+import '../../theme/app_theme.dart';
+import '../../utils/provider_extensions.dart';
 import '../../widgets/app_toast.dart';
 import '../../widgets/restore_points_dialog.dart';
 import '../ai/ai_chat_page.dart';
@@ -85,8 +88,8 @@ class DataSection extends StatelessWidget {
 
       if (!context.mounted) return;
 
-      final workspace = _tryReadWorkspace(context);
-      final cloud = _tryReadCloud(context);
+      final workspace = context.tryRead<WorkspaceProvider>();
+      final cloud = context.tryRead<CloudSyncProvider>();
       final importResult = await provider.importJson(jsonStr);
       await workspace?.refresh();
       await cloud?.refreshPendingDirtyCount();
@@ -106,22 +109,6 @@ class DataSection extends StatelessWidget {
     } catch (e) {
       if (!context.mounted) return;
       _showError(context, '导入失败: $e');
-    }
-  }
-
-  WorkspaceProvider? _tryReadWorkspace(BuildContext context) {
-    try {
-      return context.read<WorkspaceProvider>();
-    } on ProviderNotFoundException {
-      return null;
-    }
-  }
-
-  CloudSyncProvider? _tryReadCloud(BuildContext context) {
-    try {
-      return context.read<CloudSyncProvider>();
-    } on ProviderNotFoundException {
-      return null;
     }
   }
 
@@ -168,7 +155,7 @@ class DataSection extends StatelessWidget {
                         child: Text(
                           '... 等共 ${v3.subjects.length} 门',
                           style: TextStyle(
-                            color: Colors.grey[600],
+                            color: Theme.of(ctx).colorScheme.onSurfaceVariant,
                             fontSize: 12,
                           ),
                         ),
@@ -178,16 +165,16 @@ class DataSection extends StatelessWidget {
                   Container(
                     padding: const EdgeInsets.all(8),
                     decoration: BoxDecoration(
-                      color: Colors.orange.withValues(alpha: 0.1),
+                      color: WorkspaceColors.of(ctx).examBg,
                       borderRadius: BorderRadius.circular(8),
                     ),
                     child: Row(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        const Icon(
+                        Icon(
                           Icons.shield_outlined,
                           size: 16,
-                          color: Colors.orange,
+                          color: WorkspaceColors.of(ctx).exam,
                         ),
                         const SizedBox(width: 8),
                         Expanded(
@@ -195,7 +182,7 @@ class DataSection extends StatelessWidget {
                             '导入将替换当前全部工作台数据；执行前会自动保存一份当前数据的本地安全恢复点。',
                             style: TextStyle(
                               fontSize: 12,
-                              color: Colors.orange[800],
+                              color: WorkspaceColors.of(ctx).exam,
                             ),
                           ),
                         ),
@@ -257,7 +244,10 @@ class DataSection extends StatelessWidget {
                       padding: const EdgeInsets.only(left: 8, top: 2),
                       child: Text(
                         '... 等共 ${legacy.courses.length} 条',
-                        style: TextStyle(color: Colors.grey[600], fontSize: 12),
+                        style: TextStyle(
+                          color: Theme.of(ctx).colorScheme.onSurfaceVariant,
+                          fontSize: 12,
+                        ),
                       ),
                     ),
                 ],
@@ -265,16 +255,16 @@ class DataSection extends StatelessWidget {
                 Container(
                   padding: const EdgeInsets.all(8),
                   decoration: BoxDecoration(
-                    color: Colors.red.withValues(alpha: 0.1),
+                    color: WorkspaceColors.of(ctx).urgentBg,
                     borderRadius: BorderRadius.circular(8),
                   ),
                   child: Row(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      const Icon(
+                      Icon(
                         Icons.warning_amber,
                         size: 16,
-                        color: Colors.red,
+                        color: WorkspaceColors.of(ctx).urgent,
                       ),
                       const SizedBox(width: 8),
                       Expanded(
@@ -282,7 +272,7 @@ class DataSection extends StatelessWidget {
                           '该旧版备份不包含 DDL、课程笔记与刷题题库，继续覆盖将清空这些学习数据（执行前会自动创建当前数据的 v3 安全恢复点）。',
                           style: TextStyle(
                             fontSize: 12,
-                            color: Colors.red[800],
+                            color: WorkspaceColors.of(ctx).urgent,
                           ),
                         ),
                       ),
@@ -299,7 +289,9 @@ class DataSection extends StatelessWidget {
             ),
             TextButton(
               onPressed: () => Navigator.pop(ctx, true),
-              style: TextButton.styleFrom(foregroundColor: Colors.red),
+              style: TextButton.styleFrom(
+                foregroundColor: Theme.of(ctx).colorScheme.error,
+              ),
               child: const Text('确认覆盖导入'),
             ),
           ],
@@ -331,7 +323,9 @@ class DataSection extends StatelessWidget {
           ),
           TextButton(
             onPressed: () => Navigator.pop(ctx, true),
-            style: TextButton.styleFrom(foregroundColor: Colors.red),
+            style: TextButton.styleFrom(
+              foregroundColor: Theme.of(ctx).colorScheme.error,
+            ),
             child: const Text('清除'),
           ),
         ],
@@ -374,13 +368,27 @@ class DataSection extends StatelessWidget {
                 leading: const Icon(Icons.event_available_outlined),
                 title: const Text('导出系统日历 (.ics)'),
                 subtitle: const Text(
-                  '导出为标准 .ics 文件，可供 Apple / Google / Outlook 日历导入',
+                  '导出为标准日历格式文件，可供 Apple / Google / Outlook 日历导入',
                 ),
                 trailing: const Icon(Icons.chevron_right),
                 onTap: () => IcsExportService.exportInteractive(
                   context,
                   schedule: provider,
-                  workspace: _tryReadWorkspace(context),
+                  workspace: context.tryRead<WorkspaceProvider>(),
+                ),
+              ),
+              const Divider(height: 1),
+              ListTile(
+                leading: const Icon(Icons.event_note_outlined),
+                title: const Text('导入系统日历 (.ics)'),
+                subtitle: const Text(
+                  '离线解析标准日历文件，追加导入课程排课与 DDL / 考试到当前学期',
+                ),
+                trailing: const Icon(Icons.chevron_right),
+                onTap: () => IcsImportHelper.importFromIcs(
+                  context,
+                  provider,
+                  workspaceProvider: context.tryRead<WorkspaceProvider>(),
                 ),
               ),
               const Divider(height: 1),
@@ -417,13 +425,9 @@ class DataSection extends StatelessWidget {
                 subtitle: const Text('在 AI 助手中上传教务导出文件或截图，自动识别并确认写入'),
                 trailing: const Icon(Icons.chevron_right),
                 onTap: () {
-                  try {
-                    context.read<AiChatProvider>().setDraftPrompt(
-                          '请帮我解析我上传的课表文件（.xlsx / .pdf / 截图），提取全部排课并生成确认草案。',
-                        );
-                  } on ProviderNotFoundException {
-                    // Ignore when DataSection is rendered standalone in tests.
-                  }
+                  context.tryRead<AiChatProvider>()?.setDraftPrompt(
+                    '请帮我解析我上传的课表文件（.xlsx / .pdf / 截图），提取全部排课并生成确认草案。',
+                  );
                   Navigator.of(context).push(
                     MaterialPageRoute(builder: (_) => const AiChatPage()),
                   );
@@ -440,7 +444,10 @@ class DataSection extends StatelessWidget {
                     context: context,
                     builder: (ctx) => AlertDialog(
                       title: const Text('替换为全量演示数据？'),
-                      content: const Text('将清空当前所有本地课表与记录，并生成一套完整体验数据。'),
+                      content: const Text(
+                        '将清空当前所有本地课表与记录，并生成一套完整体验数据。'
+                        '执行前若检测到现有学习数据，将自动保存一份本地安全恢复点以便随时回滚。',
+                      ),
                       actions: [
                         TextButton(
                           onPressed: () => Navigator.pop(ctx, false),
@@ -454,7 +461,19 @@ class DataSection extends StatelessWidget {
                     ),
                   );
                   if (ok != true || !context.mounted) return;
-                  await provider.resetToDemoWorkspace();
+                  final workspace = context.tryRead<WorkspaceProvider>();
+                  final cloud = context.tryRead<CloudSyncProvider>();
+                  final restorePointPath =
+                      await provider.resetToDemoWorkspace();
+                  await workspace?.refresh();
+                  await cloud?.refreshPendingDirtyCount();
+                  if (!context.mounted) return;
+                  AppToast.show(
+                    context,
+                    restorePointPath != null
+                        ? '已载入 2026 秋季全量体验数据（已自动保存原数据本地安全恢复点）'
+                        : '已载入 2026 秋季全量体验数据',
+                  );
                 },
               ),
               const Divider(height: 1),

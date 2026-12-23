@@ -22,6 +22,7 @@ class AiQuizGenerateSheet extends StatefulWidget {
     required this.notes,
     this.initialNoteId,
     this.initialMarkdown,
+    @visibleForTesting this.initialPreviewQuestions,
   });
 
   final String subjectId;
@@ -29,6 +30,7 @@ class AiQuizGenerateSheet extends StatefulWidget {
   final List<CourseNote> notes;
   final String? initialNoteId;
   final String? initialMarkdown;
+  final List<QuizQuestion>? initialPreviewQuestions;
 
   static Future<int?> show(
     BuildContext context, {
@@ -95,14 +97,27 @@ class _AiQuizGenerateSheetState extends State<AiQuizGenerateSheet> {
 
   bool _generating = false;
   bool _importing = false;
+  bool _allowPop = false;
+  bool _confirmingDiscard = false;
   AiCancelToken? _activeCancelToken;
   String? _error;
   List<QuizQuestion>? _generated;
   final Set<String> _checkedIds = {};
 
+  bool get _hasUnimportedPreview =>
+      _generated != null && _generated!.isNotEmpty;
+
+  bool get _hasUnsavedWork =>
+      _generating || _importing || _hasUnimportedPreview;
+
   @override
   void initState() {
     super.initState();
+    if (widget.initialPreviewQuestions != null &&
+        widget.initialPreviewQuestions!.isNotEmpty) {
+      _generated = List<QuizQuestion>.from(widget.initialPreviewQuestions!);
+      _checkedIds.addAll(_generated!.map((q) => q.id));
+    }
     if (widget.initialMarkdown != null &&
         widget.initialMarkdown!.trim().isNotEmpty) {
       _materialCtrl.text = widget.initialMarkdown!.trim();
@@ -240,6 +255,7 @@ class _AiQuizGenerateSheetState extends State<AiQuizGenerateSheet> {
         selected,
       );
       if (!mounted) return;
+      _allowPop = true;
       nav.pop(selected.length);
       if (rootContext.mounted) {
         AppToast.show(
@@ -257,6 +273,83 @@ class _AiQuizGenerateSheetState extends State<AiQuizGenerateSheet> {
     }
   }
 
+  Future<void> _confirmClose() async {
+    if (_importing || _confirmingDiscard) return;
+    if (!_generating && !_hasUnimportedPreview) {
+      setState(() => _allowPop = true);
+      Navigator.of(context).pop();
+      return;
+    }
+
+    _confirmingDiscard = true;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text(
+          _generating ? '中止正在进行的 AI 出题？' : '放弃尚未导入的 AI 题目？',
+        ),
+        content: Text(
+          _generating
+              ? 'AI 正在生成题目，现在关闭将中止请求并可能消耗本次配额。'
+              : '当前有 ${_generated!.length} 道尚未导入的 AI 题目，关闭后将丢失本次生成结果。',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: Text(_generating ? '继续等待' : '继续审阅'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: Text(_generating ? '中止并关闭' : '放弃并关闭'),
+          ),
+        ],
+      ),
+    );
+    _confirmingDiscard = false;
+    if (confirmed == true && mounted) {
+      _activeCancelToken?.cancel();
+      setState(() => _allowPop = true);
+      Navigator.of(context).pop();
+    }
+  }
+
+  Future<void> _confirmReconfigure() async {
+    if (_importing || _confirmingDiscard) return;
+    if (!_hasUnimportedPreview) {
+      setState(() => _generated = null);
+      return;
+    }
+
+    _confirmingDiscard = true;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('放弃尚未导入的 AI 题目？'),
+        content: Text(
+          '当前有 ${_generated!.length} 道尚未导入的 AI 题目，重新配置将清空本次生成结果。',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('继续审阅'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('放弃并重新配置'),
+          ),
+        ],
+      ),
+    );
+    _confirmingDiscard = false;
+    if (confirmed == true && mounted) {
+      setState(() {
+        _generated = null;
+        _checkedIds.clear();
+        _error = null;
+      });
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
@@ -264,135 +357,141 @@ class _AiQuizGenerateSheetState extends State<AiQuizGenerateSheet> {
     final settings = context.watch<SettingsProvider>();
     final inPreview = _generated != null;
 
-    return Container(
-      color: ws.cardBg,
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          // 顶部标题栏
-          Padding(
-            padding: const EdgeInsets.fromLTRB(Gap.lg, Gap.md, Gap.sm, Gap.sm),
-            child: Row(
-              children: [
-                Icon(Icons.auto_awesome, size: 18, color: cs.primary),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        inPreview
-                            ? '审阅 AI 生成题目 (${_checkedIds.length}/${_generated!.length})'
-                            : 'AI 提纲一键出题',
-                        style: const TextStyle(
-                          fontSize: 15.5,
-                          fontWeight: FontWeight.w700,
+    return PopScope(
+      canPop: _allowPop || !_hasUnsavedWork,
+      onPopInvokedWithResult: (didPop, result) {
+        if (!didPop) _confirmClose();
+      },
+      child: Container(
+        color: ws.cardBg,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            // 顶部标题栏
+            Padding(
+              padding: const EdgeInsets.fromLTRB(Gap.lg, Gap.md, Gap.sm, Gap.sm),
+              child: Row(
+                children: [
+                  Icon(Icons.auto_awesome, size: 18, color: cs.primary),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          inPreview
+                              ? '审阅 AI 生成题目 (${_checkedIds.length}/${_generated!.length})'
+                              : 'AI 提纲一键出题',
+                          style: const TextStyle(
+                            fontSize: 15.5,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                        Text(
+                          '${widget.subjectName} · '
+                          '${settings.aiRouteMode == AiRouteMode.serverManaged ? '官方托管额度' : settings.ocrModelName}',
+                          style: TextStyle(
+                            fontSize: 11.5,
+                            color: cs.onSurfaceVariant,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  if (inPreview)
+                    TextButton(
+                      onPressed: _importing ? null : _confirmReconfigure,
+                      child: const Text('重新配置'),
+                    ),
+                  IconButton(
+                    tooltip: '关闭',
+                    visualDensity: VisualDensity.compact,
+                    icon: const Icon(Icons.close, size: 18),
+                    onPressed: _importing ? null : _confirmClose,
+                  ),
+                ],
+              ),
+            ),
+            Divider(color: ws.subtleBorder),
+
+            Expanded(
+              child: inPreview
+                  ? _buildPreviewList(context, cs, ws)
+                  : _buildConfigForm(context, cs, ws),
+            ),
+
+            Divider(color: ws.subtleBorder),
+            Padding(
+              padding: const EdgeInsets.symmetric(
+                horizontal: Gap.lg,
+                vertical: Gap.md,
+              ),
+              child: Row(
+                children: [
+                  if (_error != null)
+                    Expanded(
+                      child: Semantics(
+                        liveRegion: true,
+                        child: Text(
+                          _error!,
+                          style: TextStyle(fontSize: 12, color: ws.urgent),
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
                         ),
                       ),
-                      Text(
-                        '${widget.subjectName} · '
-                        '${settings.aiRouteMode == AiRouteMode.serverManaged ? '官方托管额度' : settings.ocrModelName}',
+                    )
+                  else
+                    Expanded(
+                      child: Text(
+                        inPreview
+                            ? '可取消勾选不满意的题目后再入库'
+                            : '支持单选、多选、判断与问答闪卡混合生成',
                         style: TextStyle(
-                          fontSize: 11.5,
+                          fontSize: 12,
                           color: cs.onSurfaceVariant,
                         ),
                       ),
-                    ],
-                  ),
-                ),
-                if (inPreview)
-                  TextButton(
-                    onPressed: () => setState(() => _generated = null),
-                    child: const Text('重新配置'),
-                  ),
-                IconButton(
-                  tooltip: '关闭',
-                  visualDensity: VisualDensity.compact,
-                  icon: const Icon(Icons.close, size: 18),
-                  onPressed: () {
-                    _activeCancelToken?.cancel();
-                    Navigator.of(context).pop();
-                  },
-                ),
-              ],
-            ),
-          ),
-          Divider(color: ws.subtleBorder),
-
-          Expanded(
-            child: inPreview
-                ? _buildPreviewList(context, cs, ws)
-                : _buildConfigForm(context, cs, ws),
-          ),
-
-          Divider(color: ws.subtleBorder),
-          Padding(
-            padding: const EdgeInsets.symmetric(
-              horizontal: Gap.lg,
-              vertical: Gap.md,
-            ),
-            child: Row(
-              children: [
-                if (_error != null)
-                  Expanded(
-                    child: Text(
-                      _error!,
-                      style: TextStyle(fontSize: 12, color: ws.urgent),
-                      maxLines: 2,
-                      overflow: TextOverflow.ellipsis,
                     ),
-                  )
-                else
-                  Expanded(
-                    child: Text(
-                      inPreview
-                          ? '可取消勾选不满意的题目后再入库'
-                          : '支持单选、多选、判断与问答闪卡混合生成',
-                      style: TextStyle(
-                        fontSize: 12,
-                        color: cs.onSurfaceVariant,
+                  const SizedBox(width: Gap.md),
+                  if (inPreview)
+                    FilledButton.icon(
+                      onPressed: (_checkedIds.isEmpty || _importing)
+                          ? null
+                          : _importSelected,
+                      icon: _importing
+                          ? SizedBox(
+                              width: 14,
+                              height: 14,
+                              child: CircularProgressIndicator(
+                                strokeWidth: 2,
+                                color: cs.onPrimary,
+                              ),
+                            )
+                          : const Icon(Icons.check, size: 16),
+                      label: Text(
+                        _importing ? '导入中…' : '导入 ${_checkedIds.length} 道题',
                       ),
+                    )
+                  else
+                    FilledButton.icon(
+                      onPressed: _generating ? null : _generate,
+                      icon: _generating
+                          ? SizedBox(
+                              width: 14,
+                              height: 14,
+                              child: CircularProgressIndicator(
+                                strokeWidth: 2,
+                                color: cs.onPrimary,
+                              ),
+                            )
+                          : const Icon(Icons.auto_awesome, size: 16),
+                      label: Text(_generating ? '正在命题…' : '生成题目'),
                     ),
-                  ),
-                const SizedBox(width: Gap.md),
-                if (inPreview)
-                  FilledButton.icon(
-                    onPressed: (_checkedIds.isEmpty || _importing)
-                        ? null
-                        : _importSelected,
-                    icon: _importing
-                        ? SizedBox(
-                            width: 14,
-                            height: 14,
-                            child: CircularProgressIndicator(
-                              strokeWidth: 2,
-                              color: cs.onPrimary,
-                            ),
-                          )
-                        : const Icon(Icons.check, size: 16),
-                    label: Text(
-                      _importing ? '导入中…' : '导入 ${_checkedIds.length} 道题',
-                    ),
-                  )
-                else
-                  FilledButton.icon(
-                    onPressed: _generating ? null : _generate,
-                    icon: _generating
-                        ? SizedBox(
-                            width: 14,
-                            height: 14,
-                            child: CircularProgressIndicator(
-                              strokeWidth: 2,
-                              color: cs.onPrimary,
-                            ),
-                          )
-                        : const Icon(Icons.auto_awesome, size: 16),
-                    label: Text(_generating ? '正在命题…' : '生成题目'),
-                  ),
-              ],
+                ],
+              ),
             ),
-          ),
-        ],
+          ],
+        ),
       ),
     );
   }
@@ -554,18 +653,21 @@ class _AiQuizGenerateSheetState extends State<AiQuizGenerateSheet> {
           child: Row(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Checkbox(
-                value: checked,
-                visualDensity: VisualDensity.compact,
-                onChanged: (v) {
-                  setState(() {
-                    if (v == true) {
-                      _checkedIds.add(q.id);
-                    } else {
-                      _checkedIds.remove(q.id);
-                    }
-                  });
-                },
+              Semantics(
+                label: '选择导入题目：${q.stem}',
+                child: Checkbox(
+                  value: checked,
+                  visualDensity: VisualDensity.compact,
+                  onChanged: (v) {
+                    setState(() {
+                      if (v == true) {
+                        _checkedIds.add(q.id);
+                      } else {
+                        _checkedIds.remove(q.id);
+                      }
+                    });
+                  },
+                ),
               ),
               const SizedBox(width: 4),
               Expanded(

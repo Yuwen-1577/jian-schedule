@@ -99,7 +99,7 @@ class _ServerHealthDialogState extends State<ServerHealthDialog> {
                   const SizedBox(width: 8),
                   const Expanded(
                     child: Text(
-                      '服务器连通性诊断（零额度）',
+                      '服务器连通性诊断（不消耗额度）',
                       style: TextStyle(
                         fontSize: 16,
                         fontWeight: FontWeight.w700,
@@ -138,7 +138,7 @@ class _ServerHealthDialogState extends State<ServerHealthDialog> {
                       ),
                       SizedBox(height: 12),
                       Text(
-                        '正在探测入口网关、账号认证与托管 AI 健康端点…',
+                        '正在检测服务器网关、账号认证服务与托管 AI…',
                         style: TextStyle(fontSize: 12.5),
                         textAlign: TextAlign.center,
                       ),
@@ -230,7 +230,7 @@ class _ServerHealthDialogState extends State<ServerHealthDialog> {
                             const SizedBox(width: 7),
                             Expanded(
                               child: Text(
-                                '${item.label} (${item.path})',
+                                '${_friendlyLabel(item.label)} (${item.path})',
                                 style: const TextStyle(
                                   fontSize: 13,
                                   fontWeight: FontWeight.w600,
@@ -261,7 +261,7 @@ class _ServerHealthDialogState extends State<ServerHealthDialog> {
                         if (!item.ok && item.hint != null) ...[
                           const SizedBox(height: 4),
                           Text(
-                            item.hint!,
+                            _friendlyHint(item.hint!),
                             style: TextStyle(
                               fontSize: 11.5,
                               color: ws.exam,
@@ -295,5 +295,16 @@ class _ServerHealthDialogState extends State<ServerHealthDialog> {
         ),
       ),
     );
+  }
+
+  static String _friendlyLabel(String raw) {
+    return raw.replaceAll('账号认证 (Auth)', '账号认证服务');
+  }
+
+  static String _friendlyHint(String raw) {
+    return raw
+        .replaceAll('GoTrue 容器', '账号认证服务')
+        .replaceAll('GoTrue', '账号认证服务')
+        .replaceAll('deploy/docker-compose.yml 中 ai-proxy 容器', '服务端托管 AI 代理服务');
   }
 }

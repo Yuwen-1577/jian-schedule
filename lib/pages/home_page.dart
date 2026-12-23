@@ -450,12 +450,17 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         builder: (ctx, setDialogState) {
           final cs = Theme.of(ctx).colorScheme;
           final wsColors = WorkspaceColors.of(ctx);
-          final calcWeek = calculateCurrentTeachingWeek(selectedMonday);
+          final semesterMaxWeeks = schedule.maxWeeks.clamp(1, maxWeekCount);
+          final rawCalcWeek = calculateCurrentTeachingWeek(selectedMonday);
+          final calcWeek =
+              (rawCalcWeek != null && rawCalcWeek <= semesterMaxWeeks)
+              ? rawCalcWeek
+              : null;
           final weekHint = calcWeek != null
               ? '按此开学日，今天属于第 $calcWeek 周'
               : (DateTime.now().isBefore(selectedMonday)
                     ? '按此开学日，当前尚未开学'
-                    : '按此开学日，已超过本学期 $maxWeekCount 周');
+                    : '按此开学日，已超过本学期 $semesterMaxWeeks 周');
           return AlertDialog(
             title: const Row(
               children: [
@@ -651,13 +656,17 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
               ): () {
                 if (_currentIndex == 1 && _boundSchedule != null) {
                   final w = _boundSchedule!.viewedWeek;
-                  if (w < maxWeekCount) _boundSchedule!.setWeek(w + 1);
+                  final maxW = _boundSchedule!.maxWeeks.clamp(1, maxWeekCount);
+                  if (w < maxW) _boundSchedule!.setWeek(w + 1);
                 }
               },
               const SingleActivator(LogicalKeyboardKey.keyT, control: true): () {
                 if (_currentIndex == 1 && _boundSchedule != null) {
                   final actual = _boundSchedule!.actualTeachingWeek;
-                  if (actual != null) _boundSchedule!.setWeek(actual);
+                  final maxW = _boundSchedule!.maxWeeks.clamp(1, maxWeekCount);
+                  if (actual != null && actual <= maxW) {
+                    _boundSchedule!.setWeek(actual);
+                  }
                 }
               },
               const SingleActivator(LogicalKeyboardKey.escape): () {
@@ -884,116 +893,116 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
               }
             },
             child: Scaffold(
-            body: Column(
-              children: [
-                const CompactWindowsFallbackTitleBar(),
-                Expanded(
-                  child: Stack(
-                    children: [
-                      ExcludeFocus(
-                        excluding: showQuickAiFab && _showQuickAiOverlay,
-                        child: ExcludeSemantics(
-                          excluding: showQuickAiFab && _showQuickAiOverlay,
-                          child: FadeThroughIndexedStack(
-                            index: mobileIndex,
-                            children: [
-                              TodayWorkspacePage(
-                                onOpenSubject: (id) =>
-                                    _openSubjectFromAnywhere(
-                                      id,
-                                      isDesktop: false,
-                                    ),
-                                onOpenSchedule: () => setState(() {
-                                  _showQuickAiOverlay = false;
-                                  _lastWorkspaceIndex = 1;
-                                  _currentIndex = 1;
-                                }),
-                                onOpenAiAssistant: () =>
-                                    _openAiAssistant(isDesktop: false),
-                              ),
-                              SchedulePage(
-                                onOpenSubject: (id) =>
-                                    _openSubjectFromAnywhere(
-                                      id,
-                                      isDesktop: false,
-                                    ),
-                                onOpenAiAssistant: () =>
-                                    _openAiAssistant(isDesktop: false),
-                                onOpenCommandPalette: _openCommandPalette,
-                              ),
-                              SubjectsHubPage(
-                                onOpenAiAssistant: () =>
-                                    _openAiAssistant(isDesktop: false),
-                              ),
-                              AiChatPage(
-                                gatewayOverride: widget.gatewayOverride,
-                                dbOverride: widget.dbOverride,
-                                onOpenAiSettings: () =>
-                                    Navigator.of(context).push(
-                                      MaterialPageRoute(
-                                        builder: (_) => const SettingsPage(
-                                          initialTab: DesktopSettingsTab.ai,
-                                        ),
-                                      ),
-                                    ),
-                                onOpenSubject: (id) =>
-                                    _openSubjectFromAnywhere(
-                                      id,
-                                      isDesktop: false,
-                                    ),
-                              ),
-                            ],
-                          ),
-                        ),
-                      ),
-                      if (showQuickAiFab && !_showQuickAiOverlay)
-                        Positioned(
-                          right: 14,
-                          bottom: 14,
-                          child: _QuickAiCornerButton(
-                            compactMobile: true,
-                            onTap: () =>
-                                setState(() => _showQuickAiOverlay = true),
-                          ),
-                        ),
-                      Positioned.fill(
-                        child: IgnorePointer(
-                          ignoring: !(showQuickAiFab && _showQuickAiOverlay),
-                          child: ExpressiveOverlayTransition(
-                            visible: showQuickAiFab && _showQuickAiOverlay,
-                            alignment: Alignment.bottomRight,
-                            child: QuickAiCommandOverlay(
-                              key: const ValueKey('mobile_quick_ai_overlay'),
-                              contextLabel: overlayContextLabel,
-                              gatewayOverride: widget.gatewayOverride,
-                              dbOverride: widget.dbOverride,
-                              onClose: () =>
-                                  setState(() => _showQuickAiOverlay = false),
-                              onJumpToFullAi: () => setState(() {
-                                _showQuickAiOverlay = false;
-                                _lastWorkspaceIndex = 3;
-                                _currentIndex = 3;
-                              }),
-                              onOpenAiSettings: () =>
-                                  Navigator.of(context).push(
-                                    MaterialPageRoute(
-                                      builder: (_) => const SettingsPage(
-                                        initialTab: DesktopSettingsTab.ai,
-                                      ),
-                                    ),
-                                  ),
-                              onOpenSubject: (id) {
-                                setState(() => _showQuickAiOverlay = false);
-                                _openSubjectFromAnywhere(id, isDesktop: false);
-                              },
-                            ),
-                          ),
-                        ),
-                      ),
-                    ],
+            body: _MobileShellBody(
+              onRelogin: () => AccountAuthDialog.show(
+                context,
+                onOpenServerSettings: () => Navigator.of(context).push(
+                  MaterialPageRoute(
+                    builder: (_) => const SettingsPage(
+                      initialTab: DesktopSettingsTab.ai,
+                    ),
                   ),
                 ),
-              ],
+              ),
+              onDataMerged: _reloadAfterCloudMerge,
+              child: Stack(
+                children: [
+                  ExcludeFocus(
+                    excluding: showQuickAiFab && _showQuickAiOverlay,
+                    child: ExcludeSemantics(
+                      excluding: showQuickAiFab && _showQuickAiOverlay,
+                      child: FadeThroughIndexedStack(
+                        index: mobileIndex,
+                        children: [
+                          TodayWorkspacePage(
+                            onOpenSubject: (id) => _openSubjectFromAnywhere(
+                              id,
+                              isDesktop: false,
+                            ),
+                            onOpenSchedule: () => setState(() {
+                              _showQuickAiOverlay = false;
+                              _lastWorkspaceIndex = 1;
+                              _currentIndex = 1;
+                            }),
+                            onOpenAiAssistant: () =>
+                                _openAiAssistant(isDesktop: false),
+                          ),
+                          SchedulePage(
+                            onOpenSubject: (id) => _openSubjectFromAnywhere(
+                              id,
+                              isDesktop: false,
+                            ),
+                            onOpenAiAssistant: () =>
+                                _openAiAssistant(isDesktop: false),
+                            onOpenCommandPalette: _openCommandPalette,
+                          ),
+                          SubjectsHubPage(
+                            onOpenAiAssistant: () =>
+                                _openAiAssistant(isDesktop: false),
+                          ),
+                          AiChatPage(
+                            gatewayOverride: widget.gatewayOverride,
+                            dbOverride: widget.dbOverride,
+                            onOpenAiSettings: () => Navigator.of(context).push(
+                              MaterialPageRoute(
+                                builder: (_) => const SettingsPage(
+                                  initialTab: DesktopSettingsTab.ai,
+                                ),
+                              ),
+                            ),
+                            onOpenSubject: (id) => _openSubjectFromAnywhere(
+                              id,
+                              isDesktop: false,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                  if (showQuickAiFab && !_showQuickAiOverlay)
+                    Positioned(
+                      right: 14,
+                      bottom: 14,
+                      child: _QuickAiCornerButton(
+                        compactMobile: true,
+                        onTap: () => setState(() => _showQuickAiOverlay = true),
+                      ),
+                    ),
+                  Positioned.fill(
+                    child: IgnorePointer(
+                      ignoring: !(showQuickAiFab && _showQuickAiOverlay),
+                      child: ExpressiveOverlayTransition(
+                        visible: showQuickAiFab && _showQuickAiOverlay,
+                        alignment: Alignment.bottomRight,
+                        child: QuickAiCommandOverlay(
+                          key: const ValueKey('mobile_quick_ai_overlay'),
+                          contextLabel: overlayContextLabel,
+                          gatewayOverride: widget.gatewayOverride,
+                          dbOverride: widget.dbOverride,
+                          onClose: () =>
+                              setState(() => _showQuickAiOverlay = false),
+                          onJumpToFullAi: () => setState(() {
+                            _showQuickAiOverlay = false;
+                            _lastWorkspaceIndex = 3;
+                            _currentIndex = 3;
+                          }),
+                          onOpenAiSettings: () => Navigator.of(context).push(
+                            MaterialPageRoute(
+                              builder: (_) => const SettingsPage(
+                                initialTab: DesktopSettingsTab.ai,
+                              ),
+                            ),
+                          ),
+                          onOpenSubject: (id) {
+                            setState(() => _showQuickAiOverlay = false);
+                            _openSubjectFromAnywhere(id, isDesktop: false);
+                          },
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
             ),
             bottomNavigationBar: DecoratedBox(
               decoration: BoxDecoration(
@@ -1061,6 +1070,167 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       );
     }
     return shell;
+  }
+}
+
+class _MobileShellBody extends StatefulWidget {
+  const _MobileShellBody({
+    required this.child,
+    required this.onRelogin,
+    required this.onDataMerged,
+  });
+
+  final Widget child;
+  final VoidCallback onRelogin;
+  final VoidCallback onDataMerged;
+
+  @override
+  State<_MobileShellBody> createState() => _MobileShellBodyState();
+}
+
+class _MobileShellBodyState extends State<_MobileShellBody> {
+  String? _dismissedIssueKey;
+  bool _retrying = false;
+
+  @override
+  Widget build(BuildContext context) {
+    CloudSyncProvider? cloud;
+    try {
+      cloud = context.watch<CloudSyncProvider>();
+    } on ProviderNotFoundException {
+      cloud = null;
+    }
+
+    final hasIssue =
+        cloud != null &&
+        cloud.isServerConfigured &&
+        (cloud.isSessionExpired || cloud.status == CloudSyncStatus.error);
+    final isExpired = cloud?.isSessionExpired ?? false;
+    final issueKey = !hasIssue
+        ? null
+        : (isExpired ? 'expired' : 'error:${cloud.lastError ?? ''}');
+    if (!hasIssue) {
+      _dismissedIssueKey = null;
+    }
+    final showBanner =
+        hasIssue && issueKey != null && _dismissedIssueKey != issueKey;
+
+    final cs = Theme.of(context).colorScheme;
+    final ws = WorkspaceColors.of(context);
+
+    return Column(
+      children: [
+        const CompactWindowsFallbackTitleBar(),
+        if (showBanner)
+          SafeArea(
+            bottom: false,
+            child: Semantics(
+              liveRegion: true,
+              child: Material(
+                color: ws.urgent.withValues(alpha: 0.12),
+                child: Container(
+                  padding: const EdgeInsets.fromLTRB(12, 4, 4, 4),
+                  decoration: BoxDecoration(
+                    border: Border(
+                      bottom: BorderSide(
+                        color: ws.urgent.withValues(alpha: 0.3),
+                        width: 0.75,
+                      ),
+                    ),
+                  ),
+                  child: Row(
+                    children: [
+                      Icon(
+                        isExpired
+                            ? Icons.lock_clock_outlined
+                            : Icons.cloud_off_outlined,
+                        size: 16,
+                        color: ws.urgent,
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          isExpired ? '云端登录已过期' : '云同步异常',
+                          style: TextStyle(
+                            fontSize: 12.5,
+                            fontWeight: FontWeight.w600,
+                            color: cs.onSurface,
+                          ),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ),
+                      TextButton(
+                        onPressed: _retrying
+                            ? null
+                            : () async {
+                                if (isExpired) {
+                                  widget.onRelogin();
+                                  return;
+                                }
+                                setState(() => _retrying = true);
+                                try {
+                                  await cloud!.syncNow(
+                                    onDataMerged: widget.onDataMerged,
+                                  );
+                                  if (context.mounted) {
+                                    AppToast.show(context, '云同步已恢复');
+                                  }
+                                } catch (e) {
+                                  if (context.mounted) {
+                                    AppToast.show(
+                                      context,
+                                      '重试同步失败：$e',
+                                      isError: true,
+                                    );
+                                  }
+                                } finally {
+                                  if (mounted) {
+                                    setState(() => _retrying = false);
+                                  }
+                                }
+                              },
+                        style: TextButton.styleFrom(
+                          foregroundColor: ws.urgent,
+                          visualDensity: VisualDensity.compact,
+                          padding: const EdgeInsets.symmetric(horizontal: 10),
+                        ),
+                        child: Text(
+                          isExpired
+                              ? '重新登录'
+                              : (_retrying ? '重试中…' : '重试'),
+                          style: const TextStyle(
+                            fontSize: 12.5,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ),
+                      IconButton(
+                        tooltip: '暂时关闭提示',
+                        visualDensity: VisualDensity.compact,
+                        iconSize: 16,
+                        color: cs.onSurfaceVariant,
+                        onPressed: () =>
+                            setState(() => _dismissedIssueKey = issueKey),
+                        icon: const Icon(Icons.close),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
+        Expanded(
+          child: showBanner
+              ? MediaQuery.removePadding(
+                  context: context,
+                  removeTop: true,
+                  child: widget.child,
+                )
+              : widget.child,
+        ),
+      ],
+    );
   }
 }
 
@@ -1172,7 +1342,12 @@ class _DesktopSidebar extends StatelessWidget {
     } on ProviderNotFoundException {
       cloud = null;
     }
-    final teachingWeek = schedule.actualTeachingWeek;
+    final totalWeeks = schedule.maxWeeks.clamp(1, maxWeekCount);
+    final rawTeachingWeek = schedule.actualTeachingWeek;
+    final teachingWeek =
+        (rawTeachingWeek != null && rawTeachingWeek <= totalWeeks)
+        ? rawTeachingWeek
+        : null;
 
     return Container(
       width: ScheduleDim.desktopSidebarWidth,
@@ -1287,15 +1462,6 @@ class _DesktopSidebar extends StatelessWidget {
           if (teachingWeek != null) ...[
             Builder(
               builder: (_) {
-                final maxCourseWeek = schedule.courses.fold<int>(
-                  16,
-                  (prev, c) {
-                    if (c.activeWeeks.isEmpty) return prev;
-                    final m = c.activeWeeks.reduce((a, b) => a > b ? a : b);
-                    return m > prev ? m : prev;
-                  },
-                );
-                final totalWeeks = maxCourseWeek.clamp(16, maxWeekCount);
                 final progress = (teachingWeek / totalWeeks).clamp(0.0, 1.0);
                 final pct = (progress * 100).round();
                 return Tooltip(

@@ -27,6 +27,7 @@ class SettingsProvider extends ChangeNotifier {
 
   ThemeMode _themeMode = ThemeMode.light;
   bool _showWeekends = true;
+  bool _showNonCurrentWeekCourses = false;
   AiRouteMode _aiRouteMode = envSupabaseUrl.isNotEmpty
       ? AiRouteMode.serverManaged
       : AiRouteMode.customApiKey;
@@ -62,6 +63,7 @@ class SettingsProvider extends ChangeNotifier {
 
   ThemeMode get themeMode => _themeMode;
   bool get showWeekends => _showWeekends;
+  bool get showNonCurrentWeekCourses => _showNonCurrentWeekCourses;
   AiRouteMode get aiRouteMode => _aiRouteMode;
   String get ocrApiUrl => _ocrApiUrl;
   String get ocrApiKey => _ocrApiKey;
@@ -134,6 +136,8 @@ class SettingsProvider extends ChangeNotifier {
       _themeMode =
           ThemeMode.values[themeIndex.clamp(0, ThemeMode.values.length - 1)];
       _showWeekends = _prefs!.getBool('showWeekends') ?? true;
+      _showNonCurrentWeekCourses =
+          _prefs!.getBool('showNonCurrentWeekCourses') ?? false;
       _ocrApiUrl = _prefs!.getString('ocrApiUrl') ?? defaultAiApiUrl;
       try {
         _ocrApiKey = await _secureStorage.read(_prefs!, 'ocrApiKey');
@@ -205,6 +209,13 @@ class SettingsProvider extends ChangeNotifier {
   Future<void> setShowWeekends(bool show) async {
     _showWeekends = show;
     await (await _ensurePrefs())?.setBool('showWeekends', show);
+    _safeNotify();
+  }
+
+  Future<void> setShowNonCurrentWeekCourses(bool show) async {
+    if (_showNonCurrentWeekCourses == show) return;
+    _showNonCurrentWeekCourses = show;
+    await (await _ensurePrefs())?.setBool('showNonCurrentWeekCourses', show);
     _safeNotify();
   }
 

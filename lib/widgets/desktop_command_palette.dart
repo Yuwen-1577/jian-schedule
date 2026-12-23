@@ -15,10 +15,12 @@ import '../providers/schedule_provider.dart';
 import '../providers/settings_provider.dart';
 import '../providers/workspace_provider.dart';
 import '../services/ics_export_service.dart';
+import '../services/ics_import_helper.dart';
 import '../services/ocr_import_helper.dart';
 import '../services/wakeup_bin_import_helper.dart';
 import '../theme/app_theme.dart';
 import '../utils/constants.dart';
+import '../utils/provider_extensions.dart';
 import 'app_toast.dart';
 import 'motion_widgets.dart';
 
@@ -117,8 +119,15 @@ class _DesktopCommandPaletteState extends State<DesktopCommandPalette> {
   final FocusNode _inputFocus = FocusNode();
   final ScrollController _listCtrl = ScrollController();
   int _activeIndex = 0;
+  bool _executed = false;
   String? _cachedQuery;
   List<_PaletteAction> _cachedFiltered = const [];
+
+  void _runAction(_PaletteAction action) {
+    if (_executed) return;
+    _executed = true;
+    action.onRun();
+  }
 
   @override
   void didChangeDependencies() {
@@ -181,12 +190,7 @@ class _DesktopCommandPaletteState extends State<DesktopCommandPalette> {
     final schedule = context.read<ScheduleProvider>();
     final workspace = context.read<WorkspaceProvider>();
     final settings = context.read<SettingsProvider>();
-    CloudSyncProvider? cloud;
-    try {
-      cloud = context.read<CloudSyncProvider>();
-    } on ProviderNotFoundException {
-      cloud = null;
-    }
+    final cloud = context.tryRead<CloudSyncProvider>();
 
     final nav = Navigator.of(context);
     final rootContext = nav.context;
@@ -320,6 +324,21 @@ class _DesktopCommandPaletteState extends State<DesktopCommandPalette> {
             rootContext,
             schedule: schedule,
             workspace: workspace,
+          );
+        },
+      ),
+      _PaletteAction(
+        group: '快捷操作',
+        title: '导入系统日历 (.ics)',
+        subtitle: '从本地标准日历文件 (.ics) 导入课程排课与 DDL / 考试到当前学期',
+        icon: Icons.event_note_outlined,
+        keywords: 'ics ical calendar import rili daoru 导入 日历',
+        onRun: () {
+          nav.pop();
+          IcsImportHelper.importFromIcs(
+            rootContext,
+            schedule,
+            workspaceProvider: workspace,
           );
         },
       ),
@@ -555,15 +574,29 @@ class _DesktopCommandPaletteState extends State<DesktopCommandPalette> {
 
   void _scrollToActive(int index) {
     if (!_listCtrl.hasClients) return;
-    final target = (index * 48.0 - 96.0).clamp(
+    final target = (index * 52.0 - 96.0).clamp(
       0.0,
       _listCtrl.position.maxScrollExtent,
     );
+    if (AppMotion.reduceMotion(context)) {
+      _listCtrl.jumpTo(target);
+      return;
+    }
     _listCtrl.animateTo(
       target,
-      duration: const Duration(milliseconds: 110),
+      duration: AppMotion.duration(context, const Duration(milliseconds: 110)),
       curve: Curves.easeOut,
     );
+  }
+
+  void _moveSelection(int delta, List<_PaletteAction> filtered) {
+    if (filtered.isEmpty) return;
+    final next = (_activeIndex + delta + filtered.length) % filtered.length;
+    setState(() => _activeIndex = next);
+    _scrollToActive(next);
+    if (!_inputFocus.hasFocus) {
+      _inputFocus.requestFocus();
+    }
   }
 
   @override
@@ -581,21 +614,13 @@ class _DesktopCommandPaletteState extends State<DesktopCommandPalette> {
       bindings: {
         const SingleActivator(LogicalKeyboardKey.escape): () =>
             Navigator.of(context).pop(),
-        const SingleActivator(LogicalKeyboardKey.arrowDown): () {
-          if (filtered.isEmpty) return;
-          final next = (_activeIndex + 1) % filtered.length;
-          setState(() => _activeIndex = next);
-          _scrollToActive(next);
-        },
-        const SingleActivator(LogicalKeyboardKey.arrowUp): () {
-          if (filtered.isEmpty) return;
-          final next = (_activeIndex - 1 + filtered.length) % filtered.length;
-          setState(() => _activeIndex = next);
-          _scrollToActive(next);
-        },
+        const SingleActivator(LogicalKeyboardKey.arrowDown): () =>
+            _moveSelection(1, filtered),
+        const SingleActivator(LogicalKeyboardKey.arrowUp): () =>
+            _moveSelection(-1, filtered),
         const SingleActivator(LogicalKeyboardKey.enter): () {
           if (filtered.isNotEmpty) {
-            filtered[_activeIndex].onRun();
+            _runAction(filtered[_activeIndex]);
           }
         },
       },
@@ -630,7 +655,7 @@ class _DesktopCommandPaletteState extends State<DesktopCommandPalette> {
                       onChanged: (_) => setState(() => _activeIndex = 0),
                       onSubmitted: (_) {
                         if (filtered.isNotEmpty) {
-                          filtered[_activeIndex].onRun();
+                          _runAction(filtered[_activeIndex]);
                         }
                       },
                       style: const TextStyle(fontSize: 14.5),
@@ -705,84 +730,125 @@ class _DesktopCommandPaletteState extends State<DesktopCommandPalette> {
                                   ),
                                 ),
                               ),
-                            MouseRegion(
-                              onEnter: (_) {
-                                if (_activeIndex != index) {
-                                  setState(() => _activeIndex = index);
-                                }
-                              },
-                              child: Material(
-                                color: active
-                                    ? cs.onSurface.withValues(alpha: 0.07)
-                                    : Colors.transparent,
-                                borderRadius: BorderRadius.circular(7),
-                                child: InkWell(
-                                  borderRadius: BorderRadius.circular(7),
-                                  onTap: item.onRun,
-                                  child: Padding(
-                                    padding: const EdgeInsets.symmetric(
-                                      horizontal: 10,
-                                      vertical: 8,
+                            Semantics(
+                              button: true,
+                              selected: active,
+                              child: MouseRegion(
+                                onEnter: (_) {
+                                  if (_activeIndex != index) {
+                                    setState(() => _activeIndex = index);
+                                  }
+                                },
+                                child: DecoratedBox(
+                                  decoration: BoxDecoration(
+                                    color: active
+                                        ? cs.primary.withValues(alpha: 0.11)
+                                        : Colors.transparent,
+                                    borderRadius: BorderRadius.circular(7),
+                                    border: Border.all(
+                                      color: active
+                                          ? cs.primary.withValues(alpha: 0.72)
+                                          : Colors.transparent,
+                                      width: 1.25,
                                     ),
-                                    child: Row(
-                                      children: [
-                                        if (item.accentColor != null)
-                                          Container(
-                                            width: 9,
-                                            height: 9,
-                                            margin: const EdgeInsets.symmetric(
-                                              horizontal: 4,
-                                            ),
-                                            decoration: BoxDecoration(
-                                              color: item.accentColor,
-                                              shape: BoxShape.circle,
-                                            ),
-                                          )
-                                        else
-                                          Icon(
-                                            item.icon,
-                                            size: 16,
-                                            color: active
-                                                ? cs.primary
-                                                : cs.onSurfaceVariant,
-                                          ),
-                                        const SizedBox(width: 10),
-                                        Expanded(
-                                          child: Column(
-                                            crossAxisAlignment:
-                                                CrossAxisAlignment.start,
-                                            children: [
-                                              Text(
-                                                item.title,
-                                                style: TextStyle(
-                                                  fontSize: 13.5,
-                                                  fontWeight: active
-                                                      ? FontWeight.w600
-                                                      : FontWeight.w500,
-                                                  color: cs.onSurface,
-                                                ),
-                                                maxLines: 1,
-                                                overflow: TextOverflow.ellipsis,
+                                  ),
+                                  child: Material(
+                                    color: Colors.transparent,
+                                    borderRadius: BorderRadius.circular(7),
+                                    child: InkWell(
+                                      borderRadius: BorderRadius.circular(7),
+                                      focusColor: Colors.transparent,
+                                      onFocusChange: (focused) {
+                                        if (focused && _activeIndex != index) {
+                                          setState(() => _activeIndex = index);
+                                          _scrollToActive(index);
+                                        }
+                                      },
+                                      onTap: () => _runAction(item),
+                                      child: Padding(
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 10,
+                                          vertical: 8,
+                                        ),
+                                        child: Row(
+                                          children: [
+                                            Container(
+                                              width: 3,
+                                              height: 20,
+                                              margin: const EdgeInsets.only(
+                                                right: 8,
                                               ),
-                                              Text(
-                                                item.subtitle,
-                                                style: TextStyle(
-                                                  fontSize: 11.5,
-                                                  color: cs.onSurfaceVariant,
+                                              decoration: BoxDecoration(
+                                                color: active
+                                                    ? cs.primary
+                                                    : Colors.transparent,
+                                                borderRadius:
+                                                    BorderRadius.circular(2),
+                                              ),
+                                            ),
+                                            if (item.accentColor != null)
+                                              Container(
+                                                width: 9,
+                                                height: 9,
+                                                margin:
+                                                    const EdgeInsets.symmetric(
+                                                      horizontal: 4,
+                                                    ),
+                                                decoration: BoxDecoration(
+                                                  color: item.accentColor,
+                                                  shape: BoxShape.circle,
                                                 ),
-                                                maxLines: 1,
-                                                overflow: TextOverflow.ellipsis,
+                                              )
+                                            else
+                                              Icon(
+                                                item.icon,
+                                                size: 16,
+                                                color: active
+                                                    ? cs.primary
+                                                    : cs.onSurfaceVariant,
+                                              ),
+                                            const SizedBox(width: 10),
+                                            Expanded(
+                                              child: Column(
+                                                crossAxisAlignment:
+                                                    CrossAxisAlignment.start,
+                                                children: [
+                                                  Text(
+                                                    item.title,
+                                                    style: TextStyle(
+                                                      fontSize: 13.5,
+                                                      fontWeight: active
+                                                          ? FontWeight.w600
+                                                          : FontWeight.w500,
+                                                      color: cs.onSurface,
+                                                    ),
+                                                    maxLines: 1,
+                                                    overflow:
+                                                        TextOverflow.ellipsis,
+                                                  ),
+                                                  Text(
+                                                    item.subtitle,
+                                                    style: TextStyle(
+                                                      fontSize: 11.5,
+                                                      color:
+                                                          cs.onSurfaceVariant,
+                                                    ),
+                                                    maxLines: 1,
+                                                    overflow:
+                                                        TextOverflow.ellipsis,
+                                                  ),
+                                                ],
+                                              ),
+                                            ),
+                                            if (item.shortcutHint != null) ...[
+                                              const SizedBox(width: 8),
+                                              _KeycapBadge(
+                                                label: item.shortcutHint!,
                                               ),
                                             ],
-                                          ),
+                                          ],
                                         ),
-                                        if (item.shortcutHint != null) ...[
-                                          const SizedBox(width: 8),
-                                          _KeycapBadge(
-                                            label: item.shortcutHint!,
-                                          ),
-                                        ],
-                                      ],
+                                      ),
                                     ),
                                   ),
                                 ),
@@ -801,10 +867,10 @@ class _DesktopCommandPaletteState extends State<DesktopCommandPalette> {
               child: Row(
                 children: [
                   Text(
-                    '↑↓ 选择  ·  Enter 执行  ·  Esc 关闭',
+                    '↑↓ / Tab 选择  ·  Enter 执行  ·  Esc 关闭',
                     style: TextStyle(
                       fontSize: 11,
-                      color: cs.onSurfaceVariant.withValues(alpha: 0.8),
+                      color: cs.onSurfaceVariant,
                     ),
                   ),
                   const Spacer(),
@@ -812,7 +878,7 @@ class _DesktopCommandPaletteState extends State<DesktopCommandPalette> {
                     '共 ${filtered.length} 项',
                     style: TextStyle(
                       fontSize: 11,
-                      color: cs.onSurfaceVariant.withValues(alpha: 0.75),
+                      color: cs.onSurfaceVariant,
                       fontFeatures: tabularFigureFeatures,
                     ),
                   ),

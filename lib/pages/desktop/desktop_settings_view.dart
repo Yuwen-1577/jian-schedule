@@ -1,7 +1,9 @@
 import 'dart:io';
 
 import 'package:file_picker/file_picker.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_colorpicker/flutter_colorpicker.dart';
 import 'package:intl/intl.dart';
 import 'package:package_info_plus/package_info_plus.dart';
@@ -16,6 +18,7 @@ import '../../providers/workspace_provider.dart';
 import '../../services/ai_gateway_service.dart';
 import '../../services/desktop_reminder_scheduler.dart';
 import '../../services/ics_export_service.dart';
+import '../../services/ics_import_helper.dart';
 import '../../services/notification_service.dart';
 import '../../services/schedule_backup_file_service.dart';
 import '../../services/schedule_data_validator.dart';
@@ -24,6 +27,7 @@ import '../../services/user_file_save_service.dart';
 import '../../services/wakeup_bin_import_helper.dart';
 import '../../theme/app_theme.dart';
 import '../../utils/constants.dart';
+import '../../utils/provider_extensions.dart';
 import '../../utils/time_utils.dart';
 import '../../widgets/app_toast.dart';
 import '../../widgets/desktop_window_bar.dart';
@@ -467,6 +471,7 @@ class _GeneralPane extends StatelessWidget {
               trailing: _DesktopToggleSwitch(
                 value: settings.showWeekends,
                 onChanged: settings.setShowWeekends,
+                semanticLabel: '在周课表中显示周末',
               ),
             ),
             if (NotificationService.isWindowsDesktop) ...[
@@ -478,6 +483,7 @@ class _GeneralPane extends StatelessWidget {
                 trailing: _DesktopToggleSwitch(
                   value: settings.desktopRemindersEnabled,
                   onChanged: settings.setDesktopRemindersEnabled,
+                  semanticLabel: 'Windows 桌面本地提醒',
                 ),
               ),
               _PrefRow(
@@ -488,6 +494,7 @@ class _GeneralPane extends StatelessWidget {
                 trailing: _DesktopToggleSwitch(
                   value: settings.minimizeToTray,
                   onChanged: settings.setMinimizeToTray,
+                  semanticLabel: '关闭窗口时最小化到系统托盘',
                 ),
               ),
             ],
@@ -536,6 +543,210 @@ class _GeneralPane extends StatelessWidget {
             ),
           ],
         ),
+        if (!kIsWeb && Platform.isAndroid) ...[
+          const SizedBox(height: 20),
+          const _AndroidReminderPermissionsGroup(),
+        ],
+      ],
+    );
+  }
+}
+
+class _AndroidReminderPermissionsGroup extends StatefulWidget {
+  const _AndroidReminderPermissionsGroup();
+
+  @override
+  State<_AndroidReminderPermissionsGroup> createState() =>
+      _AndroidReminderPermissionsGroupState();
+}
+
+class _AndroidReminderPermissionsGroupState
+    extends State<_AndroidReminderPermissionsGroup>
+    with WidgetsBindingObserver {
+  bool? _notifGranted;
+  bool? _exactGranted;
+  bool _checking = false;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    _refresh();
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      _refresh();
+    }
+  }
+
+  Future<void> _refresh() async {
+    if (_checking) return;
+    setState(() => _checking = true);
+    try {
+      final svc = NotificationService();
+      if (!svc.isInitialized) {
+        await svc.initialize(requestPermissionsImmediately: false);
+      }
+      final notif = await svc.areNotificationsEnabled();
+      final exact = await svc.canScheduleExactAlarms();
+      if (!mounted) return;
+      setState(() {
+        _notifGranted = notif;
+        _exactGranted = exact;
+        _checking = false;
+      });
+    } catch (_) {
+      if (mounted) setState(() => _checking = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    final ws = WorkspaceColors.of(context);
+    return _PrefGroup(
+      title: 'Android 提醒权限与保活',
+      children: [
+        _PrefRow(
+          title: '系统通知权限',
+          subtitle: _checking
+              ? '正在检查系统通知权限…'
+              : _notifGranted == true
+              ? '已开启 · 课前与 DDL 到点将自动推送通知'
+              : '未开启 · 建议申请权限或直接前往系统通知设置开启',
+          trailing: _notifGranted == true
+              ? OutlinedButton(
+                  onPressed: () async {
+                    final ok = await NotificationService().sendTestNotification();
+                    if (!context.mounted) return;
+                    AppToast.show(
+                      context,
+                      ok ? '已发送测试提醒' : '发送失败，请检查系统通知权限',
+                      isError: !ok,
+                    );
+                  },
+                  child: const Text('测试提醒'),
+                )
+              : Wrap(
+                  spacing: 8,
+                  runSpacing: 6,
+                  children: [
+                    FilledButton.tonal(
+                      onPressed: () async {
+                        final ok =
+                            await NotificationService().requestPermissions();
+                        await _refresh();
+                        if (!context.mounted) return;
+                        AppToast.show(
+                          context,
+                          ok
+                              ? '通知权限已开启'
+                              : '未获得系统通知权限，可点击「打开系统通知设置」手动开启',
+                          isError: !ok,
+                        );
+                      },
+                      child: const Text('去开启'),
+                    ),
+                    OutlinedButton(
+                      onPressed: () async {
+                        final opened = await NotificationService()
+                            .openSystemNotificationSettings();
+                        if (!context.mounted || opened) return;
+                        AppToast.show(
+                          context,
+                          '无法自动跳转，请在系统应用设置中为简课表开启通知',
+                          isError: true,
+                        );
+                      },
+                      child: const Text('打开系统通知设置'),
+                    ),
+                  ],
+                ),
+        ),
+        _PrefRow(
+          title: '精确课前闹钟权限',
+          subtitle: _checking
+              ? '正在检查精确闹钟权限…'
+              : _exactGranted == true
+              ? '已授权 · 课前与考试将按准确时间准点提醒'
+              : '未授权 · 当前降级为非精确提醒，可能被系统延迟推送',
+          trailing: _exactGranted == true
+              ? TextButton(
+                  onPressed: () =>
+                      NotificationService().openExactAlarmSettings(),
+                  child: const Text('系统设置'),
+                )
+              : Wrap(
+                  spacing: 8,
+                  runSpacing: 6,
+                  children: [
+                    FilledButton.tonal(
+                      onPressed: () async {
+                        final svc = NotificationService();
+                        final ok = await svc.requestExactAlarmsPermission();
+                        await _refresh();
+                        if (!context.mounted) return;
+                        if (ok || _exactGranted == true) {
+                          AppToast.show(context, '精确课前闹钟权限已开启');
+                          return;
+                        }
+                        await svc.openExactAlarmSettings();
+                      },
+                      child: const Text('开启精确闹钟'),
+                    ),
+                    OutlinedButton(
+                      onPressed: () =>
+                          NotificationService().openExactAlarmSettings(),
+                      child: const Text('打开系统闹钟设置'),
+                    ),
+                  ],
+                ),
+        ),
+        ExpansionTile(
+          shape: const Border(),
+          collapsedShape: const Border(),
+          tilePadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 2),
+          childrenPadding: const EdgeInsets.fromLTRB(16, 0, 16, 14),
+          title: const Text(
+            '收不到提醒？查看国产系统保活指引',
+            style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w500),
+          ),
+          subtitle: Text(
+            'HyperOS / ColorOS / OriginOS / HarmonyOS 防杀后台设置',
+            style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant),
+          ),
+          children: [
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.all(12),
+              decoration: BoxDecoration(
+                color: ws.sidebarBg,
+                borderRadius: BorderRadius.circular(8),
+                border: Border.all(color: ws.subtleBorder, width: 0.75),
+              ),
+              child: Text(
+                '核心三步：允许自启动 + 电池无限制 + 开启锁屏通知\n'
+                '• 小米 HyperOS / MIUI：应用信息 → 自启动（开启）→ 省电策略选「无限制」→ 开启锁屏与悬浮通知。\n'
+                '• OPPO / 一加 ColorOS：应用信息 → 耗电管理开启「允许自启动」与「允许完全后台行为」→ 开启锁屏通知。\n'
+                '• vivo / iQOO OriginOS：应用信息 → 电池选「允许后台高耗电」→ 权限开启「自启动」与锁屏显示。\n'
+                '• 华为 HarmonyOS / 荣耀 MagicOS：设置 → 应用启动管理 → 关闭自动管理并开启自启动与后台活动 → 开启锁屏通知。',
+                style: TextStyle(
+                  fontSize: 12,
+                  height: 1.5,
+                  color: cs.onSurfaceVariant,
+                ),
+              ),
+            ),
+          ],
+        ),
       ],
     );
   }
@@ -557,6 +768,7 @@ class _AppearancePane extends StatelessWidget {
             pickerColor: picked,
             onColorChanged: (c) => picked = c,
             enableAlpha: false,
+            hexInputBar: true,
             labelTypes: const [],
           ),
         ),
@@ -741,45 +953,67 @@ class _AppearancePane extends StatelessWidget {
             runSpacing: 10,
             children: [
               // 简课表默认暖陶土色置首
-              for (final color in [
+              for (final entry in [
                 const Color(0xFFC6613F),
                 ...seedColors.where((c) => c.toARGB32() != 0xFFC6613F),
-              ])
-                InkWell(
-                  onTap: () => settings.setSeedColor(color),
-                  customBorder: const CircleBorder(),
-                  child: Container(
-                    width: 28,
-                    height: 28,
-                    decoration: BoxDecoration(
-                      color: color,
-                      shape: BoxShape.circle,
-                      border:
-                          settings.seedColor.toARGB32() == color.toARGB32()
-                          ? Border.all(color: cs.onSurface, width: 2)
-                          : null,
-                    ),
-                    child: settings.seedColor.toARGB32() == color.toARGB32()
-                        ? const Icon(Icons.check, size: 14, color: Colors.white)
-                        : null,
-                  ),
+              ].indexed)
+                Builder(
+                  builder: (_) {
+                    final idx = entry.$1;
+                    final color = entry.$2;
+                    final selected =
+                        settings.seedColor.toARGB32() == color.toARGB32();
+                    return Semantics(
+                      button: true,
+                      selected: selected,
+                      label: idx == 0 ? '默认赤陶暖棕' : '强调色 ${idx + 1}',
+                      child: InkWell(
+                        onTap: () => settings.setSeedColor(color),
+                        customBorder: const CircleBorder(),
+                        child: Container(
+                          width: 28,
+                          height: 28,
+                          decoration: BoxDecoration(
+                            color: color,
+                            shape: BoxShape.circle,
+                            border: selected
+                                ? Border.all(color: cs.onSurface, width: 2)
+                                : null,
+                          ),
+                          child: selected
+                              ? Icon(
+                                  Icons.check,
+                                  size: 14,
+                                  color: isDarkColor(color.toARGB32())
+                                      ? Colors.white
+                                      : Colors.black,
+                                )
+                              : null,
+                        ),
+                      ),
+                    );
+                  },
                 ),
-              Tooltip(
-                message: '自定义颜色',
-                child: InkWell(
-                  onTap: () => _pickCustomColor(context, settings),
-                  customBorder: const CircleBorder(),
-                  child: Container(
-                    width: 28,
-                    height: 28,
-                    decoration: BoxDecoration(
-                      shape: BoxShape.circle,
-                      border: Border.all(color: ws.subtleBorder, width: 1.2),
-                    ),
-                    child: Icon(
-                      Icons.colorize,
-                      size: 14,
-                      color: cs.onSurfaceVariant,
+              Semantics(
+                button: true,
+                label: '自定义强调色',
+                child: Tooltip(
+                  message: '自定义颜色',
+                  child: InkWell(
+                    onTap: () => _pickCustomColor(context, settings),
+                    customBorder: const CircleBorder(),
+                    child: Container(
+                      width: 28,
+                      height: 28,
+                      decoration: BoxDecoration(
+                        shape: BoxShape.circle,
+                        border: Border.all(color: cs.outline, width: 1.2),
+                      ),
+                      child: Icon(
+                        Icons.colorize,
+                        size: 14,
+                        color: cs.onSurfaceVariant,
+                      ),
                     ),
                   ),
                 ),
@@ -939,14 +1173,17 @@ class _TimetablePaneState extends State<_TimetablePane> {
   }
 
   Future<void> _pickTime(int index, bool isStart) async {
+    if (_saving) return;
     final raw = isStart ? _slots[index].startTime : _slots[index].endTime;
     final parts = raw.split(':');
+    final hour = (parts.length == 2 ? int.tryParse(parts[0]) : null) ?? 8;
+    final minute = (parts.length == 2 ? int.tryParse(parts[1]) : null) ?? 0;
     final initial = TimeOfDay(
-      hour: int.tryParse(parts[0]) ?? 8,
-      minute: int.tryParse(parts.length > 1 ? parts[1] : '0') ?? 0,
+      hour: hour.clamp(0, 23),
+      minute: minute.clamp(0, 59),
     );
     final picked = await showTimePicker(context: context, initialTime: initial);
-    if (picked == null) return;
+    if (picked == null || !mounted) return;
     final formatted =
         '${picked.hour.toString().padLeft(2, '0')}:${picked.minute.toString().padLeft(2, '0')}';
     setState(() {
@@ -960,13 +1197,20 @@ class _TimetablePaneState extends State<_TimetablePane> {
   }
 
   void _addSlot() {
+    if (_saving) return;
     final nextPeriod = _slots.isEmpty ? 1 : _slots.last.period + 1;
     var start = '08:00';
     var end = '08:45';
     if (_slots.isNotEmpty) {
       final lastEnd = TimeUtils.parseMinutes(_slots.last.endTime);
-      final sMin = (lastEnd + 10).clamp(0, 23 * 60 + 10);
-      final eMin = (sMin + 45).clamp(0, 23 * 60 + 55);
+      // 与移动端 TimeSettingPage 保持一致：严守 23:59 上限，避免倒退重叠或生成非法 "24:xx"
+      const maxMinuteOfDay = 23 * 60 + 59;
+      if (lastEnd >= maxMinuteOfDay - 15) {
+        AppToast.show(context, '最后一节已接近 23:59，无法继续追加时间段', isError: true);
+        return;
+      }
+      final sMin = (lastEnd + 10).clamp(0, maxMinuteOfDay - 1);
+      final eMin = (sMin + 45).clamp(sMin + 1, maxMinuteOfDay);
       start =
           '${(sMin ~/ 60).toString().padLeft(2, '0')}:${(sMin % 60).toString().padLeft(2, '0')}';
       end =
@@ -979,7 +1223,7 @@ class _TimetablePaneState extends State<_TimetablePane> {
   }
 
   void _removeSlot(int index) {
-    if (_slots.length <= 1) return;
+    if (_saving || _slots.length <= 1) return;
     setState(() {
       _slots.removeAt(index);
       for (int i = 0; i < _slots.length; i++) {
@@ -1477,18 +1721,8 @@ class _DataPane extends StatelessWidget {
         },
       );
       if (ok != true || !context.mounted) return;
-      WorkspaceProvider? workspace;
-      CloudSyncProvider? cloud;
-      try {
-        workspace = context.read<WorkspaceProvider>();
-      } on ProviderNotFoundException {
-        workspace = null;
-      }
-      try {
-        cloud = context.read<CloudSyncProvider>();
-      } on ProviderNotFoundException {
-        cloud = null;
-      }
+      final workspace = context.tryRead<WorkspaceProvider>();
+      final cloud = context.tryRead<CloudSyncProvider>();
       final res = await provider.importJson(content);
       await workspace?.refresh();
       await cloud?.refreshPendingDirtyCount();
@@ -1560,7 +1794,7 @@ class _DataPane extends StatelessWidget {
           children: [
             _PrefRow(
               title: '导入 WakeUp 课表 (.bin)',
-              subtitle: '纯 Dart 本地解析，自动创建独立新学期且不覆盖现有数据',
+              subtitle: '本地离线解析，自动创建独立新学期且不覆盖现有数据',
               trailing: FilledButton.tonalIcon(
                 onPressed: () => WakeupBinImportHelper.importFromWakeupBin(
                   context,
@@ -1590,22 +1824,28 @@ class _DataPane extends StatelessWidget {
             ),
             _PrefRow(
               title: '导出系统日历 (.ics)',
-              subtitle: '标准 RFC 5545 日历，支持课程与 DDL/考试一键导入 Apple / Google / Outlook 日历',
+              subtitle: '标准日历格式，支持课程与 DDL/考试一键导入 Apple / Google / Outlook 日历',
               trailing: OutlinedButton(
                 onPressed: () {
-                  WorkspaceProvider? ws;
-                  try {
-                    ws = context.read<WorkspaceProvider>();
-                  } on ProviderNotFoundException {
-                    ws = null;
-                  }
                   IcsExportService.exportInteractive(
                     context,
                     schedule: provider,
-                    workspace: ws,
+                    workspace: context.tryRead<WorkspaceProvider>(),
                   );
                 },
                 child: const Text('导出 .ics'),
+              ),
+            ),
+            _PrefRow(
+              title: '导入系统日历 (.ics)',
+              subtitle: '离线解析标准日历文件，追加导入课程排课与 DDL / 考试到当前学期',
+              trailing: OutlinedButton(
+                onPressed: () => IcsImportHelper.importFromIcs(
+                  context,
+                  provider,
+                  workspaceProvider: context.tryRead<WorkspaceProvider>(),
+                ),
+                child: const Text('导入 .ics'),
               ),
             ),
             _PrefRow(
@@ -1634,7 +1874,10 @@ class _DataPane extends StatelessWidget {
                     context: context,
                     builder: (ctx) => AlertDialog(
                       title: const Text('替换为全量演示数据？'),
-                      content: const Text('此操作将清空当前所有本地课表与记录，并载入全新演示工作台数据。'),
+                      content: const Text(
+                        '此操作将清空当前所有本地课表与记录，并载入全新演示工作台数据。'
+                        '执行前若检测到现有学习数据，将自动保存一份本地安全恢复点以便随时回滚。',
+                      ),
                       actions: [
                         TextButton(
                           onPressed: () => Navigator.pop(ctx, false),
@@ -1648,9 +1891,19 @@ class _DataPane extends StatelessWidget {
                     ),
                   );
                   if (ok != true || !context.mounted) return;
-                  await provider.resetToDemoWorkspace();
+                  final workspace = context.tryRead<WorkspaceProvider>();
+                  final cloud = context.tryRead<CloudSyncProvider>();
+                  final restorePointPath =
+                      await provider.resetToDemoWorkspace();
+                  await workspace?.refresh();
+                  await cloud?.refreshPendingDirtyCount();
                   if (context.mounted) {
-                    AppToast.show(context, '已载入 2026 秋季全量体验数据');
+                    AppToast.show(
+                      context,
+                      restorePointPath != null
+                          ? '已载入 2026 秋季全量体验数据（已自动保存原数据本地安全恢复点）'
+                          : '已载入 2026 秋季全量体验数据',
+                    );
                   }
                 },
                 child: const Text('一键载入'),
@@ -1749,12 +2002,7 @@ class _AiAndSyncPaneState extends State<_AiAndSyncPane> {
     }
     if (!mounted) return;
 
-    CloudSyncProvider? cloud;
-    try {
-      cloud = context.read<CloudSyncProvider>();
-    } on ProviderNotFoundException {
-      cloud = null;
-    }
+    final cloud = context.tryRead<CloudSyncProvider>();
 
     final config = s.buildAiGatewayConfig(
       userAccessToken: cloud?.session?.accessToken,
@@ -1830,12 +2078,7 @@ class _AiAndSyncPaneState extends State<_AiAndSyncPane> {
     final cs = Theme.of(context).colorScheme;
     final ws = WorkspaceColors.of(context);
     final settings = context.watch<SettingsProvider>();
-    CloudSyncProvider? cloud;
-    try {
-      cloud = context.watch<CloudSyncProvider>();
-    } on ProviderNotFoundException {
-      cloud = null;
-    }
+    final cloud = context.tryWatch<CloudSyncProvider>();
 
     final loggedIn = cloud?.isLoggedIn ?? false;
     final isSyncing = cloud?.status == CloudSyncStatus.syncing;
@@ -1851,7 +2094,7 @@ class _AiAndSyncPaneState extends State<_AiAndSyncPane> {
 
         // ── 1. 账号与多端云同步 ──
         _PrefGroup(
-          title: '账号与多端同步（Supabase / PostgreSQL）',
+          title: '账号与多端云同步',
           children: [
             if (loggedIn && cloud != null)
               _PrefRow(
@@ -1884,7 +2127,7 @@ class _AiAndSyncPaneState extends State<_AiAndSyncPane> {
                       )
                     else
                       FilledButton.tonalIcon(
-                        onPressed: isSyncing ? null : () => _syncNow(cloud!),
+                        onPressed: isSyncing ? null : () => _syncNow(cloud),
                         icon: isSyncing
                             ? const SizedBox(
                                 width: 13,
@@ -1899,7 +2142,7 @@ class _AiAndSyncPaneState extends State<_AiAndSyncPane> {
                     OutlinedButton(
                       onPressed: isSyncing
                           ? null
-                          : () => _confirmSignOut(cloud!),
+                          : () => _confirmSignOut(cloud),
                       child: const Text('退出'),
                     ),
                   ],
@@ -1909,7 +2152,7 @@ class _AiAndSyncPaneState extends State<_AiAndSyncPane> {
               _PrefRow(
                 title: '本地离线模式',
                 subtitle:
-                    '所有数据默认保存在本地 SQLite v7；登录后自动合并离线数据并支持 Android / Windows 双向同步',
+                    '所有数据默认保存在本地数据库；登录后自动合并离线数据并支持 Android / Windows 双向同步',
                 trailing: FilledButton.icon(
                   onPressed: () => AccountAuthDialog.show(
                     context,
@@ -2075,8 +2318,8 @@ class _AiAndSyncPaneState extends State<_AiAndSyncPane> {
                         const SizedBox(height: 2),
                         Text(
                           isServerMode
-                              ? '经由服务端 Edge Function 代理调用 DeepSeek，客户端零密钥暴露'
-                              : '直连你自己的 DeepSeek / 百炼 / OpenAI 兼容接口（BYOK）',
+                              ? '由云端服务安全代理调用 AI，无需在设备上保存个人密钥'
+                              : '直连你自己的 DeepSeek / 百炼 / OpenAI 兼容接口（自备模型密钥）',
                           style: TextStyle(
                             fontSize: 12,
                             color: cs.onSurfaceVariant,
@@ -2132,7 +2375,7 @@ class _AiAndSyncPaneState extends State<_AiAndSyncPane> {
                           Expanded(
                             child: Text(
                               ready
-                                  ? '已就绪：使用当前云端账号 JWT 鉴权（自动续期），享每日免费 AI 问答、识图与出题配额$quotaText。'
+                                  ? '已就绪：使用当前云端账号安全验证（自动续期），享每日免费 AI 问答、识图与出题配额$quotaText。'
                                   : !settings.hasCloudServerConfig
                                   ? '需先在上方配置云端服务地址并登录账号，或切换至「自备 Key」直连 DeepSeek。'
                                   : '请先在上方登录账号以激活官方托管免费额度，或切换至「自备 Key」。',
@@ -2162,7 +2405,7 @@ class _AiAndSyncPaneState extends State<_AiAndSyncPane> {
                   controller: _keyCtrl,
                   obscureText: _obscureKey,
                   decoration: InputDecoration(
-                    labelText: 'API Key（BYOK 自带密钥）',
+                    labelText: 'API Key（自备模型密钥）',
                     hintText: 'sk-...',
                     isDense: true,
                     suffixIcon: IconButton(
@@ -2192,7 +2435,7 @@ class _AiAndSyncPaneState extends State<_AiAndSyncPane> {
                 children: [
                   Expanded(
                     child: Text(
-                      '支持自动补全 /chat/completions；识图导课需模型支持 Vision。',
+                      '将自动补全接口路径；课表识图需选用支持视觉识图的模型。',
                       style: TextStyle(
                         fontSize: 12,
                         color: cs.onSurfaceVariant,
@@ -2306,7 +2549,7 @@ class _AboutPane extends StatelessWidget {
           children: [
             _PrefRow(
               title: '应用版本',
-              subtitle: 'Flutter 3.41+ · Local-First SQLite v7',
+              subtitle: '离线优先 · 本地数据库存储',
               trailing: FutureBuilder<PackageInfo>(
                 future: PackageInfo.fromPlatform(),
                 builder: (context, snapshot) => Text(
@@ -2375,45 +2618,112 @@ class _AboutPane extends StatelessWidget {
   }
 }
 
-/// 桌面级紧凑开关（38×22px，替代 52×32px 移动端巨型 Material Switch）。
-class _DesktopToggleSwitch extends StatelessWidget {
-  const _DesktopToggleSwitch({required this.value, required this.onChanged});
+/// 桌面级紧凑开关（38×22px，替代 52×32px 移动端巨型 Material Switch；完整支持键盘焦点、Enter/Space 切换、WCAG >= 3:1 焦点环与减弱动效）。
+class _DesktopToggleSwitch extends StatefulWidget {
+  const _DesktopToggleSwitch({
+    required this.value,
+    required this.onChanged,
+    this.semanticLabel,
+  });
 
   final bool value;
   final ValueChanged<bool> onChanged;
+  final String? semanticLabel;
+
+  @override
+  State<_DesktopToggleSwitch> createState() => _DesktopToggleSwitchState();
+}
+
+class _DesktopToggleSwitchState extends State<_DesktopToggleSwitch> {
+  bool _focused = false;
+
+  void _toggle() => widget.onChanged(!widget.value);
 
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
     final ws = WorkspaceColors.of(context);
-    return MouseRegion(
-      cursor: SystemMouseCursors.click,
-      child: GestureDetector(
-        onTap: () => onChanged(!value),
-        child: AnimatedContainer(
-          duration: const Duration(milliseconds: 140),
-          curve: Curves.easeOutCubic,
-          width: 38,
-          height: 22,
-          padding: const EdgeInsets.all(2.5),
-          decoration: BoxDecoration(
-            color: value ? cs.primary : cs.onSurface.withValues(alpha: 0.16),
-            borderRadius: BorderRadius.circular(AppRadius.full),
-            border: Border.all(
-              color: value ? cs.primary : ws.subtleBorder,
-              width: 0.75,
-            ),
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final animDuration = AppMotion.duration(
+      context,
+      const Duration(milliseconds: 140),
+    );
+    final thumbColor = widget.value
+        ? cs.onPrimary
+        : (isDark ? const Color(0xFFEAE7E0) : Colors.white);
+
+    return Semantics(
+      toggled: widget.value,
+      enabled: true,
+      label: widget.semanticLabel,
+      onTap: _toggle,
+      child: FocusableActionDetector(
+        enabled: true,
+        mouseCursor: SystemMouseCursors.click,
+        shortcuts: const <ShortcutActivator, Intent>{
+          SingleActivator(LogicalKeyboardKey.enter): ActivateIntent(),
+          SingleActivator(LogicalKeyboardKey.space): ActivateIntent(),
+        },
+        actions: <Type, Action<Intent>>{
+          ActivateIntent: CallbackAction<ActivateIntent>(
+            onInvoke: (_) {
+              _toggle();
+              return null;
+            },
           ),
-          child: AnimatedAlign(
-            duration: const Duration(milliseconds: 140),
+        },
+        onFocusChange: (focused) {
+          if (_focused != focused) {
+            setState(() => _focused = focused);
+          }
+        },
+        child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTap: _toggle,
+          child: AnimatedContainer(
+            duration: animDuration,
             curve: Curves.easeOutCubic,
-            alignment: value ? Alignment.centerRight : Alignment.centerLeft,
-            child: Container(
-              width: 15.5,
-              height: 15.5,
-              decoration: const BoxDecoration(
-                color: Colors.white,
-                shape: BoxShape.circle,
+            padding: const EdgeInsets.all(2),
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(AppRadius.full),
+              border: Border.all(
+                color: _focused ? cs.primary : Colors.transparent,
+                width: 2,
+              ),
+            ),
+            child: AnimatedContainer(
+              duration: animDuration,
+              curve: Curves.easeOutCubic,
+              width: 38,
+              height: 22,
+              padding: const EdgeInsets.all(2.5),
+              decoration: BoxDecoration(
+                color: widget.value
+                    ? cs.primary
+                    : cs.onSurface.withValues(alpha: 0.16),
+                borderRadius: BorderRadius.circular(AppRadius.full),
+                border: Border.all(
+                  color: widget.value ? cs.primary : cs.outline,
+                  width: 0.85,
+                ),
+              ),
+              child: AnimatedAlign(
+                duration: animDuration,
+                curve: Curves.easeOutCubic,
+                alignment: widget.value
+                    ? Alignment.centerRight
+                    : Alignment.centerLeft,
+                child: Container(
+                  width: 15.5,
+                  height: 15.5,
+                  decoration: BoxDecoration(
+                    color: thumbColor,
+                    shape: BoxShape.circle,
+                    border: widget.value
+                        ? null
+                        : Border.all(color: ws.subtleBorder, width: 0.5),
+                  ),
+                ),
               ),
             ),
           ),

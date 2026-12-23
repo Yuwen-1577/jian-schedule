@@ -151,6 +151,30 @@ class _RestorePointsDialogState extends State<RestorePointsDialog> {
 
   Future<void> _deletePoint(LocalRestorePointInfo point) async {
     if (_busyPath != null) return;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('确认删除此安全恢复点？'),
+        content: Text(
+          '将永久删除 ${DateFormat('yyyy-MM-dd HH:mm:ss').format(point.createdAt)} 的本地安全快照，删除后无法恢复。',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('取消'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            style: TextButton.styleFrom(
+              foregroundColor: Theme.of(ctx).colorScheme.error,
+            ),
+            child: const Text('确认删除'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+
     setState(() => _busyPath = point.path);
     try {
       final schedule = context.read<ScheduleProvider>();

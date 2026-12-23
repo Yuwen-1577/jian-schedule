@@ -362,6 +362,8 @@ void main() {
         await tester.tap(find.text('OPEN_TASK'));
         await tester.pumpAndSettle();
         await tester.enterText(find.byType(TextField).first, '不能丢失的实验 DDL');
+        await tester.ensureVisible(find.text('保存任务'));
+        await tester.pumpAndSettle();
         await tester.tap(find.text('保存任务'));
         await tester.pumpAndSettle();
         expect(find.text('新建日程任务'), findsOneWidget);
@@ -369,6 +371,8 @@ void main() {
         expect(find.text('不能丢失的实验 DDL'), findsOneWidget);
 
         shouldFail = false;
+        await tester.ensureVisible(find.text('保存任务'));
+        await tester.pumpAndSettle();
         await tester.tap(find.text('保存任务'));
         await tester.pumpAndSettle();
         expect(find.text('新建日程任务'), findsNothing);

@@ -20,6 +20,7 @@ class ThemeSection extends StatelessWidget {
             pickerColor: pickerColor,
             onColorChanged: (color) => pickerColor = color,
             enableAlpha: false,
+            hexInputBar: true,
             labelTypes: const [],
           ),
         ),

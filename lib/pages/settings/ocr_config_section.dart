@@ -9,6 +9,7 @@ import '../../providers/workspace_provider.dart';
 import '../../services/ai_gateway_service.dart';
 import '../../services/server_contracts.dart';
 import '../../theme/app_theme.dart';
+import '../../utils/provider_extensions.dart';
 import '../../widgets/app_toast.dart';
 import '../../widgets/server_health_dialog.dart';
 import '../../widgets/sync_conflicts_dialog.dart';
@@ -143,12 +144,7 @@ class _OcrConfigSectionState extends State<OcrConfigSection> {
 
   Future<void> _testAiConnection() async {
     final settings = context.read<SettingsProvider>();
-    CloudSyncProvider? cloud;
-    try {
-      cloud = context.read<CloudSyncProvider>();
-    } on ProviderNotFoundException {
-      cloud = null;
-    }
+    final cloud = context.tryRead<CloudSyncProvider>();
     final config = settings.buildAiGatewayConfig(
       userAccessToken: cloud?.session?.accessToken,
     );
@@ -227,7 +223,7 @@ class _OcrConfigSectionState extends State<OcrConfigSection> {
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               Text(
-                '统一支持「官方托管额度」与「自备 API Key (BYOK)」双模式，同时驱动课表识图与 Markdown 提纲出题。',
+                '统一支持「官方托管额度」与「自备模型密钥」双模式，同时驱动课表识图与 Markdown 提纲出题。',
                 style: TextStyle(fontWeight: FontWeight.bold),
               ),
               SizedBox(height: 12),
@@ -253,12 +249,7 @@ class _OcrConfigSectionState extends State<OcrConfigSection> {
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
     final settings = context.watch<SettingsProvider>();
-    CloudSyncProvider? cloud;
-    try {
-      cloud = context.watch<CloudSyncProvider>();
-    } on ProviderNotFoundException {
-      cloud = null;
-    }
+    final cloud = context.tryWatch<CloudSyncProvider>();
 
     final loggedIn = cloud?.isLoggedIn ?? false;
     final isSyncing = cloud?.status == CloudSyncStatus.syncing;
@@ -311,7 +302,7 @@ class _OcrConfigSectionState extends State<OcrConfigSection> {
                           child: const Text('重登'),
                         )
                       : FilledButton.tonal(
-                          onPressed: isSyncing ? null : () => _syncNow(cloud!),
+                          onPressed: isSyncing ? null : () => _syncNow(cloud),
                           child: Text(isSyncing ? '同步中' : '同步'),
                         ),
                 ),
@@ -333,7 +324,7 @@ class _OcrConfigSectionState extends State<OcrConfigSection> {
                   leading: Icon(Icons.logout_rounded, color: cs.error),
                   title: Text('退出账号', style: TextStyle(color: cs.error)),
                   subtitle: const Text('仅断开同步凭证，不删除本机数据'),
-                  onTap: isSyncing ? null : () => _confirmSignOut(cloud!),
+                  onTap: isSyncing ? null : () => _confirmSignOut(cloud),
                 ),
               ] else
                 ListTile(

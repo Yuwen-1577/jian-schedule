@@ -185,6 +185,52 @@ class _TodayWorkspacePageState extends State<TodayWorkspacePage>
     }
   }
 
+  Widget _buildWorkspaceErrorBanner(
+    BuildContext context,
+    WorkspaceProvider ws,
+  ) {
+    final cs = Theme.of(context).colorScheme;
+    final wsColors = WorkspaceColors.of(context);
+    return Semantics(
+      liveRegion: true,
+      container: true,
+      child: Container(
+        padding: const EdgeInsets.symmetric(
+          horizontal: Gap.md,
+          vertical: Gap.sm,
+        ),
+        decoration: BoxDecoration(
+          color: wsColors.urgentBg,
+          borderRadius: BorderRadius.circular(AppRadius.sm),
+          border: Border.all(
+            color: wsColors.urgent.withValues(alpha: 0.35),
+            width: 0.75,
+          ),
+        ),
+        child: Row(
+          children: [
+            Icon(Icons.error_outline, size: 18, color: wsColors.urgent),
+            const SizedBox(width: Gap.sm),
+            Expanded(
+              child: Text(
+                ws.loadError!,
+                style: TextStyle(fontSize: 12.5, color: cs.onSurface),
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+              ),
+            ),
+            const SizedBox(width: Gap.sm),
+            TextButton.icon(
+              onPressed: ws.loading ? null : ws.refresh,
+              icon: const Icon(Icons.refresh, size: 15),
+              label: const Text('重试'),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final schedule = context.watch<ScheduleProvider>();
@@ -605,56 +651,73 @@ class _TodayWorkspacePageState extends State<TodayWorkspacePage>
                         ),
                         child: Row(
                           children: [
-                            InkWell(
-                              borderRadius: BorderRadius.circular(5),
-                              onTap: () => setState(() {
-                                _quickKind = _quickKind == TaskEventKind.ddl
-                                    ? TaskEventKind.exam
-                                    : TaskEventKind.ddl;
-                              }),
-                              child: Container(
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 7,
-                                  vertical: 3,
-                                ),
-                                decoration: BoxDecoration(
-                                  color: _quickKind == TaskEventKind.exam
-                                      ? wsColors.examBg
-                                      : cs.primary.withValues(alpha: 0.1),
-                                  borderRadius: BorderRadius.circular(5),
-                                ),
-                                child: Text(
-                                  _quickKind == TaskEventKind.exam
-                                      ? '考试'
-                                      : 'DDL',
-                                  style: TextStyle(
-                                    fontSize: 11,
-                                    fontWeight: FontWeight.w700,
-                                    color: _quickKind == TaskEventKind.exam
-                                        ? wsColors.exam
-                                        : cs.primary,
+                            Tooltip(
+                              message: '点击切换任务类型（DDL / 考试）',
+                              child: Semantics(
+                                button: true,
+                                label:
+                                    '任务类型：${_quickKind == TaskEventKind.exam ? '考试' : '作业 DDL'}，点击切换',
+                                child: ExcludeSemantics(
+                                  child: InkWell(
+                                    borderRadius: BorderRadius.circular(5),
+                                    onTap: () => setState(() {
+                                      _quickKind =
+                                          _quickKind == TaskEventKind.ddl
+                                          ? TaskEventKind.exam
+                                          : TaskEventKind.ddl;
+                                    }),
+                                    child: Container(
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 7,
+                                        vertical: 3,
+                                      ),
+                                      decoration: BoxDecoration(
+                                        color: _quickKind == TaskEventKind.exam
+                                            ? wsColors.examBg
+                                            : cs.primary.withValues(
+                                                alpha: 0.1,
+                                              ),
+                                        borderRadius: BorderRadius.circular(5),
+                                      ),
+                                      child: Text(
+                                        _quickKind == TaskEventKind.exam
+                                            ? '考试'
+                                            : 'DDL',
+                                        style: TextStyle(
+                                          fontSize: 11,
+                                          fontWeight: FontWeight.w700,
+                                          color:
+                                              _quickKind == TaskEventKind.exam
+                                              ? wsColors.exam
+                                              : cs.primary,
+                                        ),
+                                      ),
+                                    ),
                                   ),
                                 ),
                               ),
                             ),
                             const SizedBox(width: 10),
                             Expanded(
-                              child: TextField(
-                                controller: _quickAddCtrl,
-                                style: const TextStyle(fontSize: 13),
-                                decoration: const InputDecoration(
-                                  hintText: '快速记一条任务（默认明晚截止），回车保存…',
-                                  hintStyle: TextStyle(fontSize: 12.5),
-                                  border: InputBorder.none,
-                                  enabledBorder: InputBorder.none,
-                                  focusedBorder: InputBorder.none,
-                                  filled: false,
-                                  isDense: true,
-                                  contentPadding: EdgeInsets.symmetric(
-                                    vertical: 8,
+                              child: Semantics(
+                                label: '快速添加任务标题',
+                                child: TextField(
+                                  controller: _quickAddCtrl,
+                                  style: const TextStyle(fontSize: 13),
+                                  decoration: const InputDecoration(
+                                    hintText: '快速记一条任务（默认明晚截止），回车保存…',
+                                    hintStyle: TextStyle(fontSize: 12.5),
+                                    border: InputBorder.none,
+                                    enabledBorder: InputBorder.none,
+                                    focusedBorder: InputBorder.none,
+                                    filled: false,
+                                    isDense: true,
+                                    contentPadding: EdgeInsets.symmetric(
+                                      vertical: 8,
+                                    ),
                                   ),
+                                  onSubmitted: (_) => _submitQuickTask(context),
                                 ),
-                                onSubmitted: (_) => _submitQuickTask(context),
                               ),
                             ),
                             IconButton(
@@ -680,19 +743,32 @@ class _TodayWorkspacePageState extends State<TodayWorkspacePage>
                       ),
                       const SizedBox(height: 14),
 
+                      if (ws.loadError != null) ...[
+                        _buildWorkspaceErrorBanner(context, ws),
+                        const SizedBox(height: 12),
+                      ],
+
                       if (pendingTasks.isEmpty && doneTasks.isEmpty)
-                        Padding(
-                          padding: const EdgeInsets.symmetric(vertical: 28),
-                          child: Center(
-                            child: Text(
-                              '当前没有待办 DDL 或考试安排',
-                              style: TextStyle(
-                                fontSize: 13,
-                                color: cs.onSurfaceVariant,
+                        if (ws.loadError != null)
+                          const SizedBox.shrink()
+                        else if (ws.loading)
+                          const Padding(
+                            padding: EdgeInsets.symmetric(vertical: 28),
+                            child: Center(child: CircularProgressIndicator()),
+                          )
+                        else
+                          Padding(
+                            padding: const EdgeInsets.symmetric(vertical: 28),
+                            child: Center(
+                              child: Text(
+                                '当前没有待办 DDL 或考试安排',
+                                style: TextStyle(
+                                  fontSize: 13,
+                                  color: cs.onSurfaceVariant,
+                                ),
                               ),
                             ),
-                          ),
-                        )
+                          )
                       else ...[
                         for (final task in pendingTasks) ...[
                           TaskEventRowCard(
@@ -712,33 +788,43 @@ class _TodayWorkspacePageState extends State<TodayWorkspacePage>
                         ],
                         if (doneTasks.isNotEmpty) ...[
                           const SizedBox(height: 10),
-                          InkWell(
-                            borderRadius: BorderRadius.circular(5),
-                            onTap: () => setState(
-                              () => _showCompleted = !_showCompleted,
-                            ),
-                            child: Padding(
-                              padding: const EdgeInsets.symmetric(vertical: 4),
-                              child: Row(
-                                children: [
-                                  Icon(
-                                    _showCompleted
-                                        ? Icons.keyboard_arrow_down
-                                        : Icons.keyboard_arrow_right,
-                                    size: 16,
-                                    color: cs.onSurfaceVariant,
+                          Semantics(
+                            button: true,
+                            toggled: _showCompleted,
+                            label:
+                                '${_showCompleted ? '收起' : '展开'}已完成任务，共 ${doneTasks.length} 项',
+                            child: ExcludeSemantics(
+                              child: InkWell(
+                                borderRadius: BorderRadius.circular(5),
+                                onTap: () => setState(
+                                  () => _showCompleted = !_showCompleted,
+                                ),
+                                child: Padding(
+                                  padding: const EdgeInsets.symmetric(
+                                    vertical: 4,
                                   ),
-                                  const SizedBox(width: 4),
-                                  Text(
-                                    '已完成 (${doneTasks.length})',
-                                    style: TextStyle(
-                                      fontSize: 12,
-                                      fontWeight: FontWeight.w500,
-                                      color: cs.onSurfaceVariant,
-                                      fontFeatures: tabularFigureFeatures,
-                                    ),
+                                  child: Row(
+                                    children: [
+                                      Icon(
+                                        _showCompleted
+                                            ? Icons.keyboard_arrow_down
+                                            : Icons.keyboard_arrow_right,
+                                        size: 16,
+                                        color: cs.onSurfaceVariant,
+                                      ),
+                                      const SizedBox(width: 4),
+                                      Text(
+                                        '已完成 (${doneTasks.length})',
+                                        style: TextStyle(
+                                          fontSize: 12,
+                                          fontWeight: FontWeight.w500,
+                                          color: cs.onSurfaceVariant,
+                                          fontFeatures: tabularFigureFeatures,
+                                        ),
+                                      ),
+                                    ],
                                   ),
-                                ],
+                                ),
                               ),
                             ),
                           ),
@@ -896,9 +982,15 @@ class _TodayWorkspacePageState extends State<TodayWorkspacePage>
                   ),
                 ),
                 const SizedBox(height: Gap.xl),
+                if (ws.loadError != null) ...[
+                  _buildWorkspaceErrorBanner(context, ws),
+                  const SizedBox(height: Gap.md),
+                ],
                 _UpcomingTasksPanel(
                   tasks: ws.tasks,
                   subjects: ws.subjects,
+                  loading: ws.loading,
+                  hasError: ws.loadError != null,
                   onToggle: (t) => _toggleTask(context, t),
                   onEdit: (t) => _editTask(context, t),
                   onDelete: (t) => deleteTaskEventWithUndo(context, ws, t),
@@ -1102,10 +1194,12 @@ class _NowNextBanner extends StatelessWidget {
         ? '下一节 · $untilStartMin 分钟后'
         : '下一节 · ${untilStartMin ~/ 60} 小时 ${untilStartMin % 60} 分后';
 
-    return Material(
-      color: ws.cardBg,
-      borderRadius: BorderRadius.circular(10),
-      child: InkWell(
+    return Semantics(
+      button: active.subjectId != null,
+      child: Material(
+        color: ws.cardBg,
+        borderRadius: BorderRadius.circular(10),
+        child: InkWell(
         borderRadius: BorderRadius.circular(10),
         onTap: active.subjectId != null
             ? () => onOpenSubject(active.subjectId)
@@ -1194,6 +1288,7 @@ class _NowNextBanner extends StatelessWidget {
             ],
           ),
         ),
+      ),
       ),
     );
   }
@@ -1439,6 +1534,8 @@ class _UpcomingTasksPanel extends StatelessWidget {
   const _UpcomingTasksPanel({
     required this.tasks,
     required this.subjects,
+    this.loading = false,
+    this.hasError = false,
     required this.onToggle,
     required this.onEdit,
     required this.onDelete,
@@ -1447,6 +1544,8 @@ class _UpcomingTasksPanel extends StatelessWidget {
 
   final List<TaskEvent> tasks;
   final List<SubjectSummary> subjects;
+  final bool loading;
+  final bool hasError;
   final ValueChanged<TaskEvent> onToggle;
   final ValueChanged<TaskEvent> onEdit;
   final ValueChanged<TaskEvent> onDelete;
@@ -1486,34 +1585,42 @@ class _UpcomingTasksPanel extends StatelessWidget {
         ),
         const SizedBox(height: Gap.xs),
         if (tasks.isEmpty)
-          Card(
-            child: Padding(
-              padding: const EdgeInsets.all(Gap.xl),
-              child: Column(
-                children: [
-                  Icon(
-                    Icons.task_alt_outlined,
-                    size: 32,
-                    color: cs.onSurfaceVariant.withValues(alpha: 0.55),
-                  ),
-                  const SizedBox(height: Gap.sm),
-                  const Text(
-                    '近期没有 DDL 或考试倒计时',
-                    style: TextStyle(fontWeight: FontWeight.w600),
-                  ),
-                  const SizedBox(height: 4),
-                  Text(
-                    '记下实验报告、论文截稿与期中期末考试，系统会按紧急程度自动排序。',
-                    textAlign: TextAlign.center,
-                    style: TextStyle(
-                      fontSize: 12.5,
-                      color: cs.onSurfaceVariant,
+          if (hasError)
+            const SizedBox.shrink()
+          else if (loading)
+            const Padding(
+              padding: EdgeInsets.all(Gap.xl),
+              child: Center(child: CircularProgressIndicator()),
+            )
+          else
+            Card(
+              child: Padding(
+                padding: const EdgeInsets.all(Gap.xl),
+                child: Column(
+                  children: [
+                    Icon(
+                      Icons.task_alt_outlined,
+                      size: 32,
+                      color: cs.onSurfaceVariant.withValues(alpha: 0.55),
                     ),
-                  ),
-                ],
+                    const SizedBox(height: Gap.sm),
+                    const Text(
+                      '近期没有 DDL 或考试倒计时',
+                      style: TextStyle(fontWeight: FontWeight.w600),
+                    ),
+                    const SizedBox(height: 4),
+                    Text(
+                      '记下实验报告、论文截稿与期中期末考试，系统会按紧急程度自动排序。',
+                      textAlign: TextAlign.center,
+                      style: TextStyle(
+                        fontSize: 12.5,
+                        color: cs.onSurfaceVariant,
+                      ),
+                    ),
+                  ],
+                ),
               ),
-            ),
-          )
+            )
         else ...[
           for (final task in pending) ...[
             TaskEventRowCard(

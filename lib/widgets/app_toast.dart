@@ -17,12 +17,18 @@ class AppToast {
   static Timer? _dismissTimer;
   static Duration _activeDuration = const Duration(milliseconds: 2600);
 
+  static const Duration defaultDuration = Duration(milliseconds: 2600);
+  static const Duration defaultErrorDuration = Duration(milliseconds: 4000);
+
+  @visibleForTesting
+  static Duration get activeDuration => _activeDuration;
+
   static void show(
     BuildContext context,
     String message, {
     String? actionLabel,
     VoidCallback? onAction,
-    Duration duration = const Duration(milliseconds: 2600),
+    Duration? duration,
     bool isError = false,
     OverlayState? overlay,
   }) {
@@ -33,7 +39,9 @@ class AppToast {
     dismiss();
 
     final wide = isDesktopSize(MediaQuery.sizeOf(context));
-    _activeDuration = duration;
+    final effectiveDuration =
+        duration ?? (isError ? defaultErrorDuration : defaultDuration);
+    _activeDuration = effectiveDuration;
     late final OverlayEntry entry;
     entry = OverlayEntry(
       builder: (ctx) => _ToastOverlayWidget(
@@ -60,7 +68,7 @@ class AppToast {
 
     _activeEntry = entry;
     targetOverlay.insert(entry);
-    _dismissTimer = Timer(duration, dismiss);
+    _dismissTimer = Timer(effectiveDuration, dismiss);
   }
 
   static void dismiss() {
@@ -147,7 +155,7 @@ class _ToastOverlayWidgetState extends State<_ToastOverlayWidget>
     final safePadding = MediaQuery.paddingOf(context);
 
     final bg = widget.isError
-        ? ws.urgent
+        ? (isDark ? const Color(0xFFB33225) : ws.urgent)
         : (isDark ? const Color(0xFF2B2A27) : const Color(0xFF23221F));
     const fg = Color(0xFFF6F4EE);
     final actionColor = widget.isError
@@ -186,15 +194,21 @@ class _ToastOverlayWidgetState extends State<_ToastOverlayWidget>
               ),
               child: Row(
                 mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: widget.isError
+                    ? CrossAxisAlignment.start
+                    : CrossAxisAlignment.center,
                 children: [
-                  Icon(
-                    widget.isError
-                        ? Icons.error_outline
-                        : Icons.check_circle_outline,
-                    size: 16,
-                    color: widget.isError
-                        ? Colors.white
-                        : const Color(0xFF7AD3A2),
+                  Padding(
+                    padding: EdgeInsets.only(top: widget.isError ? 1.5 : 0),
+                    child: Icon(
+                      widget.isError
+                          ? Icons.error_outline
+                          : Icons.check_circle_outline,
+                      size: 16,
+                      color: widget.isError
+                          ? Colors.white
+                          : const Color(0xFF7AD3A2),
+                    ),
                   ),
                   const SizedBox(width: 9),
                   Flexible(
@@ -206,7 +220,7 @@ class _ToastOverlayWidgetState extends State<_ToastOverlayWidget>
                         height: 1.3,
                         fontWeight: FontWeight.w500,
                       ),
-                      maxLines: 2,
+                      maxLines: widget.isError ? 4 : 2,
                       overflow: TextOverflow.ellipsis,
                     ),
                   ),

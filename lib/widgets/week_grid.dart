@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
@@ -6,6 +7,8 @@ import '../models/course.dart';
 import '../models/time_slot.dart';
 import '../providers/schedule_provider.dart';
 import '../providers/settings_provider.dart';
+import '../services/ocr_import_helper.dart';
+import '../services/wakeup_bin_import_helper.dart';
 import '../theme/app_theme.dart';
 import '../utils/constants.dart';
 import '../utils/time_utils.dart';
@@ -23,6 +26,8 @@ class WeekGrid extends StatefulWidget {
   final ValueChanged<String>? onOpenSubject;
   final void Function(Course course, Offset globalPosition)?
   onSecondaryTapCourse;
+  final VoidCallback? onImportWakeupBin;
+  final VoidCallback? onImportOcr;
 
   /// 可选时钟注入（用于单元测试验证跨分钟/跨天自动刷新，P2-4.2）。
   final DateTime Function()? clock;
@@ -34,6 +39,8 @@ class WeekGrid extends StatefulWidget {
     this.onSelectCourse,
     this.onOpenSubject,
     this.onSecondaryTapCourse,
+    this.onImportWakeupBin,
+    this.onImportOcr,
     this.clock,
   });
 
@@ -84,7 +91,9 @@ class _WeekGridState extends State<WeekGrid> with WidgetsBindingObserver {
   Widget build(BuildContext context) {
     final provider = context.watch<ScheduleProvider>();
     final timeSlots = provider.timeSlots;
-    final showWeekends = context.watch<SettingsProvider>().showWeekends;
+    final settings = context.watch<SettingsProvider>();
+    final showWeekends = settings.showWeekends;
+    final showNonCurrentWeekCourses = settings.showNonCurrentWeekCourses;
     final days = showWeekends ? 7 : 5;
 
     if (timeSlots.isEmpty) {
@@ -118,6 +127,18 @@ class _WeekGridState extends State<WeekGrid> with WidgetsBindingObserver {
       days,
       (index) => provider.getCoursesForDay(widget.week, index + 1),
     ).any((courses) => courses.isNotEmpty);
+    final isCompletelyEmpty = provider.courses.isEmpty;
+
+    void handleAddCourse() => CourseEditBottomSheet.show(
+      context,
+      initialWeeks: widget.week > 16 ? [widget.week] : null,
+    );
+    final handleImportWakeup =
+        widget.onImportWakeupBin ??
+        () => WakeupBinImportHelper.importFromWakeupBin(context, provider);
+    final handleImportOcr =
+        widget.onImportOcr ??
+        () => OcrImportHelper.importFromOcr(context, provider, settings);
 
     return LayoutBuilder(
       builder: (context, constraints) {
@@ -126,6 +147,7 @@ class _WeekGridState extends State<WeekGrid> with WidgetsBindingObserver {
           double.infinity,
         );
         final desktopDensity = availWidth >= 520;
+        final bodyHeight = constraints.maxHeight - dayHeaderHeight;
         return Column(
           children: [
             // 固定的顶部表头
@@ -173,6 +195,8 @@ class _WeekGridState extends State<WeekGrid> with WidgetsBindingObserver {
                               availWidth: availWidth,
                               provider: provider,
                               now: _now,
+                              showNonCurrentWeekCourses:
+                                  showNonCurrentWeekCourses,
                               selectedCourseId: widget.selectedCourseId,
                               onSelectCourse: widget.onSelectCourse,
                               onOpenSubject: widget.onOpenSubject,
@@ -183,22 +207,35 @@ class _WeekGridState extends State<WeekGrid> with WidgetsBindingObserver {
                       ],
                     ),
                   ),
-                  if (!hasVisibleCourses &&
-                      (constraints.maxHeight - dayHeaderHeight) >= 110)
+                  if (!hasVisibleCourses && isCompletelyEmpty && bodyHeight >= 180)
                     Positioned(
-                      left: timeColWidth + 8,
+                      left: timeColWidth + 10,
                       right: 12,
-                      bottom: 18,
+                      top: 16,
+                      bottom: 84,
+                      child: Align(
+                        alignment: const Alignment(0, -0.15),
+                        child: SingleChildScrollView(
+                          child: _EmptyWeekFloatingBanner(
+                            week: widget.week,
+                            isCompletelyEmpty: true,
+                            onAddCourse: handleAddCourse,
+                            onImportWakeupBin: handleImportWakeup,
+                            onImportOcr: handleImportOcr,
+                          ),
+                        ),
+                      ),
+                    )
+                  else if (!hasVisibleCourses && bodyHeight >= 140)
+                    Positioned(
+                      left: timeColWidth + 10,
+                      right: desktopDensity ? 100 : 12,
+                      bottom: desktopDensity ? 20 : 78,
                       child: Center(
                         child: _EmptyWeekFloatingBanner(
                           week: widget.week,
-                          isCompletelyEmpty: provider.courses.isEmpty,
-                          onAddCourse: () => CourseEditBottomSheet.show(
-                            context,
-                            initialWeeks: widget.week > 16
-                                ? [widget.week]
-                                : null,
-                          ),
+                          isCompletelyEmpty: false,
+                          onAddCourse: handleAddCourse,
                         ),
                       ),
                     ),
@@ -419,22 +456,114 @@ class _DayHeader extends StatelessWidget {
   }
 }
 
-/// 空周时底部轻量悬浮引导条：不遮挡网格，用户可直接单击空白格建课或点击按钮添加。
+/// 空周/空学期悬浮引导卡：
+/// - 整个学期 0 门课时居中偏上展示，直接提供 WakeUp (.bin)、AI 识图、手动添课三大一键入口，
+///   同时为移动端底部「回第 X 周」药丸与右下角快捷 AI 按钮预留安全间距；
+/// - 仅当前周无课时展示紧凑轻提示，仍不遮挡空白格交互。
 class _EmptyWeekFloatingBanner extends StatelessWidget {
   const _EmptyWeekFloatingBanner({
     required this.week,
     required this.isCompletelyEmpty,
     required this.onAddCourse,
+    this.onImportWakeupBin,
+    this.onImportOcr,
   });
 
   final int week;
   final bool isCompletelyEmpty;
   final VoidCallback onAddCourse;
+  final VoidCallback? onImportWakeupBin;
+  final VoidCallback? onImportOcr;
 
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
     final ws = WorkspaceColors.of(context);
+    if (isCompletelyEmpty) {
+      return Material(
+        color: Colors.transparent,
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 400),
+          child: Container(
+            padding: const EdgeInsets.all(16),
+            decoration: BoxDecoration(
+              color: ws.cardBg.withValues(alpha: 0.96),
+              borderRadius: BorderRadius.circular(14),
+              border: Border.all(color: ws.subtleBorder),
+              boxShadow: [
+                BoxShadow(
+                  color: Colors.black.withValues(alpha: 0.08),
+                  blurRadius: 18,
+                  offset: const Offset(0, 6),
+                ),
+              ],
+            ),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    Icon(
+                      Icons.event_available_outlined,
+                      size: 20,
+                      color: cs.primary,
+                    ),
+                    const SizedBox(width: 8),
+                    const Expanded(
+                      child: Text(
+                        '当前学期还没有课程',
+                        style: TextStyle(
+                          fontSize: 14.5,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 6),
+                Text(
+                  '导入 WakeUp 课表、用 AI 识别课表截图，或直接点击空白格手动排课。',
+                  style: TextStyle(
+                    fontSize: 12.5,
+                    height: 1.45,
+                    color: cs.onSurfaceVariant,
+                  ),
+                ),
+                const SizedBox(height: 12),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: [
+                    if (onImportWakeupBin != null)
+                      FilledButton.icon(
+                        onPressed: onImportWakeupBin,
+                        icon: const Icon(Icons.file_open_outlined, size: 15),
+                        label: const Text('导入 WakeUp (.bin)'),
+                      ),
+                    if (onImportOcr != null)
+                      FilledButton.tonalIcon(
+                        onPressed: onImportOcr,
+                        icon: const Icon(
+                          Icons.document_scanner_outlined,
+                          size: 15,
+                        ),
+                        label: const Text('AI 识图'),
+                      ),
+                    OutlinedButton.icon(
+                      onPressed: onAddCourse,
+                      icon: const Icon(Icons.add, size: 15),
+                      label: const Text('手动添课'),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+    }
+
     return Material(
       color: Colors.transparent,
       child: ConstrainedBox(
@@ -475,9 +604,7 @@ class _EmptyWeekFloatingBanner extends StatelessWidget {
                       ),
                     ),
                     Text(
-                      isCompletelyEmpty
-                          ? '单击空白格预览（再点/双击新建），或导入 WakeUp (.bin)'
-                          : '单击空白格预览，再次点击或双击快速添加课程',
+                      '单击空白格预览，再次点击或双击快速添加课程',
                       style: TextStyle(
                         fontSize: 12,
                         color: cs.onSurfaceVariant,
@@ -571,6 +698,7 @@ class _GridBody extends StatefulWidget {
   final double availWidth;
   final ScheduleProvider provider;
   final DateTime now;
+  final bool showNonCurrentWeekCourses;
   final String? selectedCourseId;
   final ValueChanged<Course>? onSelectCourse;
   final ValueChanged<String>? onOpenSubject;
@@ -586,6 +714,7 @@ class _GridBody extends StatefulWidget {
     required this.availWidth,
     required this.provider,
     required this.now,
+    this.showNonCurrentWeekCourses = false,
     this.selectedCourseId,
     this.onSelectCourse,
     this.onOpenSubject,
@@ -1079,9 +1208,65 @@ class _GridBodyState extends State<_GridBody> {
 
   List<Widget> _buildCourseCards(BuildContext context, double colWidth) {
     final widgets = <Widget>[];
+    final slotWidth = (colWidth - 4.0).clamp(24.0, double.infinity);
 
     for (int d = 1; d <= widget.days; d++) {
       final dayCourses = widget.provider.getCoursesForDay(widget.week, d);
+
+      // 开启「显示非本周课程」时，在不与本周课程冲突的空白时段淡显非本周课程
+      if (widget.showNonCurrentWeekCourses) {
+        final inactiveCandidates = widget.provider.courses
+            .where(
+              (c) =>
+                  c.day == d &&
+                  !c.isActiveInWeek(widget.week) &&
+                  !dayCourses.any((active) => overlaps(active, c)),
+            )
+            .toList()
+          ..sort((a, b) => a.startPeriod.compareTo(b.startPeriod));
+
+        final visibleInactive = <Course>[];
+        for (final candidate in inactiveCandidates) {
+          if (!visibleInactive.any((kept) => overlaps(kept, candidate))) {
+            visibleInactive.add(candidate);
+          }
+        }
+
+        for (final ghost in visibleInactive) {
+          final top = (ghost.startPeriod - 1) * widget.periodHeight;
+          final height = (ghost.duration * widget.periodHeight - 2.0).clamp(
+            24.0,
+            double.infinity,
+          );
+          widgets.add(
+            Positioned(
+              key: ValueKey('ghost_${ghost.id}'),
+              left: (d - 1) * colWidth + 2.0,
+              top: top,
+              width: slotWidth,
+              height: height,
+              child: _NonCurrentWeekCourseCard(
+                course: ghost,
+                width: slotWidth,
+                height: height,
+                selected: widget.selectedCourseId == ghost.id,
+                onTap: () {
+                  if (widget.onSelectCourse != null) {
+                    widget.onSelectCourse!(ghost);
+                  } else {
+                    CourseDetailBottomSheet.show(
+                      context,
+                      course: ghost,
+                      onOpenSubject: widget.onOpenSubject,
+                    );
+                  }
+                },
+              ),
+            ),
+          );
+        }
+      }
+
       if (dayCourses.isEmpty) continue;
 
       final placements = calculatePlacements(dayCourses);
@@ -1093,7 +1278,7 @@ class _GridBodyState extends State<_GridBody> {
             left: (d - 1) * colWidth + 2.0,
             top: 0,
             bottom: 0,
-            width: colWidth - 4.0,
+            width: slotWidth,
             child: _StackedCourseGroup(
               group: group,
               colWidth: colWidth,
@@ -1272,7 +1457,16 @@ class _StackedCourseGroupState extends State<_StackedCourseGroup> {
     final topP = sorted.removeAt(_topIndex);
     sorted.add(topP);
 
-    final width = widget.colWidth - 4.0;
+    final slotWidth = (widget.colWidth - 4.0).clamp(24.0, double.infinity);
+    // CourseCard 自带水平 margin 1.5*2 = 3.0px，计算卡片内容宽时预留该边距，
+    // 并在存在堆叠卡片时整体收缩 totalPeek，保证任何层级的卡片都严格不越界侵入相邻列。
+    final innerWidth = (slotWidth - 3.0).clamp(18.0, double.infinity);
+    final hasStack = widget.group.length > 1;
+    final maxDepth = hasStack ? math.min(sorted.length - 1, 2) : 0;
+    final totalPeek = hasStack ? (innerWidth * 0.10).clamp(3.0, 8.0) : 0.0;
+    final cardWidth = (innerWidth - totalPeek).clamp(18.0, innerWidth);
+    final stepX = maxDepth > 0 ? totalPeek / maxDepth : 0.0;
+
     final animationDuration = MediaQuery.disableAnimationsOf(context)
         ? Duration.zero
         : const Duration(milliseconds: 200);
@@ -1280,7 +1474,7 @@ class _StackedCourseGroupState extends State<_StackedCourseGroup> {
     // 仅当存在 >= 2 门重叠课程时才挂载横滑切牌识别器，避免单张课程卡片吞掉父级 PageView 横向切周手势！
     return GestureDetector(
       behavior: HitTestBehavior.deferToChild,
-      onHorizontalDragEnd: widget.group.length > 1
+      onHorizontalDragEnd: hasStack
           ? (details) {
               final velocity = details.primaryVelocity ?? 0;
               if (velocity > 0) {
@@ -1297,63 +1491,234 @@ class _StackedCourseGroupState extends State<_StackedCourseGroup> {
             }
           : null,
       child: Stack(
-        clipBehavior: Clip.none,
-        children: sorted.map((p) {
-          final isTop = p == topP;
-          final leftOffset = isTop ? 0.0 : p.colOffset * 8.0;
-          final topOffset = isTop ? 0.0 : p.colOffset * 4.0;
-          final scale = isTop ? 1.0 : 0.93;
-          final opacity = isTop ? 1.0 : 0.8;
+        clipBehavior: Clip.hardEdge,
+        children: [
+          for (int idx = 0; idx < sorted.length; idx++)
+            Builder(
+              key: ValueKey(sorted[idx].course.id),
+              builder: (_) {
+                final p = sorted[idx];
+                final isTop = idx == sorted.length - 1;
+                final depth = isTop
+                    ? 0
+                    : (sorted.length - 1 - idx).clamp(1, maxDepth);
+                final leftOffset = depth * stepX;
+                final topOffset = depth * 3.0;
+                final scale = isTop ? 1.0 : 0.96;
+                final opacity = isTop ? 1.0 : 0.78;
 
-          final top =
-              (p.course.startPeriod - 1) * widget.periodHeight + topOffset;
-          final height = p.course.duration * widget.periodHeight - 2.0;
+                final top =
+                    (p.course.startPeriod - 1) * widget.periodHeight +
+                    topOffset;
+                final height =
+                    (p.course.duration * widget.periodHeight - 2.0 - topOffset)
+                        .clamp(22.0, double.infinity);
 
-          return AnimatedPositioned(
-            key: ValueKey(p.course.id),
-            duration: animationDuration,
-            curve: Curves.easeOutCubic,
-            left: leftOffset,
-            top: top,
-            child: AnimatedScale(
-              duration: animationDuration,
-              curve: Curves.easeOutCubic,
-              scale: scale,
-              child: AnimatedOpacity(
-                duration: animationDuration,
-                opacity: opacity,
-                child: CourseCard(
-                  course: p.course,
-                  width: width,
-                  height: height,
-                  selected: widget.selectedCourseId == p.course.id,
-                  stackCount: isTop ? widget.group.length : null,
-                  onStackBadgeTap: isTop && widget.group.length > 1
-                      ? () => _showOverlapPicker(context)
-                      : null,
-                  onSecondaryTap: widget.onSecondaryTapCourse != null
-                      ? (pos) => widget.onSecondaryTapCourse!(p.course, pos)
-                      : null,
-                  onTap: () {
-                    if (!isTop) {
-                      setState(() => _topIndex = widget.group.indexOf(p));
-                    } else if (widget.onSelectCourse != null) {
-                      widget.onSelectCourse!(p.course);
-                    } else {
-                      CourseDetailBottomSheet.show(
-                        widget.parentContext,
+                return AnimatedPositioned(
+                  duration: animationDuration,
+                  curve: Curves.easeOutCubic,
+                  left: leftOffset,
+                  top: top,
+                  child: AnimatedScale(
+                    duration: animationDuration,
+                    curve: Curves.easeOutCubic,
+                    alignment: Alignment.topRight,
+                    scale: scale,
+                    child: AnimatedOpacity(
+                      duration: animationDuration,
+                      opacity: opacity,
+                      child: CourseCard(
                         course: p.course,
-                        onOpenSubject: widget.onOpenSubject,
-                      );
-                    }
-                  },
+                        width: cardWidth,
+                        height: height,
+                        selected: widget.selectedCourseId == p.course.id,
+                        stackCount: isTop ? widget.group.length : null,
+                        onStackBadgeTap: isTop && hasStack
+                            ? () => _showOverlapPicker(context)
+                            : null,
+                        onSecondaryTap: widget.onSecondaryTapCourse != null
+                            ? (pos) =>
+                                widget.onSecondaryTapCourse!(p.course, pos)
+                            : null,
+                        onTap: () {
+                          if (!isTop) {
+                            setState(
+                              () => _topIndex = widget.group.indexOf(p),
+                            );
+                          } else if (widget.onSelectCourse != null) {
+                            widget.onSelectCourse!(p.course);
+                          } else {
+                            CourseDetailBottomSheet.show(
+                              widget.parentContext,
+                              course: p.course,
+                              onOpenSubject: widget.onOpenSubject,
+                            );
+                          }
+                        },
+                      ),
+                    ),
+                  ),
+                );
+              },
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+/// 非本周淡显卡片：虚线边框 + 低饱和浅底 + `[非本周]` 前缀，点击仍可查看课程详情。
+class _NonCurrentWeekCourseCard extends StatelessWidget {
+  const _NonCurrentWeekCourseCard({
+    required this.course,
+    required this.width,
+    required this.height,
+    required this.onTap,
+    this.selected = false,
+  });
+
+  final Course course;
+  final double width;
+  final double height;
+  final VoidCallback onTap;
+  final bool selected;
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    final isDark = cs.brightness == Brightness.dark;
+    final compactPhone = width < 66;
+    final fillColor = selected
+        ? cs.primary.withValues(alpha: isDark ? 0.14 : 0.10)
+        : cs.onSurface.withValues(alpha: isDark ? 0.055 : 0.035);
+    final borderColor = selected
+        ? cs.primary.withValues(alpha: 0.7)
+        : cs.onSurfaceVariant.withValues(alpha: isDark ? 0.34 : 0.28);
+    final textColor = cs.onSurfaceVariant.withValues(alpha: 0.78);
+
+    return Padding(
+      padding: const EdgeInsets.all(1.5),
+      child: Semantics(
+        button: true,
+        selected: selected,
+        label: '非本周课程，${course.name}，${course.formattedWeeks}',
+        child: Material(
+          color: Colors.transparent,
+          child: InkWell(
+            onTap: onTap,
+            borderRadius: BorderRadius.circular(ScheduleDim.courseCardRadius),
+            child: CustomPaint(
+              painter: _DashedRoundedRectPainter(
+                color: borderColor,
+                radius: ScheduleDim.courseCardRadius,
+                strokeWidth: selected ? 1.25 : 0.9,
+              ),
+              child: Container(
+                width: width,
+                height: height,
+                decoration: BoxDecoration(
+                  color: fillColor,
+                  borderRadius: BorderRadius.circular(
+                    ScheduleDim.courseCardRadius,
+                  ),
+                ),
+                padding: EdgeInsets.symmetric(
+                  horizontal: compactPhone ? 3.5 : 6,
+                  vertical: compactPhone ? 3 : 4.5,
+                ),
+                child: ExcludeSemantics(
+                  child: SingleChildScrollView(
+                    physics: const NeverScrollableScrollPhysics(),
+                    child: Column(
+                      crossAxisAlignment: compactPhone
+                          ? CrossAxisAlignment.center
+                          : CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          '[非本周] ${course.name}',
+                          style: TextStyle(
+                            fontSize: compactPhone ? 10.0 : 11.2,
+                            fontWeight: FontWeight.w500,
+                            color: textColor,
+                            height: 1.22,
+                          ),
+                          textAlign: compactPhone
+                              ? TextAlign.center
+                              : TextAlign.left,
+                          maxLines: height > 90 ? 3 : 2,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                        if (course.formattedWeeks.isNotEmpty &&
+                            height >= 64) ...[
+                          const SizedBox(height: 2),
+                          Text(
+                            course.formattedWeeks,
+                            style: TextStyle(
+                              fontSize: compactPhone ? 9.0 : 10.0,
+                              color: textColor.withValues(alpha: 0.85),
+                              height: 1.15,
+                            ),
+                            textAlign: compactPhone
+                                ? TextAlign.center
+                                : TextAlign.left,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                        ],
+                      ],
+                    ),
+                  ),
                 ),
               ),
             ),
-          );
-        }).toList(),
+          ),
+        ),
       ),
     );
+  }
+}
+
+class _DashedRoundedRectPainter extends CustomPainter {
+  const _DashedRoundedRectPainter({
+    required this.color,
+    required this.radius,
+    this.strokeWidth = 1.0,
+  });
+
+  final Color color;
+  final double radius;
+  final double strokeWidth;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    if (size.width <= 0 || size.height <= 0) return;
+    final paint = Paint()
+      ..color = color
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = strokeWidth;
+    final rect = Offset.zero & size;
+    final rrect = RRect.fromRectAndRadius(
+      rect.deflate(strokeWidth / 2),
+      Radius.circular(radius),
+    );
+    final path = Path()..addRRect(rrect);
+    const dashLen = 4.0;
+    const gapLen = 3.0;
+    for (final metric in path.computeMetrics()) {
+      var distance = 0.0;
+      while (distance < metric.length) {
+        final next = math.min(distance + dashLen, metric.length);
+        canvas.drawPath(metric.extractPath(distance, next), paint);
+        distance = next + gapLen;
+      }
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _DashedRoundedRectPainter oldDelegate) {
+    return oldDelegate.color != color ||
+        oldDelegate.radius != radius ||
+        oldDelegate.strokeWidth != strokeWidth;
   }
 }
 

@@ -122,12 +122,25 @@ class _CourseDetailBottomSheetState extends State<CourseDetailBottomSheet> {
     final nav = Navigator.of(context);
     final rootContext = nav.context;
     final overlay = Overlay.maybeOf(context, rootOverlay: true);
+    final provider = context.read<ScheduleProvider>();
+    final deletedCourse = course;
     try {
-      await context.read<ScheduleProvider>().deleteCourse(course.id);
+      await provider.deleteCourse(deletedCourse.id);
       if (!mounted) return;
       nav.pop();
       if (rootContext.mounted) {
-        AppToast.show(rootContext, '已删除课程', overlay: overlay);
+        AppToast.show(
+          rootContext,
+          '已删除排课「${deletedCourse.name}」',
+          actionLabel: '撤销',
+          onAction: () {
+            provider.addCourse(deletedCourse).catchError((Object e) {
+              debugPrint('Undo delete course failed: $e');
+            });
+          },
+          duration: const Duration(milliseconds: 5000),
+          overlay: overlay,
+        );
       }
     } catch (error, stackTrace) {
       debugPrint('Failed to delete course: $error\n$stackTrace');

@@ -60,7 +60,9 @@ class _SchedulePageState extends State<SchedulePage> {
   @override
   void initState() {
     super.initState();
-    final viewedWeek = context.read<ScheduleProvider>().viewedWeek;
+    final provider = context.read<ScheduleProvider>();
+    final maxWeeks = provider.maxWeeks.clamp(1, maxWeekCount);
+    final viewedWeek = provider.viewedWeek.clamp(1, maxWeeks);
     _pageController = PageController(initialPage: viewedWeek - 1);
     _weekScrollController = ScrollController(
       initialScrollOffset: ((viewedWeek - 1) * _weekChipExtent).clamp(
@@ -117,8 +119,11 @@ class _SchedulePageState extends State<SchedulePage> {
     }
 
     _syncPageWithScheduleContext(provider);
-    final viewedWeek = provider.viewedWeek;
-    final actualTeachingWeek = provider.actualTeachingWeek;
+    final maxWeeks = provider.maxWeeks.clamp(1, maxWeekCount);
+    final viewedWeek = provider.viewedWeek.clamp(1, maxWeeks);
+    final rawActual = provider.actualTeachingWeek;
+    final actualTeachingWeek =
+        (rawActual != null && rawActual <= maxWeeks) ? rawActual : null;
     final viewedMonday = provider.semesterStart.add(
       Duration(days: (viewedWeek - 1) * 7),
     );
@@ -129,6 +134,7 @@ class _SchedulePageState extends State<SchedulePage> {
       return _buildDesktopSchedule(
         context,
         provider: provider,
+        maxWeeks: maxWeeks,
         viewedWeek: viewedWeek,
         actualTeachingWeek: actualTeachingWeek,
         viewedMonday: viewedMonday,
@@ -138,6 +144,7 @@ class _SchedulePageState extends State<SchedulePage> {
     return _buildMobileSchedule(
       context,
       provider: provider,
+      maxWeeks: maxWeeks,
       viewedWeek: viewedWeek,
       actualTeachingWeek: actualTeachingWeek,
       viewedMonday: viewedMonday,
@@ -347,7 +354,17 @@ class _SchedulePageState extends State<SchedulePage> {
               });
             }
             if (context.mounted) {
-              AppToast.show(context, '已删除排课「${course.name}」');
+              AppToast.show(
+                context,
+                '已删除排课「${course.name}」',
+                actionLabel: '撤销',
+                onAction: () {
+                  provider.addCourse(course).catchError((Object e) {
+                    debugPrint('Undo delete course failed: $e');
+                  });
+                },
+                duration: const Duration(milliseconds: 5000),
+              );
             }
           } catch (e) {
             if (context.mounted) {
@@ -362,12 +379,15 @@ class _SchedulePageState extends State<SchedulePage> {
   Widget _buildDesktopSchedule(
     BuildContext context, {
     required ScheduleProvider provider,
+    required int maxWeeks,
     required int viewedWeek,
     required int? actualTeachingWeek,
     required DateTime viewedMonday,
   }) {
     final cs = Theme.of(context).colorScheme;
     final wsColors = WorkspaceColors.of(context);
+    final showNonCurrentWeek =
+        context.watch<SettingsProvider>().showNonCurrentWeekCourses;
     Course? selectedCourse;
     if (_selectedCourseId != null) {
       for (final c in provider.courses) {
@@ -393,7 +413,7 @@ class _SchedulePageState extends State<SchedulePage> {
                 },
             const SingleActivator(LogicalKeyboardKey.bracketRight, control: true):
                 () {
-                  if (viewedWeek < maxWeekCount) {
+                  if (viewedWeek < maxWeeks) {
                     _goToWeek(provider, viewedWeek + 1);
                   }
                 },
@@ -512,7 +532,7 @@ class _SchedulePageState extends State<SchedulePage> {
                         ),
                         _ToolbarSegmentBtn(
                           tooltip: '下一周',
-                          onTap: viewedWeek < maxWeekCount
+                          onTap: viewedWeek < maxWeeks
                               ? () => _goToWeek(provider, viewedWeek + 1)
                               : null,
                           child: const Icon(Icons.chevron_right, size: 16),
@@ -602,9 +622,15 @@ class _SchedulePageState extends State<SchedulePage> {
                         ),
                         const PopupMenuDivider(),
                       ],
-                      const PopupMenuItem(
+                      PopupMenuItem(
+                        value: 'toggle_non_current_week',
+                        child: Text(
+                          showNonCurrentWeek ? '隐藏非本周课程' : '显示非本周课程',
+                        ),
+                      ),
+                      PopupMenuItem(
                         value: 'week_matrix',
-                        child: Text('全学期周次总览 (5×5)'),
+                        child: Text('全学期周次总览 (共$maxWeeks周)'),
                       ),
                       const PopupMenuItem(
                         value: 'copy_week_text',
@@ -661,7 +687,7 @@ class _SchedulePageState extends State<SchedulePage> {
                   Expanded(
                     child: PageView.builder(
                       controller: _pageController,
-                      itemCount: maxWeekCount,
+                      itemCount: maxWeeks,
                       onPageChanged: (index) {
                         final nextWeek = index + 1;
                         provider.setWeek(nextWeek);
@@ -685,6 +711,24 @@ class _SchedulePageState extends State<SchedulePage> {
                               pos,
                               index + 1,
                             ),
+                        onImportWakeupBin: () =>
+                            WakeupBinImportHelper.importFromWakeupBin(
+                              context,
+                              provider,
+                            ),
+                        onImportOcr: () {
+                          final settings = context.read<SettingsProvider>();
+                          OcrImportHelper.importFromOcr(
+                            context,
+                            provider,
+                            settings,
+                            onOpenAiSettings: widget.onOpenSettingsTab != null
+                                ? () => widget.onOpenSettingsTab!(
+                                    DesktopSettingsTab.ai,
+                                  )
+                                : null,
+                          );
+                        },
                       ),
                     ),
                   ),
@@ -718,11 +762,14 @@ class _SchedulePageState extends State<SchedulePage> {
   Widget _buildMobileSchedule(
     BuildContext context, {
     required ScheduleProvider provider,
+    required int maxWeeks,
     required int viewedWeek,
     required int? actualTeachingWeek,
     required DateTime viewedMonday,
   }) {
     final cs = Theme.of(context).colorScheme;
+    final showNonCurrentWeek =
+        context.watch<SettingsProvider>().showNonCurrentWeekCourses;
     final showReturnPill =
         actualTeachingWeek != null && actualTeachingWeek != viewedWeek;
 
@@ -763,8 +810,21 @@ class _SchedulePageState extends State<SchedulePage> {
             tooltip: '更多操作',
             onSelected: (value) =>
                 _handleMenuSelection(value, provider, viewedWeek),
-            itemBuilder: (context) => const [
+            itemBuilder: (context) => [
               PopupMenuItem(
+                value: 'toggle_non_current_week',
+                child: ListTile(
+                  contentPadding: EdgeInsets.zero,
+                  leading: Icon(
+                    showNonCurrentWeek
+                        ? Icons.visibility_off_outlined
+                        : Icons.visibility_outlined,
+                  ),
+                  title: Text(showNonCurrentWeek ? '隐藏非本周课程' : '显示非本周课程'),
+                ),
+              ),
+              const PopupMenuDivider(),
+              const PopupMenuItem(
                 value: 'copy_week_text',
                 child: ListTile(
                   contentPadding: EdgeInsets.zero,
@@ -772,7 +832,7 @@ class _SchedulePageState extends State<SchedulePage> {
                   title: Text('复制本周课表文本'),
                 ),
               ),
-              PopupMenuItem(
+              const PopupMenuItem(
                 value: 'export_ics',
                 child: ListTile(
                   contentPadding: EdgeInsets.zero,
@@ -780,8 +840,8 @@ class _SchedulePageState extends State<SchedulePage> {
                   title: Text('导出系统日历 (.ics)'),
                 ),
               ),
-              PopupMenuDivider(),
-              PopupMenuItem(
+              const PopupMenuDivider(),
+              const PopupMenuItem(
                 value: 'import_wakeup_bin',
                 child: ListTile(
                   contentPadding: EdgeInsets.zero,
@@ -789,7 +849,7 @@ class _SchedulePageState extends State<SchedulePage> {
                   title: Text('导入 WakeUp 课表 (.bin)'),
                 ),
               ),
-              PopupMenuItem(
+              const PopupMenuItem(
                 value: 'import_ocr',
                 child: ListTile(
                   contentPadding: EdgeInsets.zero,
@@ -797,8 +857,8 @@ class _SchedulePageState extends State<SchedulePage> {
                   title: Text('AI 识图导入课表'),
                 ),
               ),
-              PopupMenuDivider(),
-              PopupMenuItem(
+              const PopupMenuDivider(),
+              const PopupMenuItem(
                 value: 'time',
                 child: ListTile(
                   contentPadding: EdgeInsets.zero,
@@ -806,15 +866,15 @@ class _SchedulePageState extends State<SchedulePage> {
                   title: Text('时间设置'),
                 ),
               ),
-              PopupMenuItem(
+              const PopupMenuItem(
                 value: 'manage_sets',
                 child: ListTile(
                   contentPadding: EdgeInsets.zero,
                   leading: Icon(Icons.layers_outlined),
-                  title: Text('管理课表集'),
+                  title: Text('学期管理'),
                 ),
               ),
-              PopupMenuItem(
+              const PopupMenuItem(
                 value: 'settings',
                 child: ListTile(
                   contentPadding: EdgeInsets.zero,
@@ -832,6 +892,7 @@ class _SchedulePageState extends State<SchedulePage> {
             children: [
               _WeekSelector(
                 viewedWeek: viewedWeek,
+                maxWeeks: maxWeeks,
                 actualTeachingWeek: actualTeachingWeek,
                 controller: _weekScrollController,
                 onSelected: (week) => _goToWeek(provider, week),
@@ -839,7 +900,7 @@ class _SchedulePageState extends State<SchedulePage> {
               Expanded(
                 child: PageView.builder(
                   controller: _pageController,
-                  itemCount: maxWeekCount,
+                  itemCount: maxWeeks,
                   onPageChanged: (index) {
                     final nextWeek = index + 1;
                     provider.setWeek(nextWeek);
@@ -849,6 +910,19 @@ class _SchedulePageState extends State<SchedulePage> {
                   itemBuilder: (context, index) => WeekGrid(
                     week: index + 1,
                     onOpenSubject: widget.onOpenSubject,
+                    onImportWakeupBin: () =>
+                        WakeupBinImportHelper.importFromWakeupBin(
+                          context,
+                          provider,
+                        ),
+                    onImportOcr: () {
+                      final settings = context.read<SettingsProvider>();
+                      OcrImportHelper.importFromOcr(
+                        context,
+                        provider,
+                        settings,
+                      );
+                    },
                   ),
                 ),
               ),
@@ -991,7 +1065,7 @@ class _SchedulePageState extends State<SchedulePage> {
                           crossAxisSpacing: 8,
                           childAspectRatio: 1.05,
                         ),
-                    itemCount: maxWeekCount,
+                    itemCount: provider.maxWeeks.clamp(1, maxWeekCount),
                     itemBuilder: (_, idx) {
                       final week = idx + 1;
                       final selected = week == viewedWeek;
@@ -1107,12 +1181,22 @@ class _SchedulePageState extends State<SchedulePage> {
     int viewedWeek,
   ) async {
     switch (value) {
+      case 'toggle_non_current_week':
+        final settings = context.read<SettingsProvider>();
+        final next = !settings.showNonCurrentWeekCourses;
+        await settings.setShowNonCurrentWeekCourses(next);
+        if (mounted) {
+          AppToast.show(context, next ? '已显示非本周课程（淡显）' : '已隐藏非本周课程');
+        }
       case 'week_matrix':
+        final maxWeeks = provider.maxWeeks.clamp(1, maxWeekCount);
+        final rawActual = provider.actualTeachingWeek;
         await _showWeekMatrixPicker(
           context,
           provider,
           viewedWeek: viewedWeek,
-          actualTeachingWeek: provider.actualTeachingWeek,
+          actualTeachingWeek:
+              (rawActual != null && rawActual <= maxWeeks) ? rawActual : null,
         );
       case 'copy_week_text':
         await _copyWeekScheduleText(provider, viewedWeek);
@@ -1168,6 +1252,14 @@ class _SchedulePageState extends State<SchedulePage> {
     int viewedWeek,
   ) async {
     switch (value) {
+      case 'toggle_non_current_week':
+        final settings = context.read<SettingsProvider>();
+        final next = !settings.showNonCurrentWeekCourses;
+        await settings.setShowNonCurrentWeekCourses(next);
+        if (mounted) {
+          AppToast.show(context, next ? '已显示非本周课程（淡显）' : '已隐藏非本周课程');
+        }
+        return;
       case 'copy_week_text':
         await _copyWeekScheduleText(provider, viewedWeek);
         return;
@@ -1221,7 +1313,8 @@ class _SchedulePageState extends State<SchedulePage> {
   }
 
   void _goToWeek(ScheduleProvider provider, int week) {
-    final targetWeek = week.clamp(1, maxWeekCount);
+    final maxWeeks = provider.maxWeeks.clamp(1, maxWeekCount);
+    final targetWeek = week.clamp(1, maxWeeks);
     provider.setWeek(targetWeek);
     _clearSelectedIfInactiveInWeek(provider, targetWeek);
     if (_pageController.hasClients) {
@@ -1281,16 +1374,21 @@ class _SchedulePageState extends State<SchedulePage> {
 
   void _syncPageWithScheduleContext(ScheduleProvider provider) {
     final start = provider.semesterStart;
+    final maxWeeks = provider.maxWeeks.clamp(1, maxWeekCount);
     final signature =
-        '${provider.activeSetId}|${start.year}-${start.month}-${start.day}';
+        '${provider.activeSetId}|${start.year}-${start.month}-${start.day}|$maxWeeks';
     if (_scheduleContextSignature == signature) return;
 
     _scheduleContextSignature = signature;
     _selectedCourseId = null;
-    final targetWeek = provider.viewedWeek;
+    final targetWeek = provider.viewedWeek.clamp(1, maxWeeks);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted || _scheduleContextSignature != signature) return;
-      if (provider.viewedWeek != targetWeek) return;
+      final clampedNow = provider.viewedWeek.clamp(1, maxWeeks);
+      if (clampedNow != targetWeek) return;
+      if (provider.viewedWeek > maxWeeks) {
+        provider.setWeek(maxWeeks);
+      }
       if (_pageController.hasClients &&
           _pageController.page?.round() != targetWeek - 1) {
         _pageController.jumpToPage(targetWeek - 1);
@@ -1555,7 +1653,17 @@ class _DesktopScheduleInspector extends StatelessWidget {
                         await provider.deleteCourse(c.id);
                         onClearSelection();
                         if (context.mounted) {
-                          AppToast.show(context, '已删除排课「${c.name}」');
+                          AppToast.show(
+                            context,
+                            '已删除排课「${c.name}」',
+                            actionLabel: '撤销',
+                            onAction: () {
+                              provider.addCourse(c).catchError((Object e) {
+                                debugPrint('Undo delete course failed: $e');
+                              });
+                            },
+                            duration: const Duration(milliseconds: 5000),
+                          );
                         }
                       } catch (e) {
                         if (context.mounted) {
@@ -2044,7 +2152,7 @@ class _ScheduleTitle extends StatelessWidget {
     if (provider.scheduleSets.length <= 1) return titleContent;
 
     return PopupMenuButton<String>(
-      tooltip: '切换课表集',
+      tooltip: '切换学期',
       onSelected: (id) => provider.switchSet(id),
       itemBuilder: (context) => provider.scheduleSets.map((set) {
         final selected = set.id == provider.activeSetId;
@@ -2074,7 +2182,7 @@ class _ScheduleTitle extends StatelessWidget {
       }).toList(),
       child: Semantics(
         button: true,
-        label: '当前课表集：$title，点击切换',
+        label: '当前学期：$title，点击切换',
         child: ExcludeSemantics(child: titleContent),
       ),
     );
@@ -2084,12 +2192,14 @@ class _ScheduleTitle extends StatelessWidget {
 class _WeekSelector extends StatelessWidget {
   const _WeekSelector({
     required this.viewedWeek,
+    required this.maxWeeks,
     required this.actualTeachingWeek,
     required this.controller,
     required this.onSelected,
   });
 
   final int viewedWeek;
+  final int maxWeeks;
   final int? actualTeachingWeek;
   final ScrollController controller;
   final ValueChanged<int> onSelected;
@@ -2117,7 +2227,7 @@ class _WeekSelector extends StatelessWidget {
               controller: controller,
               scrollDirection: Axis.horizontal,
               itemExtent: 48.0,
-              itemCount: maxWeekCount,
+              itemCount: maxWeeks,
               itemBuilder: (context, index) {
                 final week = index + 1;
                 final selected = week == viewedWeek;
@@ -2182,7 +2292,7 @@ class _WeekSelector extends StatelessWidget {
           IconButton(
             icon: const Icon(Icons.chevron_right, size: 20),
             tooltip: '下一周',
-            onPressed: viewedWeek < maxWeekCount
+            onPressed: viewedWeek < maxWeeks
                 ? () => onSelected(viewedWeek + 1)
                 : null,
           ),

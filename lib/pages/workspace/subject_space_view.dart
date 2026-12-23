@@ -330,6 +330,66 @@ class _SubjectSpaceViewState extends State<SubjectSpaceView> {
     );
   }
 
+  Future<void> _retryLoad(WorkspaceProvider ws) async {
+    final missingSummary = ws.findSummaryById(widget.subjectId) == null;
+    final isWorkspaceLevelError =
+        (ws.loadError?.contains('工作台') ?? false) ||
+        (ws.loadError?.contains('待办') ?? false);
+    if (ws.semesterId.isNotEmpty &&
+        (missingSummary || isWorkspaceLevelError)) {
+      await ws.refresh();
+      if (mounted && ws.findSummaryById(widget.subjectId) != null) {
+        await ws.loadSubjectDetail(widget.subjectId);
+      }
+    } else {
+      await ws.loadSubjectDetail(widget.subjectId);
+    }
+  }
+
+  Widget _buildLoadErrorBanner(BuildContext context, WorkspaceProvider ws) {
+    final cs = Theme.of(context).colorScheme;
+    final wsColors = WorkspaceColors.of(context);
+    return Semantics(
+      liveRegion: true,
+      container: true,
+      child: Container(
+        margin: const EdgeInsets.fromLTRB(Gap.xl, Gap.md, Gap.xl, 0),
+        padding: const EdgeInsets.symmetric(
+          horizontal: Gap.md,
+          vertical: Gap.sm,
+        ),
+        decoration: BoxDecoration(
+          color: wsColors.urgentBg,
+          borderRadius: BorderRadius.circular(AppRadius.sm),
+          border: Border.all(
+            color: wsColors.urgent.withValues(alpha: 0.35),
+            width: 0.75,
+          ),
+        ),
+        child: Row(
+          children: [
+            Icon(Icons.error_outline, size: 18, color: wsColors.urgent),
+            const SizedBox(width: Gap.sm),
+            Expanded(
+              child: Text(
+                ws.loadError!,
+                style: TextStyle(fontSize: 12.5, color: cs.onSurface),
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+              ),
+            ),
+            const SizedBox(width: Gap.sm),
+            TextButton.icon(
+              onPressed: ws.loading ? null : () => _retryLoad(ws),
+              icon: const Icon(Icons.refresh, size: 15),
+              label: const Text('重试'),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
@@ -339,6 +399,58 @@ class _SubjectSpaceViewState extends State<SubjectSpaceView> {
     final summary = ws.findSummaryById(widget.subjectId);
 
     if (summary == null) {
+      if (ws.loadError != null) {
+        return Center(
+          child: Padding(
+            padding: const EdgeInsets.all(Gap.xl),
+            child: Semantics(
+              liveRegion: true,
+              container: true,
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 420),
+                child: Card(
+                  child: Padding(
+                    padding: const EdgeInsets.all(Gap.xl),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(Icons.error_outline, size: 36, color: cs.error),
+                        const SizedBox(height: Gap.sm),
+                        const Text(
+                          '加载课程数据失败',
+                          style: TextStyle(
+                            fontSize: 15.5,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                        const SizedBox(height: Gap.xs),
+                        Text(
+                          ws.loadError!,
+                          textAlign: TextAlign.center,
+                          style: TextStyle(
+                            fontSize: 12.5,
+                            color: cs.onSurfaceVariant,
+                            height: 1.45,
+                          ),
+                        ),
+                        const SizedBox(height: Gap.md),
+                        FilledButton.tonalIcon(
+                          onPressed: ws.loading ? null : () => _retryLoad(ws),
+                          icon: const Icon(Icons.refresh, size: 16),
+                          label: const Text('重试'),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+      }
+      if (ws.loading) {
+        return const Center(child: CircularProgressIndicator());
+      }
       return Center(
         child: Text(
           '请选择一门课程查看专属空间',
@@ -366,31 +478,35 @@ class _SubjectSpaceViewState extends State<SubjectSpaceView> {
               if (widget.onBackToAllSubjects != null)
                 DesktopHeaderBar(
                   leading: [
-                    InkWell(
-                      onTap: widget.onBackToAllSubjects,
-                      borderRadius: BorderRadius.circular(5),
-                      child: Padding(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 6,
-                          vertical: 4,
-                        ),
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Icon(
-                              Icons.grid_view_outlined,
-                              size: 14,
-                              color: cs.onSurfaceVariant,
-                            ),
-                            const SizedBox(width: 5),
-                            Text(
-                              '全部课程',
-                              style: TextStyle(
-                                fontSize: 12.5,
+                    Semantics(
+                      button: true,
+                      label: '返回全部课程总览',
+                      child: InkWell(
+                        onTap: widget.onBackToAllSubjects,
+                        borderRadius: BorderRadius.circular(5),
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 6,
+                            vertical: 4,
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(
+                                Icons.grid_view_outlined,
+                                size: 14,
                                 color: cs.onSurfaceVariant,
                               ),
-                            ),
-                          ],
+                              const SizedBox(width: 5),
+                              Text(
+                                '全部课程',
+                                style: TextStyle(
+                                  fontSize: 12.5,
+                                  color: cs.onSurfaceVariant,
+                                ),
+                              ),
+                            ],
+                          ),
                         ),
                       ),
                     ),
@@ -614,6 +730,15 @@ class _SubjectSpaceViewState extends State<SubjectSpaceView> {
             ],
           ),
         ),
+
+        if (ws.loadError != null)
+          Align(
+            alignment: Alignment.topLeft,
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 880),
+              child: _buildLoadErrorBanner(context, ws),
+            ),
+          ),
 
         // 内容区：严格左对齐顶栏中轴，最大宽度 880 保持舒适阅读节奏
         Expanded(
@@ -911,23 +1036,26 @@ class _SubjectSpaceViewState extends State<SubjectSpaceView> {
         ),
         if (notes.isNotEmpty) ...[
           const SizedBox(height: Gap.sm),
-          TextField(
-            controller: _noteSearchCtrl,
-            onChanged: (v) => setState(() => _noteQuery = v),
-            decoration: InputDecoration(
-              hintText: '搜索本课程速记标题或正文…',
-              prefixIcon: const Icon(Icons.search, size: 18),
-              isDense: true,
-              suffixIcon: _noteQuery.isNotEmpty
-                  ? IconButton(
-                      tooltip: '清空搜索',
-                      icon: const Icon(Icons.close, size: 16),
-                      onPressed: () {
-                        _noteSearchCtrl.clear();
-                        setState(() => _noteQuery = '');
-                      },
-                    )
-                  : null,
+          Semantics(
+            label: '搜索本课程速记',
+            child: TextField(
+              controller: _noteSearchCtrl,
+              onChanged: (v) => setState(() => _noteQuery = v),
+              decoration: InputDecoration(
+                hintText: '搜索本课程速记标题或正文…',
+                prefixIcon: const Icon(Icons.search, size: 18),
+                isDense: true,
+                suffixIcon: _noteQuery.isNotEmpty
+                    ? IconButton(
+                        tooltip: '清空搜索',
+                        icon: const Icon(Icons.close, size: 16),
+                        onPressed: () {
+                          _noteSearchCtrl.clear();
+                          setState(() => _noteQuery = '');
+                        },
+                      )
+                    : null,
+              ),
             ),
           ),
         ],
@@ -1217,23 +1345,26 @@ class _SubjectSpaceViewState extends State<SubjectSpaceView> {
         ],
       ),
       const SizedBox(height: Gap.sm),
-      TextField(
-        controller: _quizSearchCtrl,
-        onChanged: (v) => setState(() => _quizQuery = v),
-        decoration: InputDecoration(
-          hintText: '搜索题干、章节、答案或解析…',
-          prefixIcon: const Icon(Icons.search, size: 18),
-          isDense: true,
-          suffixIcon: _quizQuery.isNotEmpty
-              ? IconButton(
-                  tooltip: '清空搜索',
-                  icon: const Icon(Icons.close, size: 16),
-                  onPressed: () {
-                    _quizSearchCtrl.clear();
-                    setState(() => _quizQuery = '');
-                  },
-                )
-              : null,
+      Semantics(
+        label: '搜索本课程题库',
+        child: TextField(
+          controller: _quizSearchCtrl,
+          onChanged: (v) => setState(() => _quizQuery = v),
+          decoration: InputDecoration(
+            hintText: '搜索题干、章节、答案或解析…',
+            prefixIcon: const Icon(Icons.search, size: 18),
+            isDense: true,
+            suffixIcon: _quizQuery.isNotEmpty
+                ? IconButton(
+                    tooltip: '清空搜索',
+                    icon: const Icon(Icons.close, size: 16),
+                    onPressed: () {
+                      _quizSearchCtrl.clear();
+                      setState(() => _quizQuery = '');
+                    },
+                  )
+                : null,
+          ),
         ),
       ),
       const SizedBox(height: Gap.sm),
@@ -1383,11 +1514,21 @@ class _QuizQuestionEditorDialog extends StatefulWidget {
 }
 
 class _QuizQuestionEditorDialogState extends State<_QuizQuestionEditorDialog> {
+  static const List<String> _standardOptionKeys = [
+    'A',
+    'B',
+    'C',
+    'D',
+    'E',
+    'F',
+  ];
+
   late QuizQuestionKind _kind;
   late final TextEditingController _chapterCtrl;
   late final TextEditingController _stemCtrl;
   late final TextEditingController _answerCtrl;
   late final TextEditingController _explanationCtrl;
+  late final List<String> _optionKeys;
   late final Map<String, TextEditingController> _optCtrls;
   final Set<String> _selectedKeys = {};
   bool _saving = false;
@@ -1402,17 +1543,93 @@ class _QuizQuestionEditorDialogState extends State<_QuizQuestionEditorDialog> {
     _stemCtrl = TextEditingController(text: ex?.stem ?? '');
     _answerCtrl = TextEditingController(text: ex?.answer ?? '');
     _explanationCtrl = TextEditingController(text: ex?.explanation ?? '');
+
+    final existingOptKeys = (ex != null &&
+            (ex.kind == QuizQuestionKind.single ||
+                ex.kind == QuizQuestionKind.multi))
+        ? ex.options.keys
+              .map((k) => k.trim())
+              .where((k) => k.isNotEmpty)
+              .toList()
+        : const <String>[];
+    final usesNonStandardKeys =
+        existingOptKeys.isNotEmpty &&
+        existingOptKeys.every(
+          (k) => !_standardOptionKeys.contains(k.toUpperCase()),
+        );
+    if (usesNonStandardKeys) {
+      _optionKeys = List<String>.from(existingOptKeys);
+    } else {
+      _optionKeys = ['A', 'B', 'C', 'D'];
+      for (final rawKey in existingOptKeys) {
+        final key = _standardOptionKeys.contains(rawKey.toUpperCase())
+            ? rawKey.toUpperCase()
+            : rawKey;
+        if (!_optionKeys.contains(key)) {
+          _optionKeys.add(key);
+        }
+      }
+    }
+
+    String initialOptionText(String key) {
+      if (ex == null) return '';
+      if (ex.options.containsKey(key)) return ex.options[key] ?? '';
+      for (final entry in ex.options.entries) {
+        if (entry.key.trim().toUpperCase() == key.toUpperCase()) {
+          return entry.value;
+        }
+      }
+      return '';
+    }
+
     _optCtrls = {
-      for (final k in const ['A', 'B', 'C', 'D'])
-        k: TextEditingController(text: ex?.options[k] ?? ''),
+      for (final k in _optionKeys)
+        k: TextEditingController(text: initialOptionText(k)),
     };
     if (ex != null && ex.kind != QuizQuestionKind.flashcard) {
-      _selectedKeys.addAll(QuizImportParser.resolveObjectiveExpectedKeys(ex));
+      final expected = QuizImportParser.resolveObjectiveExpectedKeys(ex);
+      for (final expectedKey in expected) {
+        final matched = _optionKeys.firstWhere(
+          (k) => k.toUpperCase() == expectedKey.toUpperCase(),
+          orElse: () => expectedKey,
+        );
+        _selectedKeys.add(matched);
+      }
     } else if (_kind == QuizQuestionKind.judge) {
       _selectedKeys.add('T');
     } else if (_kind == QuizQuestionKind.single) {
-      _selectedKeys.add('A');
+      _selectedKeys.add(_optionKeys.first);
     }
+  }
+
+  String? get _nextAddableOptionKey {
+    for (final key in _standardOptionKeys) {
+      if (!_optionKeys.contains(key)) return key;
+    }
+    return null;
+  }
+
+  void _addOption() {
+    final nextKey = _nextAddableOptionKey;
+    if (nextKey == null) return;
+    setState(() {
+      _optionKeys.add(nextKey);
+      _optCtrls[nextKey] = TextEditingController();
+      _error = null;
+    });
+  }
+
+  void _removeOption(String key) {
+    if (_optionKeys.length <= 2) return;
+    setState(() {
+      _optionKeys.remove(key);
+      _selectedKeys.remove(key);
+      _optCtrls.remove(key)?.dispose();
+      if (_kind == QuizQuestionKind.single && _selectedKeys.isEmpty) {
+        _selectedKeys.add(_optionKeys.first);
+      }
+      _error = null;
+    });
   }
 
   @override
@@ -1451,10 +1668,10 @@ class _QuizQuestionEditorDialogState extends State<_QuizQuestionEditorDialog> {
         answer = _selectedKeys.contains('F') ? 'F' : 'T';
       case QuizQuestionKind.single:
       case QuizQuestionKind.multi:
-        for (final entry in _optCtrls.entries) {
-          final text = entry.value.text.trim();
+        for (final key in _optionKeys) {
+          final text = _optCtrls[key]?.text.trim() ?? '';
           if (text.isNotEmpty) {
-            options[entry.key] = text;
+            options[key] = text;
           }
         }
         if (options.length < 2) {
@@ -1464,7 +1681,12 @@ class _QuizQuestionEditorDialogState extends State<_QuizQuestionEditorDialog> {
         final validSelected = _selectedKeys
             .where((k) => options.containsKey(k))
             .toList()
-          ..sort();
+          ..sort((a, b) {
+            final ia = _optionKeys.indexOf(a);
+            final ib = _optionKeys.indexOf(b);
+            if (ia != -1 && ib != -1) return ia.compareTo(ib);
+            return a.compareTo(b);
+          });
         if (validSelected.isEmpty) {
           setState(() => _error = '请选择至少 1 个正确答案选项');
           return;
@@ -1552,10 +1774,17 @@ class _QuizQuestionEditorDialogState extends State<_QuizQuestionEditorDialog> {
                                     ..clear()
                                     ..add('T');
                                 } else if (kind == QuizQuestionKind.single &&
-                                    _selectedKeys.length != 1) {
+                                    (_selectedKeys.length != 1 ||
+                                        !_optionKeys.contains(
+                                          _selectedKeys.first,
+                                        ))) {
                                   _selectedKeys
                                     ..clear()
-                                    ..add('A');
+                                    ..add(_optionKeys.first);
+                                } else if (kind == QuizQuestionKind.multi) {
+                                  _selectedKeys.removeWhere(
+                                    (k) => !_optionKeys.contains(k),
+                                  );
                                 }
                               });
                             },
@@ -1584,17 +1813,48 @@ class _QuizQuestionEditorDialogState extends State<_QuizQuestionEditorDialog> {
               ),
               const SizedBox(height: Gap.md),
               if (isObjectiveChoice) ...[
-                for (final key in const ['A', 'B', 'C', 'D']) ...[
-                  TextField(
-                    controller: _optCtrls[key],
-                    decoration: InputDecoration(
-                      labelText: '选项 $key${key == 'A' || key == 'B' ? ' *' : ''}',
-                      isDense: true,
-                    ),
+                for (var i = 0; i < _optionKeys.length; i++) ...[
+                  Builder(
+                    builder: (context) {
+                      final key = _optionKeys[i];
+                      final canRemove =
+                          _optionKeys.length > 2 &&
+                          i == _optionKeys.length - 1;
+                      return TextField(
+                        controller: _optCtrls[key],
+                        decoration: InputDecoration(
+                          labelText: '选项 $key${i < 2 ? ' *' : ''}',
+                          isDense: true,
+                          suffixIcon: canRemove
+                              ? IconButton(
+                                  tooltip: '移除选项 $key',
+                                  icon: const Icon(
+                                    Icons.remove_circle_outline,
+                                    size: 18,
+                                  ),
+                                  onPressed: _saving
+                                      ? null
+                                      : () => _removeOption(key),
+                                )
+                              : null,
+                        ),
+                      );
+                    },
                   ),
                   const SizedBox(height: Gap.sm),
                 ],
-                const SizedBox(height: Gap.xs),
+                if (_nextAddableOptionKey != null) ...[
+                  Align(
+                    alignment: Alignment.centerLeft,
+                    child: TextButton.icon(
+                      onPressed: _saving ? null : _addOption,
+                      icon: const Icon(Icons.add, size: 16),
+                      label: Text('添加选项 $_nextAddableOptionKey'),
+                    ),
+                  ),
+                  const SizedBox(height: Gap.xs),
+                ] else
+                  const SizedBox(height: Gap.xs),
                 Text(
                   _kind == QuizQuestionKind.multi ? '正确答案（可多选）' : '正确答案',
                   style: TextStyle(
@@ -1606,8 +1866,9 @@ class _QuizQuestionEditorDialogState extends State<_QuizQuestionEditorDialog> {
                 const SizedBox(height: 6),
                 Wrap(
                   spacing: 8,
+                  runSpacing: 6,
                   children: [
-                    for (final key in const ['A', 'B', 'C', 'D'])
+                    for (final key in _optionKeys)
                       FilterChip(
                         label: Text(key),
                         selected: _selectedKeys.contains(key),
@@ -1674,9 +1935,12 @@ class _QuizQuestionEditorDialogState extends State<_QuizQuestionEditorDialog> {
               ),
               if (_error != null) ...[
                 const SizedBox(height: Gap.sm),
-                Text(
-                  _error!,
-                  style: TextStyle(fontSize: 12.5, color: cs.error),
+                Semantics(
+                  liveRegion: true,
+                  child: Text(
+                    _error!,
+                    style: TextStyle(fontSize: 12.5, color: cs.error),
+                  ),
                 ),
               ],
             ],
@@ -1798,10 +2062,14 @@ class _TaskEventRowCardState extends State<TaskEventRowCard> {
             ),
             child: Row(
               children: [
-                Checkbox(
-                  value: event.isDone,
-                  onChanged: (_) => widget.onToggleDone(),
-                  shape: const CircleBorder(),
+                Semantics(
+                  label:
+                      '${event.isDone ? '标记未完成' : '标记已完成'}：${event.title}',
+                  child: Checkbox(
+                    value: event.isDone,
+                    onChanged: (_) => widget.onToggleDone(),
+                    shape: const CircleBorder(),
+                  ),
                 ),
                 const SizedBox(width: Gap.xs),
                 Expanded(
@@ -2098,34 +2366,44 @@ class _UnderlineTabItem extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
-    return SpringTapScale(
-      pressedScale: 0.96,
-      child: InkWell(
-        onTap: onTap,
-        borderRadius: const BorderRadius.vertical(top: Radius.circular(4)),
-        child: AnimatedContainer(
-          duration: AppMotion.duration(context, AppMotion.fastEffectsDuration),
-          curve: AppMotion.fastEffectsCurve,
-          height: 36,
-          alignment: centered ? Alignment.center : Alignment.centerLeft,
-          padding: EdgeInsets.symmetric(horizontal: centered ? 4 : 6),
-          decoration: BoxDecoration(
-            border: Border(
-              bottom: BorderSide(
-                color: selected ? cs.primary : Colors.transparent,
-                width: 2,
+    return Semantics(
+      button: true,
+      selected: selected,
+      label: label,
+      child: ExcludeSemantics(
+        child: SpringTapScale(
+          pressedScale: 0.96,
+          child: InkWell(
+            onTap: onTap,
+            borderRadius: const BorderRadius.vertical(top: Radius.circular(4)),
+            child: AnimatedContainer(
+              duration: AppMotion.duration(
+                context,
+                AppMotion.fastEffectsDuration,
               ),
-            ),
-          ),
-          child: Text(
-            label,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: TextStyle(
-              fontSize: centered ? 12.5 : 13,
-              fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
-              color: selected ? cs.onSurface : cs.onSurfaceVariant,
-              fontFeatures: tabularFigureFeatures,
+              curve: AppMotion.fastEffectsCurve,
+              height: 36,
+              alignment: centered ? Alignment.center : Alignment.centerLeft,
+              padding: EdgeInsets.symmetric(horizontal: centered ? 4 : 6),
+              decoration: BoxDecoration(
+                border: Border(
+                  bottom: BorderSide(
+                    color: selected ? cs.primary : Colors.transparent,
+                    width: 2,
+                  ),
+                ),
+              ),
+              child: Text(
+                label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: centered ? 12.5 : 13,
+                  fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
+                  color: selected ? cs.onSurface : cs.onSurfaceVariant,
+                  fontFeatures: tabularFigureFeatures,
+                ),
+              ),
             ),
           ),
         ),

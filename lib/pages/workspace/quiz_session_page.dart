@@ -50,6 +50,7 @@ class _QuizSessionPageState extends State<QuizSessionPage> {
   bool _grading = false;
   bool _lastCorrect = false;
   bool _flashcardRevealed = false;
+  bool _shortcutsEnabled = true;
   Set<String> _selected = {};
   String _chapter = '全部';
   late bool _wrongOnly;
@@ -218,15 +219,32 @@ class _QuizSessionPageState extends State<QuizSessionPage> {
   }
 
   /// Windows 桌面端全键盘刷题交互：
-  /// A–D / 1–4 / T / F 选答，Space 翻闪卡，Enter / → 下一题或提交，Esc 返回。
+  /// A–F / 1–6 / T / F 选答，Space 翻闪卡，Enter / → 下一题或提交，Esc 返回。
+  /// 输入框获焦、组合键（Ctrl/Meta/Alt）或用户关闭单键快捷键时自动放行（WCAG 2.1.4）。
   KeyEventResult _handleKeyEvent(FocusNode node, KeyEvent event) {
     if (event is! KeyDownEvent) return KeyEventResult.ignored;
+
+    final primaryFocusCtx = FocusManager.instance.primaryFocus?.context;
+    if (primaryFocusCtx != null &&
+        (primaryFocusCtx.widget is EditableText ||
+            primaryFocusCtx.findAncestorWidgetOfExactType<EditableText>() !=
+                null)) {
+      return KeyEventResult.ignored;
+    }
+
+    final hw = HardwareKeyboard.instance;
+    if (hw.isControlPressed || hw.isMetaPressed || hw.isAltPressed) {
+      return KeyEventResult.ignored;
+    }
+
     final key = event.logicalKey;
 
     if (key == LogicalKeyboardKey.escape) {
       Navigator.of(context).maybePop();
       return KeyEventResult.handled;
     }
+
+    if (!_shortcutsEnabled) return KeyEventResult.ignored;
 
     final q = _current;
     if (q == null) return KeyEventResult.ignored;
@@ -284,6 +302,7 @@ class _QuizSessionPageState extends State<QuizSessionPage> {
       LogicalKeyboardKey.digit3 => 2,
       LogicalKeyboardKey.digit4 => 3,
       LogicalKeyboardKey.digit5 => 4,
+      LogicalKeyboardKey.digit6 => 5,
       _ => -1,
     };
     if (digitIndex >= 0 && digitIndex < entries.length) {
@@ -368,6 +387,7 @@ class _QuizSessionPageState extends State<QuizSessionPage> {
                     children: [
                       _StatPill(
                         label: '$_correct',
+                        semanticLabel: '已答对 $_correct 题',
                         icon: Icons.check_circle_outline,
                         color: wsColors.done,
                         bg: wsColors.doneBg,
@@ -375,6 +395,7 @@ class _QuizSessionPageState extends State<QuizSessionPage> {
                       const SizedBox(width: Gap.sm),
                       _StatPill(
                         label: '$_wrong',
+                        semanticLabel: '已答错 $_wrong 题',
                         icon: Icons.cancel_outlined,
                         color: wsColors.urgent,
                         bg: wsColors.urgentBg,
@@ -412,8 +433,30 @@ class _QuizSessionPageState extends State<QuizSessionPage> {
                 ),
               ],
               trailing: [
+                Semantics(
+                  toggled: _shortcutsEnabled,
+                  child: IconButton(
+                    tooltip: _shortcutsEnabled
+                        ? '单键快捷键已开启（点击暂停）'
+                        : '单键快捷键已暂停（点击开启）',
+                    visualDensity: VisualDensity.compact,
+                    iconSize: 18,
+                    icon: Icon(
+                      _shortcutsEnabled
+                          ? Icons.keyboard_outlined
+                          : Icons.keyboard_hide_outlined,
+                      color: _shortcutsEnabled
+                          ? cs.primary
+                          : cs.onSurfaceVariant,
+                    ),
+                    onPressed: () =>
+                        setState(() => _shortcutsEnabled = !_shortcutsEnabled),
+                  ),
+                ),
+                const SizedBox(width: Gap.xs),
                 _StatPill(
                   label: '$_correct',
+                  semanticLabel: '已答对 $_correct 题',
                   icon: Icons.check_circle_outline,
                   color: wsColors.done,
                   bg: wsColors.doneBg,
@@ -421,6 +464,7 @@ class _QuizSessionPageState extends State<QuizSessionPage> {
                 const SizedBox(width: Gap.sm),
                 _StatPill(
                   label: '$_wrong',
+                  semanticLabel: '已答错 $_wrong 题',
                   icon: Icons.cancel_outlined,
                   color: wsColors.urgent,
                   bg: wsColors.urgentBg,
@@ -449,26 +493,29 @@ class _QuizSessionPageState extends State<QuizSessionPage> {
                   },
                 ),
                 if (chapters.length > 2)
-                  DropdownButtonHideUnderline(
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(horizontal: Gap.md),
-                      decoration: BoxDecoration(
-                        color: wsColors.cardBg,
-                        borderRadius: BorderRadius.circular(AppRadius.sm),
-                        border: Border.all(color: wsColors.subtleBorder),
-                      ),
-                      child: DropdownButton<String>(
-                        value: chapters.contains(_chapter) ? _chapter : '全部',
-                        isDense: true,
-                        items: [
-                          for (final c in chapters)
-                            DropdownMenuItem(value: c, child: Text(c)),
-                        ],
-                        onChanged: (v) {
-                          if (v == null) return;
-                          setState(() => _chapter = v);
-                          _buildDeck();
-                        },
+                  Semantics(
+                    label: '按章节筛选题目',
+                    child: DropdownButtonHideUnderline(
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(horizontal: Gap.md),
+                        decoration: BoxDecoration(
+                          color: wsColors.cardBg,
+                          borderRadius: BorderRadius.circular(AppRadius.sm),
+                          border: Border.all(color: wsColors.subtleBorder),
+                        ),
+                        child: DropdownButton<String>(
+                          value: chapters.contains(_chapter) ? _chapter : '全部',
+                          isDense: true,
+                          items: [
+                            for (final c in chapters)
+                              DropdownMenuItem(value: c, child: Text(c)),
+                          ],
+                          onChanged: (v) {
+                            if (v == null) return;
+                            setState(() => _chapter = v);
+                            _buildDeck();
+                          },
+                        ),
                       ),
                     ),
                   ),
@@ -491,6 +538,7 @@ class _QuizSessionPageState extends State<QuizSessionPage> {
                   value: (_index + 1) / _deck.length,
                   minHeight: 4,
                   backgroundColor: cs.surfaceContainerHigh,
+                  semanticsLabel: '刷题进度，第 ${_index + 1} 题，共 ${_deck.length} 题',
                 ),
               ),
             const SizedBox(height: Gap.xl),
@@ -538,15 +586,17 @@ class _QuizSessionPageState extends State<QuizSessionPage> {
               const SizedBox(height: Gap.md),
               Center(
                 child: Text(
-                  current.isFlashcard
+                  !_shortcutsEnabled
+                      ? '单键快捷键已暂停（点击顶栏键盘图标可重新开启）  ·  Esc 返回'
+                      : current.isFlashcard
                       ? (_flashcardRevealed
                             ? '快捷键：1 / ← 没记住  ·  2 / Enter / → 已掌握  ·  Esc 返回'
                             : '快捷键：Space / Enter 翻看答案  ·  Esc 返回')
                       : (_submitted
                             ? '快捷键：Enter / Space / → 下一题  ·  Esc 返回'
                             : (current.isMultiple
-                                  ? '快捷键：A–D / 1–4 勾选  ·  Enter 提交  ·  Esc 返回'
-                                  : '快捷键：A–D / 1–4 直接作答  ·  Esc 返回')),
+                                  ? '快捷键：A–${current.options.length > 4 ? current.options.keys.last : 'D'} / 1–${current.options.length > 4 ? current.options.length : 4} 勾选  ·  Enter 提交  ·  Esc 返回'
+                                  : '快捷键：A–${current.options.length > 4 ? current.options.keys.last : 'D'} / 1–${current.options.length > 4 ? current.options.length : 4} 直接作答  ·  Esc 返回')),
                   style: TextStyle(
                     fontSize: 11.5,
                     color: cs.onSurfaceVariant.withValues(alpha: 0.75),
@@ -650,41 +700,45 @@ class _QuizSessionPageState extends State<QuizSessionPage> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        Container(
-          padding: const EdgeInsets.all(Gap.lg),
-          decoration: BoxDecoration(
-            color: cs.surfaceContainerLow,
-            borderRadius: BorderRadius.circular(AppRadius.sm),
-            border: Border.all(color: wsColors.subtleBorder),
-          ),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(
-                '参考答案',
-                style: TextStyle(
-                  fontSize: 12,
-                  fontWeight: FontWeight.w600,
-                  color: cs.primary,
-                ),
-              ),
-              const SizedBox(height: Gap.sm),
-              SelectableText(
-                q.answer,
-                style: const TextStyle(fontSize: 15, height: 1.65),
-              ),
-              if (q.explanation.isNotEmpty) ...[
-                const SizedBox(height: Gap.md),
+        Semantics(
+          liveRegion: true,
+          container: true,
+          child: Container(
+            padding: const EdgeInsets.all(Gap.lg),
+            decoration: BoxDecoration(
+              color: cs.surfaceContainerLow,
+              borderRadius: BorderRadius.circular(AppRadius.sm),
+              border: Border.all(color: wsColors.subtleBorder),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
                 Text(
-                  q.explanation,
+                  '参考答案',
                   style: TextStyle(
-                    fontSize: 13.5,
-                    height: 1.6,
-                    color: cs.onSurfaceVariant,
+                    fontSize: 12,
+                    fontWeight: FontWeight.w600,
+                    color: cs.primary,
                   ),
                 ),
+                const SizedBox(height: Gap.sm),
+                SelectableText(
+                  q.answer,
+                  style: const TextStyle(fontSize: 15, height: 1.65),
+                ),
+                if (q.explanation.isNotEmpty) ...[
+                  const SizedBox(height: Gap.md),
+                  Text(
+                    q.explanation,
+                    style: TextStyle(
+                      fontSize: 13.5,
+                      height: 1.6,
+                      color: cs.onSurfaceVariant,
+                    ),
+                  ),
+                ],
               ],
-            ],
+            ),
           ),
         ),
         const SizedBox(height: Gap.lg),
@@ -750,23 +804,34 @@ class _QuizSessionPageState extends State<QuizSessionPage> {
                   color: accuracy >= 80 ? wsColors.done : cs.primary,
                 ),
                 const SizedBox(height: Gap.md),
-                Text(
-                  accuracy == 100
-                      ? '本轮全对通关！'
-                      : (accuracy >= 80 ? '本轮表现很稳！' : '本轮刷题完成'),
-                  textAlign: TextAlign.center,
-                  style: const TextStyle(
-                    fontSize: 20,
-                    fontWeight: FontWeight.w700,
+                Semantics(
+                  liveRegion: true,
+                  container: true,
+                  child: Column(
+                    children: [
+                      Text(
+                        accuracy == 100
+                            ? '本轮全对通关！'
+                            : (accuracy >= 80 ? '本轮表现很稳！' : '本轮刷题完成'),
+                        textAlign: TextAlign.center,
+                        style: const TextStyle(
+                          fontSize: 20,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                      const SizedBox(height: Gap.xs),
+                      Text(
+                        hasRoundWrong
+                            ? '共完成 $total 题，其中 ${_roundWrongIds.length} 道错题已自动收进错题本'
+                            : '共完成 $total 题，知识点掌握扎实！',
+                        textAlign: TextAlign.center,
+                        style: TextStyle(
+                          fontSize: 13.5,
+                          color: cs.onSurfaceVariant,
+                        ),
+                      ),
+                    ],
                   ),
-                ),
-                const SizedBox(height: Gap.xs),
-                Text(
-                  hasRoundWrong
-                      ? '共完成 $total 题，其中 ${_roundWrongIds.length} 道错题已自动收进错题本'
-                      : '共完成 $total 题，知识点掌握扎实！',
-                  textAlign: TextAlign.center,
-                  style: TextStyle(fontSize: 13.5, color: cs.onSurfaceVariant),
                 ),
                 const SizedBox(height: Gap.xl),
                 Row(
@@ -880,50 +945,56 @@ class _QuizSessionPageState extends State<QuizSessionPage> {
         ],
         if (_submitted) ...[
           const SizedBox(height: Gap.sm),
-          Container(
-            padding: const EdgeInsets.all(Gap.md),
-            decoration: BoxDecoration(
-              color: _lastCorrect ? wsColors.doneBg : wsColors.urgentBg,
-              borderRadius: BorderRadius.circular(AppRadius.sm),
-            ),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Row(
-                  children: [
-                    Icon(
-                      _lastCorrect
-                          ? Icons.check_circle_outline
-                          : Icons.error_outline,
-                      size: 18,
-                      color: _lastCorrect ? wsColors.done : wsColors.urgent,
-                    ),
-                    const SizedBox(width: Gap.sm),
-                    Expanded(
-                      child: Text(
+          Semantics(
+            liveRegion: true,
+            container: true,
+            child: Container(
+              padding: const EdgeInsets.all(Gap.md),
+              decoration: BoxDecoration(
+                color: _lastCorrect ? wsColors.doneBg : wsColors.urgentBg,
+                borderRadius: BorderRadius.circular(AppRadius.sm),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      Icon(
                         _lastCorrect
-                            ? '回答正确'
-                            : '回答有误 · 正确答案：${q.answer}（已自动加入错题本）',
-                        style: TextStyle(
-                          fontWeight: FontWeight.w600,
-                          color: _lastCorrect ? wsColors.done : wsColors.urgent,
+                            ? Icons.check_circle_outline
+                            : Icons.error_outline,
+                        size: 18,
+                        color: _lastCorrect ? wsColors.done : wsColors.urgent,
+                      ),
+                      const SizedBox(width: Gap.sm),
+                      Expanded(
+                        child: Text(
+                          _lastCorrect
+                              ? '回答正确'
+                              : '回答有误 · 正确答案：${q.answer}（已自动加入错题本）',
+                          style: TextStyle(
+                            fontWeight: FontWeight.w600,
+                            color: _lastCorrect
+                                ? wsColors.done
+                                : wsColors.urgent,
+                          ),
                         ),
+                      ),
+                    ],
+                  ),
+                  if (q.explanation.isNotEmpty) ...[
+                    const SizedBox(height: Gap.xs),
+                    Text(
+                      q.explanation,
+                      style: TextStyle(
+                        fontSize: 13.5,
+                        height: 1.55,
+                        color: cs.onSurface,
                       ),
                     ),
                   ],
-                ),
-                if (q.explanation.isNotEmpty) ...[
-                  const SizedBox(height: Gap.xs),
-                  Text(
-                    q.explanation,
-                    style: TextStyle(
-                      fontSize: 13.5,
-                      height: 1.55,
-                      color: cs.onSurface,
-                    ),
-                  ),
                 ],
-              ],
+              ),
             ),
           ),
           const SizedBox(height: Gap.md),
@@ -1014,57 +1085,102 @@ class _OptionTile extends StatelessWidget {
 
     Color borderColor = ws.subtleBorder;
     Color bgColor = ws.cardBg;
+    IconData? statusIcon;
+    Color? statusColor;
+    String? statusLabel;
+
     if (submitted) {
       if (isCorrectOption) {
         borderColor = ws.done;
         bgColor = ws.doneBg;
+        statusIcon = Icons.check_circle_outline;
+        statusColor = ws.done;
+        statusLabel = '正确';
       } else if (selected && !isCorrectOption) {
         borderColor = ws.urgent;
         bgColor = ws.urgentBg;
+        statusIcon = Icons.cancel_outlined;
+        statusColor = ws.urgent;
+        statusLabel = '错误';
       }
     } else if (selected) {
       borderColor = cs.primary;
       bgColor = cs.primary.withValues(alpha: 0.08);
     }
 
-    return Material(
-      color: bgColor,
-      borderRadius: BorderRadius.circular(AppRadius.sm),
-      child: InkWell(
-        onTap: onTap,
+    final semanticStatus = statusLabel != null
+        ? '，$statusLabel'
+        : (selected ? '，已选择' : '');
+
+    return Semantics(
+      container: true,
+      button: !submitted,
+      enabled: !submitted,
+      selected: selected,
+      label: '选项 $optionKey，$label$semanticStatus',
+      child: Material(
+        color: bgColor,
         borderRadius: BorderRadius.circular(AppRadius.sm),
-        child: Container(
-          padding: const EdgeInsets.symmetric(
-            horizontal: Gap.lg,
-            vertical: Gap.md,
-          ),
-          decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(AppRadius.sm),
-            border: Border.all(
-              color: borderColor,
-              width: (selected || (submitted && isCorrectOption)) ? 1.5 : 0.75,
+        child: InkWell(
+          onTap: onTap,
+          borderRadius: BorderRadius.circular(AppRadius.sm),
+          child: Container(
+            padding: const EdgeInsets.symmetric(
+              horizontal: Gap.lg,
+              vertical: Gap.md,
             ),
-          ),
-          child: Row(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              SizedBox(
-                width: 24,
-                child: Text(
-                  '$optionKey.',
-                  style: TextStyle(
-                    fontWeight: FontWeight.w700,
-                    color: selected ? cs.primary : cs.onSurfaceVariant,
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(AppRadius.sm),
+              border: Border.all(
+                color: borderColor,
+                width: (selected || (submitted && isCorrectOption))
+                    ? 1.5
+                    : 0.75,
+              ),
+            ),
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                SizedBox(
+                  width: 24,
+                  child: Text(
+                    '$optionKey.',
+                    style: TextStyle(
+                      fontWeight: FontWeight.w700,
+                      color: statusColor ??
+                          (selected ? cs.primary : cs.onSurfaceVariant),
+                    ),
                   ),
                 ),
-              ),
-              Expanded(
-                child: Text(
-                  label,
-                  style: const TextStyle(fontSize: 15, height: 1.45),
+                Expanded(
+                  child: Text(
+                    label,
+                    style: const TextStyle(fontSize: 15, height: 1.45),
+                  ),
                 ),
-              ),
-            ],
+                if (statusIcon != null && statusLabel != null) ...[
+                  const SizedBox(width: Gap.sm),
+                  Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(statusIcon, size: 18, color: statusColor),
+                      const SizedBox(width: 4),
+                      Text(
+                        statusLabel,
+                        style: TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w600,
+                          color: statusColor,
+                        ),
+                      ),
+                    ],
+                  ),
+                ] else if (!submitted && selected) ...[
+                  const SizedBox(width: Gap.sm),
+                  Icon(Icons.check_circle, size: 18, color: cs.primary),
+                ],
+              ],
+            ),
           ),
         ),
       ),
@@ -1075,39 +1191,46 @@ class _OptionTile extends StatelessWidget {
 class _StatPill extends StatelessWidget {
   const _StatPill({
     required this.label,
+    required this.semanticLabel,
     required this.icon,
     required this.color,
     required this.bg,
   });
 
   final String label;
+  final String semanticLabel;
   final IconData icon;
   final Color color;
   final Color bg;
 
   @override
   Widget build(BuildContext context) {
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-      decoration: BoxDecoration(
-        color: bg,
-        borderRadius: BorderRadius.circular(AppRadius.full),
-      ),
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Icon(icon, size: 15, color: color),
-          const SizedBox(width: 4),
-          Text(
-            label,
-            style: TextStyle(
-              fontSize: 13,
-              fontWeight: FontWeight.w600,
-              color: color,
-              fontFeatures: tabularFigureFeatures,
-            ),
+    return Semantics(
+      label: semanticLabel,
+      child: ExcludeSemantics(
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+          decoration: BoxDecoration(
+            color: bg,
+            borderRadius: BorderRadius.circular(AppRadius.full),
           ),
-        ],
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(icon, size: 15, color: color),
+              const SizedBox(width: 4),
+              Text(
+                label,
+                style: TextStyle(
+                  fontSize: 13,
+                  fontWeight: FontWeight.w600,
+                  color: color,
+                  fontFeatures: tabularFigureFeatures,
+                ),
+              ),
+            ],
+          ),
+        ),
       ),
     );
   }

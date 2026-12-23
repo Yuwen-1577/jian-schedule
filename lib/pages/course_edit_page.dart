@@ -179,13 +179,20 @@ class _CourseEditBottomSheetState extends State<CourseEditBottomSheet> {
     super.didChangeDependencies();
     if (!_boundsNormalized) {
       _boundsNormalized = true;
-      final maxPeriods = context.read<ScheduleProvider>().timeSlots.length;
+      final provider = context.read<ScheduleProvider>();
+      final maxPeriods = provider.timeSlots.length;
       if (maxPeriods > 0) {
         _startPeriod = _startPeriod.clamp(1, maxPeriods);
         final maxDur = (maxPeriods - _startPeriod + 1).clamp(1, maxPeriods);
         _duration = _duration.clamp(1, maxDur);
-        _initialSnapshot = _formSnapshot();
       }
+      if (widget.initialCourse == null &&
+          (widget.initialWeeks == null || widget.initialWeeks!.isEmpty)) {
+        final semesterMax = provider.maxWeeks.clamp(1, maxWeekCount);
+        final defaultEnd = semesterMax < 16 ? semesterMax : 16;
+        _activeWeeks = List.generate(defaultEnd, (i) => i + 1);
+      }
+      _initialSnapshot = _formSnapshot();
     }
   }
 
@@ -334,6 +341,11 @@ class _CourseEditBottomSheetState extends State<CourseEditBottomSheet> {
   Future<void> _editWeeks() async {
     final tempWeeks = List<int>.from(_activeWeeks);
     final cs = Theme.of(context).colorScheme;
+    final semesterMaxWeeks =
+        context.read<ScheduleProvider>().maxWeeks.clamp(1, maxWeekCount);
+    final gridWeekCount = tempWeeks
+        .fold<int>(semesterMaxWeeks, (maxW, w) => w > maxW ? w : maxW)
+        .clamp(1, maxWeekCount);
 
     final result = await showDialog<bool>(
       context: context,
@@ -357,7 +369,7 @@ class _CourseEditBottomSheetState extends State<CourseEditBottomSheet> {
                       Flexible(
                         child: GridView.builder(
                           shrinkWrap: true,
-                          itemCount: maxWeekCount,
+                          itemCount: gridWeekCount,
                           gridDelegate:
                               const SliverGridDelegateWithFixedCrossAxisCount(
                                 crossAxisCount: 5,
@@ -367,35 +379,42 @@ class _CourseEditBottomSheetState extends State<CourseEditBottomSheet> {
                           itemBuilder: (context, index) {
                             final week = index + 1;
                             final isSelected = tempWeeks.contains(week);
-                            return InkWell(
-                              customBorder: const CircleBorder(),
-                              onTap: () {
-                                setDialogState(() {
-                                  if (isSelected) {
-                                    tempWeeks.remove(week);
-                                  } else {
-                                    tempWeeks.add(week);
-                                  }
-                                });
-                              },
-                              child: Container(
-                                alignment: Alignment.center,
-                                decoration: BoxDecoration(
-                                  shape: BoxShape.circle,
-                                  color: isSelected
-                                      ? cs.primary
-                                      : cs.surfaceContainerHigh,
-                                ),
-                                child: Text(
-                                  '$week',
-                                  style: TextStyle(
-                                    color: isSelected
-                                        ? cs.onPrimary
-                                        : cs.onSurface,
-                                    fontWeight: isSelected
-                                        ? FontWeight.bold
-                                        : FontWeight.normal,
-                                    fontFeatures: tabularFigureFeatures,
+                            return Semantics(
+                              button: true,
+                              selected: isSelected,
+                              label: '第$week周',
+                              child: InkWell(
+                                customBorder: const CircleBorder(),
+                                onTap: () {
+                                  setDialogState(() {
+                                    if (isSelected) {
+                                      tempWeeks.remove(week);
+                                    } else {
+                                      tempWeeks.add(week);
+                                    }
+                                  });
+                                },
+                                child: ExcludeSemantics(
+                                  child: Container(
+                                    alignment: Alignment.center,
+                                    decoration: BoxDecoration(
+                                      shape: BoxShape.circle,
+                                      color: isSelected
+                                          ? cs.primary
+                                          : cs.surfaceContainerHigh,
+                                    ),
+                                    child: Text(
+                                      '$week',
+                                      style: TextStyle(
+                                        color: isSelected
+                                            ? cs.onPrimary
+                                            : cs.onSurface,
+                                        fontWeight: isSelected
+                                            ? FontWeight.bold
+                                            : FontWeight.normal,
+                                        fontFeatures: tabularFigureFeatures,
+                                      ),
+                                    ),
                                   ),
                                 ),
                               ),
@@ -408,27 +427,31 @@ class _CourseEditBottomSheetState extends State<CourseEditBottomSheet> {
                         spacing: 4,
                         alignment: WrapAlignment.center,
                         children: [
-                          TextButton(
-                            onPressed: () {
-                              setDialogState(() {
-                                tempWeeks
-                                  ..clear()
-                                  ..addAll(List.generate(16, (i) => i + 1));
-                              });
-                            },
-                            child: const Text('1–16周'),
-                          ),
+                          if (semesterMaxWeeks > 16)
+                            TextButton(
+                              onPressed: () {
+                                setDialogState(() {
+                                  tempWeeks
+                                    ..clear()
+                                    ..addAll(List.generate(16, (i) => i + 1));
+                                });
+                              },
+                              child: const Text('1–16周'),
+                            ),
                           TextButton(
                             onPressed: () {
                               setDialogState(() {
                                 tempWeeks
                                   ..clear()
                                   ..addAll(
-                                    List.generate(maxWeekCount, (i) => i + 1),
+                                    List.generate(
+                                      semesterMaxWeeks,
+                                      (i) => i + 1,
+                                    ),
                                   );
                               });
                             },
-                            child: const Text('全周'),
+                            child: const Text('全学期'),
                           ),
                           TextButton(
                             onPressed: () {
@@ -437,7 +460,7 @@ class _CourseEditBottomSheetState extends State<CourseEditBottomSheet> {
                                   ..clear()
                                   ..addAll(
                                     List.generate(
-                                      maxWeekCount,
+                                      semesterMaxWeeks,
                                       (i) => i + 1,
                                     ).where((w) => w % 2 == 1),
                                   );
@@ -452,7 +475,7 @@ class _CourseEditBottomSheetState extends State<CourseEditBottomSheet> {
                                   ..clear()
                                   ..addAll(
                                     List.generate(
-                                      maxWeekCount,
+                                      semesterMaxWeeks,
                                       (i) => i + 1,
                                     ).where((w) => w % 2 == 0),
                                   );
@@ -617,12 +640,28 @@ class _CourseEditBottomSheetState extends State<CourseEditBottomSheet> {
 
     if (confirmed == true && mounted) {
       setState(() => _submitting = true);
+      final provider = context.read<ScheduleProvider>();
+      final deletedCourse = widget.initialCourse!;
+      final rootContext = Navigator.of(context).context;
+      final overlay = Overlay.maybeOf(context, rootOverlay: true);
       try {
-        await context.read<ScheduleProvider>().deleteCourse(
-          widget.initialCourse!.id,
-        );
+        await provider.deleteCourse(deletedCourse.id);
         if (!mounted) return;
         _closeSheet();
+        if (rootContext.mounted) {
+          AppToast.show(
+            rootContext,
+            '已删除排课「${deletedCourse.name}」',
+            actionLabel: '撤销',
+            onAction: () {
+              provider.addCourse(deletedCourse).catchError((Object e) {
+                debugPrint('Undo delete course failed: $e');
+              });
+            },
+            duration: const Duration(milliseconds: 5000),
+            overlay: overlay,
+          );
+        }
       } catch (error) {
         if (!mounted) return;
         setState(() => _submitting = false);
@@ -751,11 +790,13 @@ class _CourseEditBottomSheetState extends State<CourseEditBottomSheet> {
     WorkspaceColors wsColors,
     bool isEditing,
   ) {
-    final slotsCount = context.watch<ScheduleProvider>().timeSlots.length;
+    final provider = context.watch<ScheduleProvider>();
+    final slotsCount = provider.timeSlots.length;
     final maxPeriods = slotsCount > 0 ? slotsCount : 12;
     final safeStart = _startPeriod.clamp(1, maxPeriods);
     final maxDur = (maxPeriods - safeStart + 1).clamp(1, maxPeriods);
     final safeDur = _duration.clamp(1, maxDur);
+    final semesterMaxWeeks = provider.maxWeeks.clamp(1, maxWeekCount);
 
     WorkspaceProvider? ws;
     try {
@@ -767,10 +808,12 @@ class _CourseEditBottomSheetState extends State<CourseEditBottomSheet> {
         ? ws.subjects
         : const <SubjectSummary>[];
 
-    final weeks1to16 = List.generate(16, (i) => i + 1);
-    final weeksAll = List.generate(maxWeekCount, (i) => i + 1);
-    final weeksOdd = weeks1to16.where((w) => w % 2 == 1).toList();
-    final weeksEven = weeks1to16.where((w) => w % 2 == 0).toList();
+    final weeksAll = List.generate(semesterMaxWeeks, (i) => i + 1);
+    final weeks1to16 = semesterMaxWeeks > 16
+        ? List.generate(16, (i) => i + 1)
+        : null;
+    final weeksOdd = weeksAll.where((w) => w % 2 == 1).toList();
+    final weeksEven = weeksAll.where((w) => w % 2 == 0).toList();
 
     return CallbackShortcuts(
       bindings: {
@@ -1043,8 +1086,8 @@ class _CourseEditBottomSheetState extends State<CourseEditBottomSheet> {
                         crossAxisAlignment: WrapCrossAlignment.center,
                         children: [
                           for (final preset in [
-                            ('1–16周', weeks1to16),
-                            ('全周', weeksAll),
+                            if (weeks1to16 != null) ('1–16周', weeks1to16),
+                            ('全学期', weeksAll),
                             ('单周', weeksOdd),
                             ('双周', weeksEven),
                           ])
@@ -1097,72 +1140,94 @@ class _CourseEditBottomSheetState extends State<CourseEditBottomSheet> {
                         spacing: 8,
                         runSpacing: 8,
                         children: [
-                          for (final c in presetColors)
-                            InkWell(
-                              onTap: () => setState(() => _colorValue = c),
-                              customBorder: const CircleBorder(),
-                              child: Container(
-                                width: 24,
-                                height: 24,
-                                decoration: BoxDecoration(
-                                  color: intToColor(c),
-                                  shape: BoxShape.circle,
-                                  border: _colorValue == c
-                                      ? Border.all(
-                                          color: cs.onSurface,
-                                          width: 2,
-                                        )
-                                      : Border.all(
-                                          color: wsColors.subtleBorder,
-                                          width: 0.75,
-                                        ),
-                                ),
-                                child: _colorValue == c
-                                    ? Icon(
-                                        Icons.check,
-                                        size: 13,
-                                        color: isDarkColor(c)
-                                            ? Colors.white
-                                            : Colors.black87,
-                                      )
-                                    : null,
-                              ),
-                            ),
-                          Tooltip(
-                            message: '自定义颜色',
-                            child: InkWell(
-                              onTap: _pickDesktopCustomColor,
-                              customBorder: const CircleBorder(),
-                              child: Container(
-                                width: 24,
-                                height: 24,
-                                decoration: BoxDecoration(
-                                  color: !presetColors.contains(_colorValue)
-                                      ? intToColor(_colorValue)
-                                      : null,
-                                  shape: BoxShape.circle,
-                                  border: Border.all(
-                                    color: !presetColors.contains(_colorValue)
-                                        ? cs.onSurface
-                                        : wsColors.subtleBorder,
-                                    width: !presetColors.contains(_colorValue)
-                                        ? 2
-                                        : 1,
+                          for (int i = 0; i < presetColors.length; i++)
+                            Semantics(
+                              button: true,
+                              selected: _colorValue == presetColors[i],
+                              label: '课程颜色 ${i + 1}',
+                              child: Tooltip(
+                                message: '课程颜色 ${i + 1}',
+                                child: ExcludeSemantics(
+                                  child: InkWell(
+                                    onTap: () => setState(
+                                      () => _colorValue = presetColors[i],
+                                    ),
+                                    customBorder: const CircleBorder(),
+                                    child: Container(
+                                      width: 26,
+                                      height: 26,
+                                      decoration: BoxDecoration(
+                                        color: intToColor(presetColors[i]),
+                                        shape: BoxShape.circle,
+                                        border: _colorValue == presetColors[i]
+                                            ? Border.all(
+                                                color: cs.onSurface,
+                                                width: 2,
+                                              )
+                                            : Border.all(
+                                                color: wsColors.subtleBorder,
+                                                width: 0.75,
+                                              ),
+                                      ),
+                                      child: _colorValue == presetColors[i]
+                                          ? Icon(
+                                              Icons.check,
+                                              size: 13,
+                                              color: isDarkColor(
+                                                      presetColors[i])
+                                                  ? Colors.white
+                                                  : Colors.black87,
+                                            )
+                                          : null,
+                                    ),
                                   ),
                                 ),
-                                child: !presetColors.contains(_colorValue)
-                                    ? Icon(
-                                        Icons.check,
-                                        size: 13,
-                                        color: isDarkColor(_colorValue)
-                                            ? Colors.white
-                                            : Colors.black87,
-                                      )
-                                    : Icon(
-                                        Icons.palette_outlined,
-                                        size: 13,
-                                        color: cs.onSurfaceVariant,
+                              ),
+                            ),
+                          Semantics(
+                            button: true,
+                            selected: !presetColors.contains(_colorValue),
+                            label: '自定义课程颜色',
+                            child: Tooltip(
+                              message: '自定义颜色',
+                              child: ExcludeSemantics(
+                                child: InkWell(
+                                  onTap: _pickDesktopCustomColor,
+                                  customBorder: const CircleBorder(),
+                                  child: Container(
+                                    width: 26,
+                                    height: 26,
+                                    decoration: BoxDecoration(
+                                      color: !presetColors.contains(_colorValue)
+                                          ? intToColor(_colorValue)
+                                          : null,
+                                      shape: BoxShape.circle,
+                                      border: Border.all(
+                                        color:
+                                            !presetColors.contains(_colorValue)
+                                            ? cs.onSurface
+                                            : wsColors.subtleBorder,
+                                        width:
+                                            !presetColors.contains(_colorValue)
+                                            ? 2
+                                            : 1,
                                       ),
+                                    ),
+                                    child: !presetColors.contains(_colorValue)
+                                        ? Icon(
+                                            Icons.check,
+                                            size: 13,
+                                            color: isDarkColor(_colorValue)
+                                                ? Colors.white
+                                                : Colors.black87,
+                                          )
+                                        : Icon(
+                                            Icons.palette_outlined,
+                                            size: 13,
+                                            color: cs.onSurfaceVariant,
+                                          ),
+                                  ),
+                                ),
                               ),
                             ),
                           ),
@@ -1321,7 +1386,7 @@ class _CourseEditBottomSheetState extends State<CourseEditBottomSheet> {
                   ),
                   if (isEditing)
                     IconButton(
-                      icon: const Icon(Icons.delete_outline, color: Colors.red),
+                      icon: Icon(Icons.delete_outline, color: cs.error),
                       tooltip: '删除课程',
                       onPressed: _submitting ? null : _delete,
                     )

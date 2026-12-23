@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import '../models/schedule_set.dart';
 import '../providers/schedule_provider.dart';
+import '../utils/constants.dart';
 import '../widgets/app_toast.dart';
 
 class ScheduleSetManagePage extends StatefulWidget {
@@ -12,6 +13,8 @@ class ScheduleSetManagePage extends StatefulWidget {
 }
 
 class _ScheduleSetManagePageState extends State<ScheduleSetManagePage> {
+  static const List<int> _presetMaxWeeks = [16, 18, 20, 25];
+
   bool _busy = false;
 
   @override
@@ -21,7 +24,7 @@ class _ScheduleSetManagePageState extends State<ScheduleSetManagePage> {
     final sets = provider.scheduleSets;
 
     return Scaffold(
-      appBar: AppBar(title: const Text('管理课表集')),
+      appBar: AppBar(title: const Text('学期管理')),
       body: ListView.separated(
         padding: const EdgeInsets.all(16),
         itemCount: sets.length,
@@ -41,19 +44,19 @@ class _ScheduleSetManagePageState extends State<ScheduleSetManagePage> {
                 ),
               ),
               subtitle: Text(
-                '${set.semesterStart.year}年${set.semesterStart.month}月${set.semesterStart.day}日开始',
+                '${set.semesterStart.year}年${set.semesterStart.month}月${set.semesterStart.day}日开始 · 共 ${set.maxWeeks} 周',
               ),
               trailing: Row(
                 mainAxisSize: MainAxisSize.min,
                 children: [
                   IconButton(
-                    tooltip: '重命名',
+                    tooltip: '编辑学期',
                     icon: const Icon(Icons.edit, size: 20),
-                    onPressed: _busy ? null : () => _renameSet(provider, set),
+                    onPressed: _busy ? null : () => _editSet(provider, set),
                   ),
                   if (sets.length > 1)
                     IconButton(
-                      tooltip: '删除',
+                      tooltip: '删除学期',
                       icon: Icon(
                         Icons.delete_outline,
                         size: 20,
@@ -72,47 +75,45 @@ class _ScheduleSetManagePageState extends State<ScheduleSetManagePage> {
       ),
       floatingActionButton: FloatingActionButton(
         onPressed: _busy ? null : () => _createSet(provider),
-        tooltip: '新建课表集',
+        tooltip: '新建学期',
         child: const Icon(Icons.add),
       ),
     );
   }
 
-  Future<void> _createSet(ScheduleProvider provider) async {
-    final ctrl = TextEditingController(
-      text: '未命名课表集${provider.scheduleSets.length + 1}',
-    );
-    final result = await showDialog<String>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('新建课表集'),
-        content: TextField(
-          controller: ctrl,
-          autofocus: true,
-          decoration: const InputDecoration(
-            labelText: '课表集名称',
-            border: OutlineInputBorder(),
-          ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(ctx, ctrl.text.trim()),
-            child: const Text('创建'),
-          ),
-        ],
-      ),
-    ).whenComplete(ctrl.dispose);
+  List<int> _weekOptionsFor(int currentWeeks) {
+    final set = <int>{..._presetMaxWeeks, currentWeeks};
+    return set.toList()..sort();
+  }
 
-    if (result == null || result.isEmpty || !mounted) return;
+  Future<void> _createSet(ScheduleProvider provider) async {
+    final result = await showDialog<
+      ({String name, DateTime semesterStart, int maxWeeks})
+    >(
+      context: context,
+      builder: (_) => _SemesterFormDialog(
+        title: '新建学期',
+        confirmLabel: '创建',
+        initialName: '新学期 ${provider.scheduleSets.length + 1}',
+        initialMonday: defaultSemesterStart,
+        initialMaxWeeks: 20,
+        weekOptions: _presetMaxWeeks,
+        canEditDatesAndWeeks: true,
+      ),
+    );
+
+    if (result == null || result.name.isEmpty || !mounted) return;
     setState(() => _busy = true);
     try {
-      final newSet = await provider.createSet(result);
+      final newSet = await provider.createSet(
+        result.name,
+        maxWeeks: result.maxWeeks,
+      );
       await provider.switchSet(newSet.id);
-      if (mounted) AppToast.show(context, '已创建并切换至「$result」');
+      if (result.semesterStart != normalizeSemesterStart(newSet.semesterStart)) {
+        await provider.setSemesterStart(result.semesterStart);
+      }
+      if (mounted) AppToast.show(context, '已创建并切换至「${result.name}」');
     } catch (e) {
       if (mounted) AppToast.show(context, '创建失败：$e', isError: true);
     } finally {
@@ -120,40 +121,40 @@ class _ScheduleSetManagePageState extends State<ScheduleSetManagePage> {
     }
   }
 
-  Future<void> _renameSet(ScheduleProvider provider, ScheduleSet set) async {
-    final ctrl = TextEditingController(text: set.name);
-    final result = await showDialog<String>(
+  Future<void> _editSet(ScheduleProvider provider, ScheduleSet set) async {
+    final isActive = set.id == provider.activeSetId;
+    final result = await showDialog<
+      ({String name, DateTime semesterStart, int maxWeeks})
+    >(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('重命名课表集'),
-        content: TextField(
-          controller: ctrl,
-          autofocus: true,
-          decoration: const InputDecoration(
-            labelText: '课表集名称',
-            border: OutlineInputBorder(),
-          ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(ctx, ctrl.text.trim()),
-            child: const Text('确定'),
-          ),
-        ],
+      builder: (_) => _SemesterFormDialog(
+        title: '编辑学期',
+        confirmLabel: '确定',
+        initialName: set.name,
+        initialMonday: normalizeSemesterStart(set.semesterStart),
+        initialMaxWeeks: set.maxWeeks,
+        weekOptions: _weekOptionsFor(set.maxWeeks),
+        canEditDatesAndWeeks: isActive,
       ),
-    ).whenComplete(ctrl.dispose);
+    );
 
-    if (result == null || result.isEmpty || !mounted) return;
+    if (result == null || result.name.isEmpty || !mounted) return;
     setState(() => _busy = true);
     try {
-      await provider.renameSet(set.id, result);
-      if (mounted) AppToast.show(context, '已重命名为「$result」');
+      if (result.name != set.name) {
+        await provider.renameSet(set.id, result.name);
+      }
+      if (isActive) {
+        if (result.semesterStart != normalizeSemesterStart(set.semesterStart)) {
+          await provider.setSemesterStart(result.semesterStart);
+        }
+        if (result.maxWeeks != set.maxWeeks) {
+          await provider.setMaxWeeks(result.maxWeeks);
+        }
+      }
+      if (mounted) AppToast.show(context, '已更新学期「${result.name}」');
     } catch (e) {
-      if (mounted) AppToast.show(context, '重命名失败：$e', isError: true);
+      if (mounted) AppToast.show(context, '更新失败：$e', isError: true);
     } finally {
       if (mounted) setState(() => _busy = false);
     }
@@ -163,8 +164,8 @@ class _ScheduleSetManagePageState extends State<ScheduleSetManagePage> {
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: const Text('删除课表集'),
-        content: Text('确定删除「${set.name}」？该课表集下的所有课程也会被删除。'),
+        title: const Text('删除学期'),
+        content: Text('确定删除「${set.name}」？该学期下的所有课程也会被删除。'),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(ctx, false),
@@ -190,5 +191,155 @@ class _ScheduleSetManagePageState extends State<ScheduleSetManagePage> {
     } finally {
       if (mounted) setState(() => _busy = false);
     }
+  }
+}
+
+class _SemesterFormDialog extends StatefulWidget {
+  const _SemesterFormDialog({
+    required this.title,
+    required this.confirmLabel,
+    required this.initialName,
+    required this.initialMonday,
+    required this.initialMaxWeeks,
+    required this.weekOptions,
+    required this.canEditDatesAndWeeks,
+  });
+
+  final String title;
+  final String confirmLabel;
+  final String initialName;
+  final DateTime initialMonday;
+  final int initialMaxWeeks;
+  final List<int> weekOptions;
+  final bool canEditDatesAndWeeks;
+
+  @override
+  State<_SemesterFormDialog> createState() => _SemesterFormDialogState();
+}
+
+class _SemesterFormDialogState extends State<_SemesterFormDialog> {
+  late final TextEditingController _nameCtrl;
+  late DateTime _selectedMonday;
+  late int _selectedMaxWeeks;
+
+  @override
+  void initState() {
+    super.initState();
+    _nameCtrl = TextEditingController(text: widget.initialName);
+    _selectedMonday = widget.initialMonday;
+    _selectedMaxWeeks = widget.initialMaxWeeks;
+  }
+
+  @override
+  void dispose() {
+    _nameCtrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    return AlertDialog(
+      title: Text(widget.title),
+      content: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            TextField(
+              controller: _nameCtrl,
+              autofocus: true,
+              decoration: const InputDecoration(
+                labelText: '学期名称',
+                border: OutlineInputBorder(),
+              ),
+            ),
+            const SizedBox(height: 14),
+            Text(
+              '第一教学周周一',
+              style: TextStyle(
+                fontSize: 12.5,
+                fontWeight: FontWeight.w600,
+                color: cs.onSurfaceVariant,
+              ),
+            ),
+            const SizedBox(height: 6),
+            OutlinedButton.icon(
+              onPressed: !widget.canEditDatesAndWeeks
+                  ? null
+                  : () async {
+                      final picked = await showDatePicker(
+                        context: context,
+                        initialDate: _selectedMonday,
+                        firstDate: DateTime(2020),
+                        lastDate: DateTime(2035),
+                      );
+                      if (picked != null && mounted) {
+                        setState(() {
+                          _selectedMonday = normalizeSemesterStart(picked);
+                        });
+                      }
+                    },
+              icon: const Icon(Icons.calendar_today_outlined, size: 16),
+              label: Text(
+                '${_selectedMonday.year}年${_selectedMonday.month}月${_selectedMonday.day}日（周一）',
+              ),
+            ),
+            const SizedBox(height: 14),
+            Text(
+              '本学期总周数',
+              style: TextStyle(
+                fontSize: 12.5,
+                fontWeight: FontWeight.w600,
+                color: cs.onSurfaceVariant,
+              ),
+            ),
+            const SizedBox(height: 6),
+            Wrap(
+              spacing: 8,
+              runSpacing: 6,
+              children: [
+                for (final weeks in widget.weekOptions)
+                  ChoiceChip(
+                    label: Text('$weeks 周'),
+                    selected: _selectedMaxWeeks == weeks,
+                    onSelected: !widget.canEditDatesAndWeeks
+                        ? null
+                        : (_) => setState(() => _selectedMaxWeeks = weeks),
+                  ),
+              ],
+            ),
+            if (!widget.canEditDatesAndWeeks) ...[
+              const SizedBox(height: 8),
+              Text(
+                '切换为当前学期后可修改开学日期与总周数',
+                style: TextStyle(
+                  fontSize: 11.5,
+                  color: cs.onSurfaceVariant,
+                ),
+              ),
+            ],
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: const Text('取消'),
+        ),
+        FilledButton(
+          onPressed: () {
+            final trimmed = _nameCtrl.text.trim();
+            if (trimmed.isEmpty) return;
+            Navigator.pop(context, (
+              name: trimmed,
+              semesterStart: _selectedMonday,
+              maxWeeks: _selectedMaxWeeks,
+            ));
+          },
+          child: Text(widget.confirmLabel),
+        ),
+      ],
+    );
   }
 }

@@ -129,7 +129,7 @@ class WorkspaceColors extends ThemeExtension<WorkspaceColors> {
   static const light = WorkspaceColors(
     sidebarBg: Color(0xFFF3F1EB),
     cardBg: Color(0xFFFFFFFF),
-    subtleBorder: Color(0xFFE6E2D8),
+    subtleBorder: Color(0xFFDCD7CB),
     urgent: Color(0xFFC23B2B),
     urgentBg: Color(0xFFFDF0EE),
     exam: Color(0xFFB45309),
@@ -141,7 +141,7 @@ class WorkspaceColors extends ThemeExtension<WorkspaceColors> {
   static const dark = WorkspaceColors(
     sidebarBg: Color(0xFF191917),
     cardBg: Color(0xFF1F1F1D),
-    subtleBorder: Color(0xFF2E2D2A),
+    subtleBorder: Color(0xFF3A3935),
     urgent: Color(0xFFF27D72),
     urgentBg: Color(0xFF331D1B),
     exam: Color(0xFFF3B35C),
@@ -395,9 +395,9 @@ ThemeData buildLightTheme(
     surfaceContainerHigh: const Color(0xFFE8E5DC),
     surfaceContainerHighest: const Color(0xFFE2DED4),
     onSurface: const Color(0xFF1C1B18),
-    onSurfaceVariant: const Color(0xFF6B675E),
-    outline: const Color(0xFFBDB8AC),
-    outlineVariant: const Color(0xFFE6E2D8),
+    onSurfaceVariant: const Color(0xFF625E55),
+    outline: const Color(0xFF8E897E),
+    outlineVariant: const Color(0xFFDCD7CB),
   );
 
   return _buildTheme(warmCs, WorkspaceColors.light, fontPreset: fontPreset);
@@ -431,9 +431,9 @@ ThemeData buildDarkTheme(
     surfaceContainerHigh: const Color(0xFF2B2B28),
     surfaceContainerHighest: const Color(0xFF353531),
     onSurface: const Color(0xFFECEAE4),
-    onSurfaceVariant: const Color(0xFF9C988F),
-    outline: const Color(0xFF55534D),
-    outlineVariant: const Color(0xFF2E2D2A),
+    onSurfaceVariant: const Color(0xFFA6A298),
+    outline: const Color(0xFF737067),
+    outlineVariant: const Color(0xFF3A3935),
   );
 
   return _buildTheme(warmCs, WorkspaceColors.dark, fontPreset: fontPreset);
@@ -580,11 +580,11 @@ ThemeData _buildTheme(
       errorStyle: AppTypography.uiStyle(fontSize: 12, color: cs.error),
       border: OutlineInputBorder(
         borderRadius: BorderRadius.circular(AppRadius.sm),
-        borderSide: BorderSide(color: ws.subtleBorder),
+        borderSide: BorderSide(color: cs.outline),
       ),
       enabledBorder: OutlineInputBorder(
         borderRadius: BorderRadius.circular(AppRadius.sm),
-        borderSide: BorderSide(color: ws.subtleBorder),
+        borderSide: BorderSide(color: cs.outline),
       ),
       focusedBorder: OutlineInputBorder(
         borderRadius: BorderRadius.circular(AppRadius.sm),
@@ -634,7 +634,7 @@ ThemeData _buildTheme(
       shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(AppRadius.sm),
       ),
-      side: BorderSide(color: ws.subtleBorder),
+      side: BorderSide(color: cs.outline),
       backgroundColor: ws.cardBg,
       labelStyle: AppTypography.uiStyle(
         fontSize: 13,
@@ -664,7 +664,7 @@ ThemeData _buildTheme(
             borderRadius: BorderRadius.circular(AppRadius.sm),
           ),
         ),
-        side: WidgetStatePropertyAll(BorderSide(color: ws.subtleBorder)),
+        side: WidgetStatePropertyAll(BorderSide(color: cs.outline)),
         textStyle: WidgetStatePropertyAll(
           AppTypography.uiStyle(fontSize: 13, fontWeight: FontWeight.w500),
         ),
@@ -690,7 +690,7 @@ ThemeData _buildTheme(
       style: OutlinedButton.styleFrom(
         minimumSize: const Size(0, 34),
         padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-        side: BorderSide(color: ws.subtleBorder, width: 0.75),
+        side: BorderSide(color: cs.outline, width: 0.85),
         textStyle: AppTypography.uiStyle(
           fontSize: 13,
           fontWeight: FontWeight.w500,
