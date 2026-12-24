@@ -118,9 +118,11 @@ services:
       - /app/deno.json
       - --allow-net
       - --allow-env
+      - --allow-read=/backups
       - /app/index.ts
     environment:
       PORT: "8000"
+      API_DOMAIN: ${API_DOMAIN}
       SUPABASE_URL: http://caddy:8080
       SUPABASE_ANON_KEY: ${ANON_KEY}
       SUPABASE_SERVICE_ROLE_KEY: ${SERVICE_ROLE_KEY}
@@ -133,8 +135,16 @@ services:
       DAILY_AI_QUOTA: ${DAILY_AI_QUOTA:-20}
       GLOBAL_DAILY_AI_QUOTA: ${GLOBAL_DAILY_AI_QUOTA:-300}
       UPSTREAM_MAX_TOKENS: ${UPSTREAM_MAX_TOKENS:-8192}
+      MAILER_AUTOCONFIRM: ${MAILER_AUTOCONFIRM:-true}
+      SMTP_HOST: ${SMTP_HOST:-}
+      DISABLE_SIGNUP: ${DISABLE_SIGNUP:-false}
+      ADMIN_USERNAME: ${ADMIN_USERNAME:-admin}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
+      ADMIN_SESSION_SECRET: ${ADMIN_SESSION_SECRET:-}
+      BACKUPS_DIR: /backups
     volumes:
       - ../supabase/functions/ai-proxy:/app:ro
+      - ./backups:/backups:ro
       - deno_cache:/deno-dir
     healthcheck:
       test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8000/functions/v1/ai-proxy/health | grep -q ok || exit 1"]

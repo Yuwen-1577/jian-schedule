@@ -1,0 +1,1623 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="description" content="简课表 V3 — 开源、免费、无广告的大学生个人学习工作台。支持 Windows 与 Android 双端云同步、多学期周课表、DDL 考试倒计时、Markdown 速记、题库错题本与官方托管多模态 AI 助手。" />
+  <meta name="theme-color" content="#FAF8F5" media="(prefers-color-scheme: light)" />
+  <meta name="theme-color" content="#1C1B18" media="(prefers-color-scheme: dark)" />
+  <title>简课表 V3 · 大学生个人学习工作台</title>
+  <style>
+    :root {
+      --bg: #FAF8F5;
+      --bg-elev: #FFFFFF;
+      --bg-subtle: #F3EFE8;
+      --bg-chip: #EFE9DF;
+      --ink: #1F1C18;
+      --ink-muted: #5C554C;
+      --ink-soft: #756D62;
+      --border: #E5DDD2;
+      --border-strong: #D4C8B8;
+      --accent: #8A4A35;
+      --accent-hover: #733B29;
+      --accent-soft: #F7EAE4;
+      --accent-ink: #FFFFFF;
+      --sage: #3D664E;
+      --sage-bg: #E7F2EB;
+      --slate: #355972;
+      --slate-bg: #E4EFF6;
+      --amber: #825D1E;
+      --amber-bg: #F6EEDB;
+      --rose: #8E3F4B;
+      --rose-bg: #F8E8EA;
+      --shadow-sm: 0 1px 2px rgba(31, 28, 24, 0.05);
+      --shadow-md: 0 14px 36px rgba(31, 28, 24, 0.07);
+      --shadow-lg: 0 24px 64px rgba(31, 28, 24, 0.11);
+      --radius-sm: 10px;
+      --radius-md: 16px;
+      --radius-lg: 22px;
+      --font-serif: "Noto Serif SC", "Source Han Serif SC", "Songti SC", "STSong", Georgia, serif;
+      --font-sans: "Inter", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI", system-ui, -apple-system, sans-serif;
+      --font-mono: "Cascadia Mono", "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+      --ease: cubic-bezier(0.22, 1, 0.36, 1);
+    }
+
+    [data-theme="dark"] {
+      --bg: #1C1B18;
+      --bg-elev: #24221E;
+      --bg-subtle: #2B2823;
+      --bg-chip: #312D27;
+      --ink: #F4EFE8;
+      --ink-muted: #BEB5A8;
+      --ink-soft: #9E9487;
+      --border: #38332C;
+      --border-strong: #4A433A;
+      --accent: #E08263;
+      --accent-hover: #EB9376;
+      --accent-soft: #36251F;
+      --accent-ink: #1F120E;
+      --sage: #89C8A2;
+      --sage-bg: #1F3026;
+      --slate: #88BCE0;
+      --slate-bg: #1E2C36;
+      --amber: #E2BE74;
+      --amber-bg: #322A1B;
+      --rose: #E598A3;
+      --rose-bg: #352126;
+      --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.25);
+      --shadow-md: 0 16px 40px rgba(0, 0, 0, 0.35);
+      --shadow-lg: 0 28px 72px rgba(0, 0, 0, 0.45);
+    }
+
+    * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
+    body {
+      margin: 0;
+      background:
+        radial-gradient(64rem 36rem at 8% -4%, var(--accent-soft), transparent 62%),
+        radial-gradient(50rem 32rem at 94% 10%, var(--sage-bg), transparent 58%),
+        var(--bg);
+      color: var(--ink);
+      font-family: var(--font-sans);
+      font-size: 16px;
+      line-height: 1.6;
+      -webkit-font-smoothing: antialiased;
+      overflow-x: hidden;
+    }
+
+    a { color: inherit; }
+    button { font-family: inherit; }
+
+    :focus-visible {
+      outline: 2.5px solid var(--accent);
+      outline-offset: 2px;
+      border-radius: 6px;
+    }
+
+    .skip-link {
+      position: absolute;
+      left: 16px;
+      top: -64px;
+      z-index: 100;
+      padding: 10px 16px;
+      border-radius: 10px;
+      background: var(--accent);
+      color: var(--accent-ink);
+      font-weight: 600;
+      text-decoration: none;
+    }
+    .skip-link:focus { top: 14px; }
+
+    .container {
+      width: min(1160px, calc(100% - 40px));
+      margin: 0 auto;
+    }
+
+    /* Sticky Editorial Header */
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 40;
+      border-bottom: 1px solid color-mix(in srgb, var(--border) 75%, transparent);
+      background: color-mix(in srgb, var(--bg) 84%, transparent);
+      backdrop-filter: blur(14px);
+      -webkit-backdrop-filter: blur(14px);
+    }
+    .topbar-inner {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      min-height: 68px;
+    }
+    .brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 11px;
+      text-decoration: none;
+      font-weight: 700;
+      font-size: 1.05rem;
+      letter-spacing: -0.02em;
+    }
+    .brand-mark {
+      width: 36px;
+      height: 36px;
+      border-radius: 11px;
+      display: grid;
+      place-items: center;
+      background: var(--accent);
+      color: var(--accent-ink);
+      box-shadow: var(--shadow-sm);
+      flex-shrink: 0;
+    }
+    .brand-tag {
+      font-size: 0.72rem;
+      font-weight: 600;
+      padding: 2px 7px;
+      border-radius: 999px;
+      background: var(--accent-soft);
+      color: var(--accent);
+      border: 1px solid color-mix(in srgb, var(--accent) 24%, transparent);
+    }
+
+    .nav-links {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .nav-links a {
+      text-decoration: none;
+      color: var(--ink-muted);
+      font-size: 0.9rem;
+      font-weight: 500;
+      padding: 8px 12px;
+      border-radius: 9px;
+      transition: color 180ms var(--ease), background 180ms var(--ease);
+    }
+    .nav-links a:hover {
+      color: var(--ink);
+      background: var(--bg-subtle);
+    }
+
+    .topbar-actions {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    .icon-btn {
+      width: 40px;
+      height: 40px;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      background: var(--bg-elev);
+      color: var(--ink);
+      display: grid;
+      place-items: center;
+      cursor: pointer;
+      transition: background 180ms var(--ease), border-color 180ms var(--ease), transform 180ms var(--ease);
+    }
+    .icon-btn:hover {
+      background: var(--bg-subtle);
+      border-color: var(--border-strong);
+    }
+
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      min-height: 44px;
+      padding: 10px 18px;
+      border-radius: 11px;
+      border: 1px solid transparent;
+      font-size: 0.94rem;
+      font-weight: 600;
+      text-decoration: none;
+      cursor: pointer;
+      transition: transform 180ms var(--ease), background 180ms var(--ease), box-shadow 180ms var(--ease), border-color 180ms var(--ease);
+    }
+    .btn-primary {
+      background: var(--accent);
+      color: var(--accent-ink);
+      box-shadow: 0 6px 18px color-mix(in srgb, var(--accent) 28%, transparent);
+    }
+    .btn-primary:hover {
+      background: var(--accent-hover);
+      transform: translateY(-1px);
+      box-shadow: 0 10px 26px color-mix(in srgb, var(--accent) 34%, transparent);
+    }
+    .btn-secondary {
+      background: var(--bg-elev);
+      color: var(--ink);
+      border-color: var(--border-strong);
+    }
+    .btn-secondary:hover {
+      background: var(--bg-subtle);
+      transform: translateY(-1px);
+    }
+    .btn-sm {
+      min-height: 38px;
+      padding: 7px 14px;
+      font-size: 0.86rem;
+    }
+
+    /* Hero Section */
+    .hero {
+      padding: 64px 0 56px;
+    }
+    .hero-grid {
+      display: grid;
+      grid-template-columns: minmax(0, 1.02fr) minmax(0, 1.08fr);
+      gap: 44px;
+      align-items: center;
+    }
+    .release-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 5px 12px 5px 8px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--bg-elev);
+      font-size: 0.82rem;
+      color: var(--ink-muted);
+      box-shadow: var(--shadow-sm);
+      text-decoration: none;
+      margin-bottom: 20px;
+      transition: border-color 180ms var(--ease), transform 180ms var(--ease);
+    }
+    .release-pill:hover {
+      border-color: var(--accent);
+      transform: translateY(-1px);
+    }
+    .pill-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 999px;
+      background: var(--sage);
+      box-shadow: 0 0 0 3px var(--sage-bg);
+    }
+    .pill-ver {
+      font-weight: 700;
+      color: var(--accent);
+      font-variant-numeric: tabular-nums;
+    }
+
+    h1 {
+      margin: 0 0 18px;
+      font-family: var(--font-serif);
+      font-size: clamp(2.25rem, 4.4vw, 3.55rem);
+      line-height: 1.16;
+      letter-spacing: -0.025em;
+      font-weight: 700;
+      text-wrap: balance;
+    }
+    .hero-accent {
+      color: var(--accent);
+    }
+    .hero-lead {
+      margin: 0 0 26px;
+      font-size: 1.04rem;
+      color: var(--ink-muted);
+      max-width: 50ch;
+      line-height: 1.72;
+    }
+
+    .hero-cta-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 12px;
+      align-items: center;
+    }
+    .hero-meta {
+      margin-top: 14px;
+      font-size: 0.83rem;
+      color: var(--ink-soft);
+      display: flex;
+      flex-wrap: wrap;
+      gap: 14px;
+      align-items: center;
+    }
+    .hero-meta span {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+    }
+
+    /* Interactive App Preview Frame (uilibrary.dev inspired) */
+    .stage-card {
+      background: var(--bg-elev);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-lg);
+      box-shadow: var(--shadow-lg);
+      overflow: hidden;
+    }
+    .stage-chrome {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 12px 16px;
+      background: var(--bg-subtle);
+      border-bottom: 1px solid var(--border);
+      flex-wrap: wrap;
+    }
+    .window-dots {
+      display: inline-flex;
+      gap: 6px;
+      align-items: center;
+    }
+    .window-dots i {
+      width: 10px;
+      height: 10px;
+      border-radius: 50%;
+      background: var(--border-strong);
+      display: block;
+    }
+    .stage-tabs {
+      display: inline-flex;
+      gap: 4px;
+      padding: 3px;
+      border-radius: 10px;
+      background: var(--bg-chip);
+      border: 1px solid var(--border);
+    }
+    .stage-tab {
+      border: 0;
+      background: transparent;
+      color: var(--ink-muted);
+      font-size: 0.78rem;
+      font-weight: 600;
+      padding: 6px 11px;
+      border-radius: 7px;
+      cursor: pointer;
+      transition: background 180ms var(--ease), color 180ms var(--ease), box-shadow 180ms var(--ease);
+    }
+    .stage-tab[aria-selected="true"] {
+      background: var(--bg-elev);
+      color: var(--ink);
+      box-shadow: var(--shadow-sm);
+    }
+    .stage-status {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 0.75rem;
+      color: var(--sage);
+      font-weight: 600;
+    }
+    .stage-body {
+      padding: 18px;
+      min-height: 392px;
+      background: var(--bg);
+    }
+    .stage-panel {
+      display: none;
+      animation: fadeUp 240ms var(--ease);
+    }
+    .stage-panel.active { display: block; }
+
+    @keyframes fadeUp {
+      from { opacity: 0; transform: translateY(6px); }
+      to { opacity: 1; transform: translateY(0); }
+    }
+
+    /* Interactive Schedule Preview */
+    .sched-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 12px;
+      gap: 8px;
+    }
+    .sched-title {
+      font-family: var(--font-serif);
+      font-size: 1.05rem;
+      font-weight: 700;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .week-badge {
+      font-family: var(--font-sans);
+      font-size: 0.74rem;
+      font-weight: 600;
+      padding: 3px 9px;
+      border-radius: 999px;
+      background: var(--accent-soft);
+      color: var(--accent);
+    }
+    .sched-grid {
+      display: grid;
+      grid-template-columns: 38px repeat(5, minmax(0, 1fr));
+      gap: 6px;
+    }
+    .sched-day-hdr {
+      text-align: center;
+      font-size: 0.72rem;
+      font-weight: 600;
+      color: var(--ink-soft);
+      padding: 4px 0;
+    }
+    .sched-day-hdr.today {
+      color: var(--accent);
+      background: var(--accent-soft);
+      border-radius: 7px;
+    }
+    .sched-slot-num {
+      font-size: 0.68rem;
+      color: var(--ink-soft);
+      font-variant-numeric: tabular-nums;
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
+      align-items: center;
+      line-height: 1.25;
+    }
+    .course-pill {
+      border-radius: 10px;
+      padding: 8px 8px 7px;
+      border-left: 3px solid currentColor;
+      font-size: 0.73rem;
+      line-height: 1.35;
+      transition: transform 160ms var(--ease);
+    }
+    .course-pill:hover { transform: translateY(-1px); }
+    .course-pill strong {
+      display: block;
+      font-size: 0.76rem;
+      margin-bottom: 2px;
+      color: var(--ink);
+    }
+    .course-pill span {
+      display: block;
+      font-size: 0.68rem;
+      opacity: 0.88;
+    }
+    .c-terra { background: var(--accent-soft); color: var(--accent); }
+    .c-sage { background: var(--sage-bg); color: var(--sage); }
+    .c-slate { background: var(--slate-bg); color: var(--slate); }
+    .c-amber { background: var(--amber-bg); color: var(--amber); }
+    .c-rose { background: var(--rose-bg); color: var(--rose); }
+    .c-empty {
+      border: 1px dashed color-mix(in srgb, var(--border) 75%, transparent);
+      border-radius: 10px;
+      min-height: 62px;
+    }
+
+    /* Interactive AI Preview */
+    .ai-demo {
+      display: flex;
+      flex-direction: column;
+      gap: 11px;
+    }
+    .ai-bubble-user {
+      align-self: flex-end;
+      background: var(--accent);
+      color: var(--accent-ink);
+      padding: 9px 13px;
+      border-radius: 14px 14px 4px 14px;
+      font-size: 0.84rem;
+      font-weight: 500;
+      max-width: 85%;
+    }
+    .ai-think {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      align-items: center;
+    }
+    .tool-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      font-size: 0.72rem;
+      font-weight: 600;
+      padding: 4px 9px;
+      border-radius: 8px;
+      background: var(--bg-elev);
+      border: 1px solid var(--border);
+      color: var(--ink-muted);
+    }
+    .tool-chip.done { color: var(--sage); border-color: color-mix(in srgb, var(--sage) 35%, transparent); }
+    .ai-card {
+      background: var(--bg-elev);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 13px 14px;
+    }
+    .ai-card p {
+      margin: 0 0 10px;
+      font-size: 0.84rem;
+      color: var(--ink);
+    }
+    .interactive-task {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 8px 10px;
+      border-radius: 9px;
+      background: var(--bg-subtle);
+      margin-bottom: 7px;
+      cursor: pointer;
+      border: 1px solid transparent;
+      transition: border-color 150ms var(--ease);
+    }
+    .interactive-task:hover { border-color: var(--border-strong); }
+    .interactive-task label {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 0.8rem;
+      cursor: pointer;
+      flex: 1;
+    }
+    .interactive-task input {
+      accent-color: var(--accent);
+      width: 15px;
+      height: 15px;
+      cursor: pointer;
+    }
+    .interactive-task.checked span.t-name {
+      text-decoration: line-through;
+      color: var(--ink-soft);
+    }
+    .due-tag {
+      font-size: 0.7rem;
+      font-weight: 600;
+      padding: 2px 7px;
+      border-radius: 6px;
+      background: var(--amber-bg);
+      color: var(--amber);
+      white-space: nowrap;
+    }
+    .ai-plan-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding-top: 8px;
+      border-top: 1px solid var(--border);
+      font-size: 0.75rem;
+      color: var(--ink-soft);
+    }
+
+    /* Interactive Note & Quiz Preview */
+    .study-split {
+      display: grid;
+      grid-template-columns: 1fr;
+      gap: 12px;
+    }
+    .note-card {
+      background: var(--bg-elev);
+      border: 1px solid var(--border);
+      border-radius: 13px;
+      padding: 13px 15px;
+    }
+    .note-card h4 {
+      margin: 0 0 6px;
+      font-family: var(--font-serif);
+      font-size: 0.95rem;
+    }
+    .note-card p {
+      margin: 0;
+      font-size: 0.8rem;
+      color: var(--ink-muted);
+      line-height: 1.55;
+    }
+    .quiz-mini {
+      background: var(--bg-elev);
+      border: 1px solid var(--border);
+      border-radius: 13px;
+      padding: 13px 15px;
+    }
+    .quiz-q {
+      font-size: 0.83rem;
+      font-weight: 600;
+      margin: 0 0 9px;
+    }
+    .quiz-opts {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 7px;
+    }
+    .quiz-opt {
+      text-align: left;
+      padding: 8px 10px;
+      border-radius: 9px;
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: var(--ink);
+      font-size: 0.77rem;
+      cursor: pointer;
+      transition: all 150ms var(--ease);
+    }
+    .quiz-opt:hover { border-color: var(--accent); }
+    .quiz-opt.ok { background: var(--sage-bg); border-color: var(--sage); color: var(--sage); font-weight: 600; }
+    .quiz-opt.bad { background: var(--rose-bg); border-color: var(--rose); color: var(--rose); }
+    .quiz-fb {
+      margin-top: 8px;
+      font-size: 0.76rem;
+      min-height: 1.2em;
+      color: var(--ink-muted);
+    }
+
+    /* Trust Metrics Bar */
+    .metrics-strip {
+      border-top: 1px solid var(--border);
+      border-bottom: 1px solid var(--border);
+      background: color-mix(in srgb, var(--bg-elev) 65%, transparent);
+    }
+    .metrics-grid {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 16px;
+      padding: 24px 0;
+    }
+    .metric-item strong {
+      display: block;
+      font-family: var(--font-serif);
+      font-size: 1.28rem;
+      font-weight: 700;
+      color: var(--ink);
+      font-variant-numeric: tabular-nums;
+    }
+    .metric-item span {
+      font-size: 0.82rem;
+      color: var(--ink-muted);
+    }
+
+    /* Sections */
+    .section {
+      padding: 76px 0;
+    }
+    .section-head {
+      max-width: 640px;
+      margin-bottom: 36px;
+    }
+    .kicker {
+      display: inline-block;
+      font-size: 0.78rem;
+      font-weight: 700;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: var(--accent);
+      margin-bottom: 10px;
+    }
+    .section h2 {
+      margin: 0 0 12px;
+      font-family: var(--font-serif);
+      font-size: clamp(1.65rem, 3vw, 2.35rem);
+      line-height: 1.22;
+      letter-spacing: -0.02em;
+    }
+    .section-head p {
+      margin: 0;
+      color: var(--ink-muted);
+      font-size: 0.98rem;
+    }
+
+    /* Bento Grid (uilibrary.dev asymmetric cadence) */
+    .bento {
+      display: grid;
+      grid-template-columns: repeat(12, minmax(0, 1fr));
+      gap: 18px;
+    }
+    .bento-card {
+      background: var(--bg-elev);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      padding: 24px;
+      box-shadow: var(--shadow-sm);
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      gap: 18px;
+      transition: transform 220ms var(--ease), border-color 220ms var(--ease), box-shadow 220ms var(--ease);
+    }
+    .bento-card:hover {
+      transform: translateY(-2px);
+      border-color: var(--border-strong);
+      box-shadow: var(--shadow-md);
+    }
+    .span-7 { grid-column: span 7; }
+    .span-5 { grid-column: span 5; }
+    .span-4 { grid-column: span 4; }
+    .span-6 { grid-column: span 6; }
+
+    .bento-icon {
+      width: 40px;
+      height: 40px;
+      border-radius: 11px;
+      display: grid;
+      place-items: center;
+      background: var(--accent-soft);
+      color: var(--accent);
+      margin-bottom: 14px;
+    }
+    .bento-icon.sage { background: var(--sage-bg); color: var(--sage); }
+    .bento-icon.slate { background: var(--slate-bg); color: var(--slate); }
+    .bento-icon.amber { background: var(--amber-bg); color: var(--amber); }
+
+    .bento-card h3 {
+      margin: 0 0 8px;
+      font-size: 1.12rem;
+      font-weight: 700;
+      letter-spacing: -0.01em;
+    }
+    .bento-card p {
+      margin: 0;
+      font-size: 0.91rem;
+      color: var(--ink-muted);
+      line-height: 1.65;
+    }
+    .bento-tags {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 7px;
+    }
+    .chip {
+      font-size: 0.76rem;
+      font-weight: 500;
+      padding: 4px 10px;
+      border-radius: 8px;
+      background: var(--bg-subtle);
+      color: var(--ink-muted);
+      border: 1px solid var(--border);
+    }
+
+    /* Download Hub */
+    .download-wrap {
+      background: var(--bg-elev);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-lg);
+      padding: 36px;
+      box-shadow: var(--shadow-md);
+    }
+    .download-top {
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-end;
+      gap: 20px;
+      flex-wrap: wrap;
+      margin-bottom: 28px;
+      padding-bottom: 22px;
+      border-bottom: 1px solid var(--border);
+    }
+    .download-top h2 { margin-bottom: 6px; }
+    .download-top p { margin: 0; color: var(--ink-muted); font-size: 0.94rem; }
+    .ver-pill-lg {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 7px 14px;
+      border-radius: 10px;
+      background: var(--bg-subtle);
+      border: 1px solid var(--border);
+      font-size: 0.85rem;
+      font-weight: 600;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .dl-cards {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 16px;
+    }
+    .dl-card {
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      padding: 22px;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      gap: 18px;
+      position: relative;
+      transition: border-color 180ms var(--ease), transform 180ms var(--ease);
+    }
+    .dl-card:hover {
+      border-color: var(--accent);
+      transform: translateY(-2px);
+    }
+    .dl-card.featured {
+      border-color: color-mix(in srgb, var(--accent) 55%, var(--border));
+      background: linear-gradient(180deg, color-mix(in srgb, var(--accent-soft) 45%, var(--bg)), var(--bg));
+    }
+    .dl-badge {
+      position: absolute;
+      top: 16px;
+      right: 16px;
+      font-size: 0.72rem;
+      font-weight: 700;
+      padding: 3px 9px;
+      border-radius: 999px;
+      background: var(--accent);
+      color: var(--accent-ink);
+    }
+    .dl-card h3 {
+      margin: 0 0 6px;
+      font-size: 1.05rem;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .dl-desc {
+      margin: 0 0 12px;
+      font-size: 0.86rem;
+      color: var(--ink-muted);
+      line-height: 1.55;
+    }
+    .dl-file-meta {
+      font-family: var(--font-mono);
+      font-size: 0.74rem;
+      color: var(--ink-soft);
+      word-break: break-all;
+    }
+
+    .checksum-box {
+      margin-top: 22px;
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      background: var(--bg);
+      overflow: hidden;
+    }
+    .checksum-box summary {
+      list-style: none;
+      cursor: pointer;
+      padding: 13px 16px;
+      font-size: 0.86rem;
+      font-weight: 600;
+      color: var(--ink-muted);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+    .checksum-box summary::-webkit-details-marker { display: none; }
+    .checksum-list {
+      border-top: 1px solid var(--border);
+      padding: 12px 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .checksum-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+      font-family: var(--font-mono);
+      font-size: 0.74rem;
+      color: var(--ink-muted);
+    }
+    .checksum-row code {
+      word-break: break-all;
+      color: var(--ink);
+    }
+    .copy-mini {
+      border: 1px solid var(--border);
+      background: var(--bg-elev);
+      color: var(--ink);
+      font-size: 0.74rem;
+      font-weight: 600;
+      padding: 5px 10px;
+      border-radius: 7px;
+      cursor: pointer;
+    }
+    .copy-mini:hover { border-color: var(--accent); color: var(--accent); }
+
+    /* 3-Step Onboarding Strip */
+    .steps-grid {
+      margin-top: 26px;
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 14px;
+    }
+    .step-box {
+      padding: 16px 18px;
+      border-radius: 12px;
+      background: var(--bg-subtle);
+      border: 1px solid var(--border);
+    }
+    .step-num {
+      display: inline-grid;
+      place-items: center;
+      width: 24px;
+      height: 24px;
+      border-radius: 7px;
+      background: var(--accent);
+      color: var(--accent-ink);
+      font-size: 0.76rem;
+      font-weight: 700;
+      margin-bottom: 8px;
+    }
+    .step-box strong {
+      display: block;
+      font-size: 0.92rem;
+      margin-bottom: 4px;
+    }
+    .step-box span {
+      font-size: 0.82rem;
+      color: var(--ink-muted);
+    }
+
+    /* Footer */
+    .footer {
+      border-top: 1px solid var(--border);
+      padding: 36px 0 48px;
+      margin-top: 32px;
+      font-size: 0.86rem;
+      color: var(--ink-muted);
+    }
+    .footer-inner {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 20px;
+      flex-wrap: wrap;
+    }
+    .footer-links {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 18px;
+    }
+    .footer-links a {
+      text-decoration: none;
+      color: var(--ink-muted);
+    }
+    .footer-links a:hover { color: var(--accent); }
+
+    .toast {
+      position: fixed;
+      bottom: 24px;
+      left: 50%;
+      transform: translateX(-50%) translateY(16px);
+      background: var(--ink);
+      color: var(--bg);
+      padding: 10px 18px;
+      border-radius: 10px;
+      font-size: 0.86rem;
+      font-weight: 600;
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 180ms var(--ease), transform 180ms var(--ease);
+      z-index: 80;
+    }
+    .toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+
+    @media (max-width: 980px) {
+      .hero-grid { grid-template-columns: 1fr; }
+      .metrics-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .span-7, .span-5, .span-4, .span-6 { grid-column: span 12; }
+      .dl-cards, .steps-grid { grid-template-columns: 1fr; }
+      .nav-links { display: none; }
+    }
+    @media (max-width: 560px) {
+      .container { width: calc(100% - 28px); }
+      .hero { padding: 40px 0 36px; }
+      .section { padding: 52px 0; }
+      .download-wrap { padding: 22px 18px; }
+      .quiz-opts { grid-template-columns: 1fr; }
+      .sched-grid { grid-template-columns: 30px repeat(5, minmax(0, 1fr)); gap: 4px; }
+      .course-pill { padding: 5px 4px; }
+      .course-pill strong { font-size: 0.68rem; }
+      .course-pill span { font-size: 0.62rem; }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after {
+        animation-duration: 0.01ms !important;
+        transition-duration: 0.01ms !important;
+        scroll-behavior: auto !important;
+      }
+    }
+  </style>
+</head>
+<body>
+  <a class="skip-link" href="#main">跳至主要内容</a>
+
+  <header class="topbar">
+    <div class="container topbar-inner">
+      <a class="brand" href="#top">
+        <span class="brand-mark" aria-hidden="true">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="3" y="4" width="18" height="17" rx="3"></rect>
+            <path d="M8 2v4M16 2v4M3 10h18M8 14h3M13 14h3M8 18h6"></path>
+          </svg>
+        </span>
+        <span>简课表</span>
+        <span class="brand-tag" id="nav-ver">v3.2.0</span>
+      </a>
+
+      <nav class="nav-links" aria-label="主导航">
+        <a href="#features">功能亮点</a>
+        <a href="#download">双端下载</a>
+        <a href="#privacy">开源与隐私</a>
+        <a href="https://github.com/Yuwen-1577/jian-schedule" target="_blank" rel="noopener noreferrer">GitHub</a>
+      </nav>
+
+      <div class="topbar-actions">
+        <button class="icon-btn" id="theme-toggle" type="button" aria-label="切换浅色或深色主题" title="切换浅色 / 深色主题">
+          <svg id="icon-moon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path>
+          </svg>
+          <svg id="icon-sun" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="display:none">
+            <circle cx="12" cy="12" r="4"></circle>
+            <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"></path>
+          </svg>
+        </button>
+        <a class="btn btn-primary btn-sm" href="#download">立即下载</a>
+      </div>
+    </div>
+  </header>
+
+  <main id="main">
+    <section class="hero" id="top">
+      <div class="container hero-grid">
+        <div>
+          <a class="release-pill" id="release-pill" href="https://github.com/Yuwen-1577/jian-schedule/releases/latest" target="_blank" rel="noopener noreferrer">
+            <span class="pill-dot" aria-hidden="true"></span>
+            <span class="pill-ver" id="hero-ver">v3.2.0</span>
+            <span>官方云同步账号 &amp; 免费托管多模态 AI 已上线</span>
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M5 12h14M13 5l7 7-7 7"/></svg>
+          </a>
+
+          <h1>把大学课表、笔记与复习，<br />收进一张<span class="hero-accent">温润的纸面</span></h1>
+          <p class="hero-lead">
+            专为大学生打造的 <strong>Local-First（本地优先）</strong>跨平台学习工作台。从多学期周课表、DDL 与考试倒计时，到阅读优先 Markdown 速记、题库错题本与原生工具 AI 助手，Windows 与 Android 开箱即用、双端自动同步。
+          </p>
+
+          <div class="hero-cta-row">
+            <a class="btn btn-primary" id="smart-dl-btn" href="https://github.com/Yuwen-1577/jian-schedule/releases/download/v3.2.0/SimpleSchedule-3.2.0-windows-x64-setup.exe">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+                <polyline points="7 10 12 15 17 10"></polyline>
+                <line x1="12" y1="15" x2="12" y2="3"></line>
+              </svg>
+              <span id="smart-dl-label">下载 Windows 安装版 (v3.2.0)</span>
+            </a>
+            <a class="btn btn-secondary" href="#download">查看全部平台安装包</a>
+          </div>
+
+          <div class="hero-meta">
+            <span>
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+              离线完全可用 · 零广告零追踪
+            </span>
+            <span>
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>
+              Windows x64 &amp; Android 7.0+
+            </span>
+            <span>
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M16 18l6-6-6-6M8 6l-6 6 6 6"/></svg>
+              MIT 开源协议
+            </span>
+          </div>
+        </div>
+
+        <!-- Interactive Multi-Tab Workspace Showcase -->
+        <div class="stage-card" aria-label="简课表 V3 交互式界面预览">
+          <div class="stage-chrome">
+            <div class="window-dots" aria-hidden="true"><i></i><i></i><i></i></div>
+            <div class="stage-tabs" role="tablist" aria-label="切换预览视图">
+              <button class="stage-tab" role="tab" aria-selected="true" aria-controls="panel-schedule" id="tab-schedule" type="button">周课表</button>
+              <button class="stage-tab" role="tab" aria-selected="false" aria-controls="panel-ai" id="tab-ai" type="button">AI 助手</button>
+              <button class="stage-tab" role="tab" aria-selected="false" aria-controls="panel-study" id="tab-study" type="button">速记 &amp; 刷题</button>
+            </div>
+            <div class="stage-status">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true"><path d="M20 6L9 17l-5-5"/></svg>
+              双端已同步
+            </div>
+          </div>
+
+          <div class="stage-body">
+            <!-- Panel 1: Weekly Schedule -->
+            <div class="stage-panel active" id="panel-schedule" role="tabpanel" aria-labelledby="tab-schedule">
+              <div class="sched-head">
+                <div class="sched-title">
+                  2026 秋季学期
+                  <span class="week-badge">第 14 周 · 共 18 周</span>
+                </div>
+                <span class="chip">5×5 矩阵切周</span>
+              </div>
+              <div class="sched-grid">
+                <div></div>
+                <div class="sched-day-hdr">周一</div>
+                <div class="sched-day-hdr">周二</div>
+                <div class="sched-day-hdr today">周三 · 今</div>
+                <div class="sched-day-hdr">周四</div>
+                <div class="sched-day-hdr">周五</div>
+
+                <div class="sched-slot-num"><span>1-2</span><span>08:00</span></div>
+                <div class="course-pill c-terra"><strong>高等数学 A</strong><span>教一 302</span></div>
+                <div class="c-empty"></div>
+                <div class="course-pill c-sage"><strong>数据结构</strong><span>计科楼 204</span></div>
+                <div class="course-pill c-terra"><strong>高等数学 A</strong><span>教一 302</span></div>
+                <div class="course-pill c-slate"><strong>大学英语 IV</strong><span>外语楼 401</span></div>
+
+                <div class="sched-slot-num"><span>3-4</span><span>10:05</span></div>
+                <div class="course-pill c-slate"><strong>线性代数</strong><span>理教 108</span></div>
+                <div class="course-pill c-amber"><strong>近代史纲要</strong><span>主楼 502</span></div>
+                <div class="course-pill c-rose"><strong>计算机网络</strong><span>实验楼 B3</span></div>
+                <div class="c-empty"></div>
+                <div class="course-pill c-sage"><strong>数据结构实验</strong><span>机房 305</span></div>
+
+                <div class="sched-slot-num"><span>5-6</span><span>14:00</span></div>
+                <div class="c-empty"></div>
+                <div class="course-pill c-rose"><strong>操作系统</strong><span>计科楼 101</span></div>
+                <div class="course-pill c-amber"><strong>概率论统计</strong><span>教二 210</span></div>
+                <div class="course-pill c-slate"><strong>线性代数</strong><span>理教 108</span></div>
+                <div class="c-empty"></div>
+              </div>
+            </div>
+
+            <!-- Panel 2: AI Assistant -->
+            <div class="stage-panel" id="panel-ai" role="tabpanel" aria-labelledby="tab-ai">
+              <div class="ai-demo">
+                <div class="ai-bubble-user">帮我看下本周还剩哪些 DDL，并把周五数据结构实验报告记下来</div>
+                <div class="ai-think">
+                  <span class="tool-chip done">✓ query_tasks · 已读取本周待办</span>
+                  <span class="tool-chip done">✓ stage_workspace_plan · 已暂存 1 项</span>
+                </div>
+                <div class="ai-card">
+                  <p>已为你汇总本周待办（点击下方可直接模拟勾选），并暂存了新作业待你确认入库：</p>
+                  <div class="interactive-task" data-demo-task>
+                    <label><input type="checkbox" /> <span class="t-name">高等数学 · 第八章课后习题</span></label>
+                    <span class="due-tag">明晚 23:59</span>
+                  </div>
+                  <div class="interactive-task" data-demo-task>
+                    <label><input type="checkbox" /> <span class="t-name">数据结构 · 红黑树实验报告（待确认写入）</span></label>
+                    <span class="due-tag">周五 22:00</span>
+                  </div>
+                  <div class="ai-plan-bar">
+                    <span>deepseek-flash · Preview-Before-Write</span>
+                    <span style="color:var(--accent);font-weight:700;">确认写入 · 支持一键撤销</span>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Panel 3: Notes & Quiz -->
+            <div class="stage-panel" id="panel-study" role="tabpanel" aria-labelledby="tab-study">
+              <div class="study-split">
+                <div class="note-card">
+                  <h4>数据结构 · 红黑树与 AVL 速记</h4>
+                  <p>阅读优先单栏视图：打开即沉浸阅读，按 <code>Ctrl+E</code> 切换编辑与分栏预览，支持一键从笔记提纲 AI 出题。</p>
+                </div>
+                <div class="quiz-mini">
+                  <p class="quiz-q">体验随堂一题：红黑树从任一节点到其每个叶子的所有简单路径上，什么数量必须相同？</p>
+                  <div class="quiz-opts" id="demo-quiz">
+                    <button class="quiz-opt" type="button" data-correct="false">A. 红色节点数</button>
+                    <button class="quiz-opt" type="button" data-correct="true">B. 黑色节点数</button>
+                    <button class="quiz-opt" type="button" data-correct="false">C. 节点总高度</button>
+                    <button class="quiz-opt" type="button" data-correct="false">D. 左子树度数</button>
+                  </div>
+                  <div class="quiz-fb" id="demo-quiz-fb" aria-live="polite">点击任意选项体验即时判题与错题收录</div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="metrics-strip" aria-label="核心特性摘要">
+      <div class="container metrics-grid">
+        <div class="metric-item">
+          <strong>Windows &amp; Android</strong>
+          <span>双端原生自适应 · 实时增量云同步</span>
+        </div>
+        <div class="metric-item">
+          <strong>Local-First SQLite</strong>
+          <span>断网完整可用 · 自动恢复点防误删</span>
+        </div>
+        <div class="metric-item">
+          <strong>20 次 / 天免费 AI</strong>
+          <span>deepseek-flash 多模态 · 亦可自备 Key</span>
+        </div>
+        <div class="metric-item">
+          <strong>100% 开源无广告</strong>
+          <span>MIT 协议 · 零开屏广告 · 零行为追踪</span>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="features">
+      <div class="container">
+        <div class="section-head">
+          <span class="kicker">为什么选择简课表 V3</span>
+          <h2>不止是一张课表，更是围绕每门课生长的学习空间</h2>
+          <p>按大学生的真实节奏设计：平时只看干净的周课表与今日倒计时；考前一键钻进单科空间看速记、刷错题、问 AI。</p>
+        </div>
+
+        <div class="bento">
+          <article class="bento-card span-7">
+            <div>
+              <div class="bento-icon" aria-hidden="true">
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="17" rx="2"/><path d="M16 2v4M8 2v4M3 10h18M8 14h2M14 14h2M8 18h2M14 18h2"/></svg>
+              </div>
+              <h3>多学期周课表、5×5 周次矩阵与多种导入方式</h3>
+              <p>自由设定任意教学周与单双周，支持重叠课程角标切换、淡显非本周课程、空白格单击幽灵新建、拖拽调课撤销。原生支持 <strong>WakeUp <code>.bin</code></strong>、标准日历 <strong><code>.ics</code> 双向导入导出</strong>，以及 <strong>AI 截屏识图</strong> 快速建表。</p>
+            </div>
+            <div class="bento-tags">
+              <span class="chip">自定义 16/18/20/25 周</span>
+              <span class="chip">WakeUp .bin 导入</span>
+              <span class="chip">RFC 5545 .ics 双向互通</span>
+              <span class="chip">冲突检测与撤销</span>
+            </div>
+          </article>
+
+          <article class="bento-card span-5">
+            <div>
+              <div class="bento-icon sage" aria-hidden="true">
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 10h-1.26A8 8 0 1 0 9 20h9a5 5 0 0 0 0-10z"/></svg>
+              </div>
+              <h3>开箱即用双端云同步</h3>
+              <p>内置官方云同步服务，邮箱秒注册即自动认领本机离线数据。电脑排课改笔记、手机抬手就能看；退出登录不删本地数据，冲突自动保留快照可随时恢复。</p>
+            </div>
+            <div class="bento-tags">
+              <span class="chip">RLS 行级隔离</span>
+              <span class="chip">增量游标同步</span>
+              <span class="chip">支持邮件找回密码</span>
+            </div>
+          </article>
+
+          <article class="bento-card span-5">
+            <div>
+              <div class="bento-icon amber" aria-hidden="true">
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 3l1.9 5.8L20 11l-6.1 2.2L12 19l-1.9-5.8L4 11l6.1-2.2L12 3z"/></svg>
+              </div>
+              <h3>原生工具 AI 助手（deepseek-flash）</h3>
+              <p>登录即享每日 20 次官方免费托管额度，支持流式多轮工具调用与图片/PDF/DOCX/PPTX/XLSX 解析。所有写操作均先生成审阅清单，确认后再原子写入并支持一键撤销。</p>
+            </div>
+            <div class="bento-tags">
+              <span class="chip">查课表 &amp; 排待办</span>
+              <span class="chip">课件一键出题</span>
+              <span class="chip">支持自备 API Key</span>
+            </div>
+          </article>
+
+          <article class="bento-card span-7">
+            <div>
+              <div class="bento-icon slate" aria-hidden="true">
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>
+              </div>
+              <h3>单科工作空间：速记 2.1、题库闪卡与自动错题本</h3>
+              <p>每门课独立聚合排课、DDL/考试倒计时、阅读优先 Markdown 速记（4 套学生模板 + 实时字数）与四题型题库（单选 / 多选 / 判断 / 闪卡）。刷题自动收集错题，支持本轮错题专项复刷与 <code>Ctrl+K</code> 全局检索。</p>
+            </div>
+            <div class="bento-tags">
+              <span class="chip">沉浸阅读 Markdown</span>
+              <span class="chip">JSON / TSV 导题</span>
+              <span class="chip">本轮错题复刷</span>
+              <span class="chip">Ctrl+K 秒搜全库</span>
+            </div>
+          </article>
+
+          <article class="bento-card span-6">
+            <div>
+              <div class="bento-icon" aria-hidden="true">
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/></svg>
+              </div>
+              <h3>Windows 桌面原生体验</h3>
+              <p>无边框融合标题栏、系统托盘常驻与本地课前/DDL 提醒、文件直接拖放与剪贴板贴图识课、温润书卷混排字体与 120fps 丝滑切页动效。</p>
+            </div>
+            <div class="bento-tags">
+              <span class="chip">系统托盘常驻</span>
+              <span class="chip">剪贴板贴图</span>
+              <span class="chip">DPAPI 凭据保护</span>
+            </div>
+          </article>
+
+          <article class="bento-card span-6">
+            <div>
+              <div class="bento-icon sage" aria-hidden="true">
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="5" y="2" width="14" height="20" rx="2"/><line x1="12" y1="18" x2="12.01" y2="18"/></svg>
+              </div>
+              <h3>Android 桌面小组件与精确提醒</h3>
+              <p>内置今日课程、课程列表、周课表网格三款亮/暗自适应原生桌面小组件，支持 Android 精确闹钟课前提醒与主流国产 ROM 保活指引。</p>
+            </div>
+            <div class="bento-tags">
+              <span class="chip">3 款自适应小组件</span>
+              <span class="chip">精确课前闹钟</span>
+              <span class="chip">WCAG AA 对比度</span>
+            </div>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="download">
+      <div class="container">
+        <div class="download-wrap">
+          <div class="download-top">
+            <div>
+              <span class="kicker">官方正式版下载</span>
+              <h2>选择你的设备，一分钟开始使用</h2>
+              <p>所有安装包均直链 GitHub Releases 官方构建，提供完整 SHA-256 校验值。</p>
+            </div>
+            <div class="ver-pill-lg">
+              <span class="pill-dot" aria-hidden="true"></span>
+              <span>最新版本 <strong id="dl-ver">v3.2.0</strong></span>
+            </div>
+          </div>
+
+          <div class="dl-cards">
+            <div class="dl-card featured" id="card-win-setup">
+              <span class="dl-badge">Windows 推荐</span>
+              <div>
+                <h3>
+                  <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/></svg>
+                  Windows 安装向导
+                </h3>
+                <p class="dl-desc">中文一键安装向导，支持创建桌面图标与开机自动启动以保持桌面课前提醒。</p>
+                <div class="dl-file-meta" id="meta-win-setup">SimpleSchedule-3.2.0-windows-x64-setup.exe · 20.6 MB</div>
+              </div>
+              <a class="btn btn-primary" id="link-win-setup" href="https://github.com/Yuwen-1577/jian-schedule/releases/download/v3.2.0/SimpleSchedule-3.2.0-windows-x64-setup.exe">下载 Setup.exe</a>
+            </div>
+
+            <div class="dl-card" id="card-win-zip">
+              <div>
+                <h3>
+                  <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/></svg>
+                  Windows 便携版
+                </h3>
+                <p class="dl-desc">免安装绿色压缩包，解压即可直接运行，适合机房电脑或 U 盘随身携带。</p>
+                <div class="dl-file-meta" id="meta-win-zip">SimpleSchedule-3.2.0-windows-x64-portable.zip · 26.4 MB</div>
+              </div>
+              <a class="btn btn-secondary" id="link-win-zip" href="https://github.com/Yuwen-1577/jian-schedule/releases/download/v3.2.0/SimpleSchedule-3.2.0-windows-x64-portable.zip">下载便携 .zip</a>
+            </div>
+
+            <div class="dl-card" id="card-android">
+              <div>
+                <h3>
+                  <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="5" y="2" width="14" height="20" rx="2"/><line x1="12" y1="18" x2="12.01" y2="18"/></svg>
+                  Android 正式版
+                </h3>
+                <p class="dl-desc">Android 7.0 及以上通用正式签名 APK，支持亮/暗自适应小组件，可直接覆盖升级。</p>
+                <div class="dl-file-meta" id="meta-android">JianSchedule_v3.2.0.apk · 84.8 MB</div>
+              </div>
+              <a class="btn btn-secondary" id="link-android" href="https://github.com/Yuwen-1577/jian-schedule/releases/download/v3.2.0/JianSchedule_v3.2.0.apk">下载 Android APK</a>
+            </div>
+          </div>
+
+          <details class="checksum-box">
+            <summary>
+              <span>查看 SHA-256 文件完整性校验值</span>
+              <span style="font-size:0.78rem;color:var(--accent);">展开 / 收起</span>
+            </summary>
+            <div class="checksum-list" id="checksum-list">
+              <div class="checksum-row">
+                <div><strong>Setup.exe:</strong> <code id="sha-win-setup">3dd2abb7281564b1c5c56fda28a53281359a93a0154e3e146289bc94a2dd9899</code></div>
+                <button class="copy-mini" type="button" data-copy-target="sha-win-setup">复制</button>
+              </div>
+              <div class="checksum-row">
+                <div><strong>Portable.zip:</strong> <code id="sha-win-zip">f8ff0b9d4d32a08976220bf4e662d6e148a2f58869b0792781bb528e10c4213b</code></div>
+                <button class="copy-mini" type="button" data-copy-target="sha-win-zip">复制</button>
+              </div>
+              <div class="checksum-row">
+                <div><strong>Android APK:</strong> <code id="sha-android">81de02a55df0e339dbcc0b930ccb1d24f70e59b1aab742d1de22fef10a20e0e6</code></div>
+                <button class="copy-mini" type="button" data-copy-target="sha-android">复制</button>
+              </div>
+            </div>
+          </details>
+
+          <div class="steps-grid">
+            <div class="step-box">
+              <span class="step-num">1</span>
+              <strong>下载即用，免登录</strong>
+              <span>安装打开即可完全离线管理课表、DDL、笔记与题库。</span>
+            </div>
+            <div class="step-box">
+              <span class="step-num">2</span>
+              <strong>30 秒导入已有课表</strong>
+              <span>支持 WakeUp `.bin`、系统日历 `.ics` 或直接截图 AI 识课。</span>
+            </div>
+            <div class="step-box">
+              <span class="step-num">3</span>
+              <strong>按需注册开启同步</strong>
+              <span>邮箱秒注册即可自动同步 Windows 与 Android，并解锁每日 20 次免费 AI。</span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="privacy" style="padding-top:16px;">
+      <div class="container">
+        <div class="bento">
+          <div class="bento-card span-6">
+            <div>
+              <h3>透明开源 · 数据归你所有</h3>
+              <p>简课表全部客户端与后端代码均在 GitHub 公开，遵循 MIT 开源协议。核心数据优先存储在你设备的本地 SQLite 数据库中，随时可导出 JSON 备份或 `.ics` 标准日历，不会被任何平台锁定。</p>
+            </div>
+            <div>
+              <a class="btn btn-secondary btn-sm" href="https://github.com/Yuwen-1577/jian-schedule" target="_blank" rel="noopener noreferrer">前往 GitHub 仓库查看源码</a>
+            </div>
+          </div>
+          <div class="bento-card span-6">
+            <div>
+              <h3>可控的 AI 与云同步边界</h3>
+              <p>未登录时零云端上传；首次调用 AI 前明确提示接收方与数据范围，并支持随时切换「隐私精简模式」（不附带本地课表与错题上下文）或接入你自己的自建后端与 API Key。</p>
+            </div>
+            <div>
+              <a class="btn btn-secondary btn-sm" href="https://github.com/Yuwen-1577/jian-schedule/releases" target="_blank" rel="noopener noreferrer">查看全部历史版本与更新日志</a>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <div class="container footer-inner">
+      <div>
+        <strong>简课表 Simple Schedule</strong> · 开源免费大学生个人学习工作台 · MIT License
+      </div>
+      <div class="footer-links">
+        <a href="https://github.com/Yuwen-1577/jian-schedule" target="_blank" rel="noopener noreferrer">GitHub</a>
+        <a href="https://github.com/Yuwen-1577/jian-schedule/releases" target="_blank" rel="noopener noreferrer">历史版本</a>
+        <a href="https://github.com/Yuwen-1577/jian-schedule/issues" target="_blank" rel="noopener noreferrer">反馈建议</a>
+        <a href="https://yarrowiching.com" target="_blank" rel="noopener noreferrer">Yarrow Studio</a>
+      </div>
+    </div>
+  </footer>
+
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+  <script>
+    (function () {
+      // 1. Theme toggle (respects saved preference & system prefers-color-scheme)
+      const root = document.documentElement;
+      const themeBtn = document.getElementById('theme-toggle');
+      const iconMoon = document.getElementById('icon-moon');
+      const iconSun = document.getElementById('icon-sun');
+
+      function applyTheme(mode) {
+        root.setAttribute('data-theme', mode);
+        iconMoon.style.display = mode === 'dark' ? 'none' : 'block';
+        iconSun.style.display = mode === 'dark' ? 'block' : 'none';
+      }
+
+      const savedTheme = localStorage.getItem('ss_landing_theme');
+      const initialTheme = savedTheme || (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+      applyTheme(initialTheme);
+
+      themeBtn.addEventListener('click', function () {
+        const next = root.getAttribute('data-theme') === 'dark' ? 'light' : 'dark';
+        localStorage.setItem('ss_landing_theme', next);
+        applyTheme(next);
+      });
+
+      // 2. Interactive Hero Preview Tabs
+      const tabs = Array.from(document.querySelectorAll('.stage-tab'));
+      const panels = Array.from(document.querySelectorAll('.stage-panel'));
+      tabs.forEach(function (tab) {
+        tab.addEventListener('click', function () {
+          tabs.forEach(function (t) { t.setAttribute('aria-selected', String(t === tab)); });
+          const targetId = tab.getAttribute('aria-controls');
+          panels.forEach(function (p) { p.classList.toggle('active', p.id === targetId); });
+        });
+      });
+
+      // 3. Demo interactive DDL checkboxes
+      document.querySelectorAll('[data-demo-task]').forEach(function (row) {
+        const box = row.querySelector('input[type="checkbox"]');
+        box.addEventListener('change', function () {
+          row.classList.toggle('checked', box.checked);
+        });
+      });
+
+      // 4. Demo mini quiz feedback
+      const quizBtns = Array.from(document.querySelectorAll('#demo-quiz .quiz-opt'));
+      const quizFb = document.getElementById('demo-quiz-fb');
+      quizBtns.forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          const ok = btn.getAttribute('data-correct') === 'true';
+          quizBtns.forEach(function (b) {
+            b.classList.remove('ok', 'bad');
+            if (b.getAttribute('data-correct') === 'true') b.classList.add('ok');
+          });
+          if (!ok) btn.classList.add('bad');
+          quizFb.textContent = ok
+            ? '回答正确！黑高平衡是红黑树维持 O(log n) 高度的核心性质。'
+            : '解析：正确答案为 B（黑色节点数）。在 App 内答错会自动记入本轮错题本。';
+        });
+      });
+
+      // 5. Copy SHA-256 checksum toast
+      const toast = document.getElementById('toast');
+      let toastTimer = null;
+      function showToast(msg) {
+        toast.textContent = msg;
+        toast.classList.add('show');
+        clearTimeout(toastTimer);
+        toastTimer = setTimeout(function () { toast.classList.remove('show'); }, 2200);
+      }
+      document.querySelectorAll('[data-copy-target]').forEach(function (btn) {
+        btn.addEventListener('click', async function () {
+          const el = document.getElementById(btn.getAttribute('data-copy-target'));
+          if (!el) return;
+          try {
+            await navigator.clipboard.writeText(el.textContent.trim());
+            showToast('已复制 SHA-256 校验值');
+          } catch (_) {
+            showToast('请手动选中校验值复制');
+          }
+        });
+      });
+
+      // 6. OS-smart primary download CTA + silent GitHub Releases auto-sync
+      const ua = (navigator.userAgent || '').toLowerCase();
+      const isAndroid = ua.indexOf('android') !== -1;
+      const smartBtn = document.getElementById('smart-dl-btn');
+      const smartLabel = document.getElementById('smart-dl-label');
+      const cardAndroid = document.getElementById('card-android');
+      const cardWin = document.getElementById('card-win-setup');
+
+      function applySmartPlatform(ver, winUrl, apkUrl) {
+        if (isAndroid) {
+          smartBtn.href = apkUrl;
+          smartLabel.textContent = '下载 Android 安装包 (' + ver + ')';
+          cardWin.classList.remove('featured');
+          cardAndroid.classList.add('featured');
+          const oldBadge = cardWin.querySelector('.dl-badge');
+          if (oldBadge) {
+            oldBadge.textContent = 'Android 推荐';
+            cardAndroid.appendChild(oldBadge);
+          }
+        } else {
+          smartBtn.href = winUrl;
+          smartLabel.textContent = '下载 Windows 安装版 (' + ver + ')';
+        }
+      }
+
+      const defaultVer = 'v3.2.0';
+      const defaultWin = document.getElementById('link-win-setup').href;
+      const defaultApk = document.getElementById('link-android').href;
+      applySmartPlatform(defaultVer, defaultWin, defaultApk);
+
+      // Quietly refresh latest version links from GitHub API if newer release exists
+      fetch('https://api.github.com/repos/Yuwen-1577/jian-schedule/releases/latest', {
+        headers: { 'Accept': 'application/vnd.github+json' }
+      })
+        .then(function (r) { return r.ok ? r.json() : null; })
+        .then(function (rel) {
+          if (!rel || !rel.tag_name || !Array.isArray(rel.assets)) return;
+          const ver = rel.tag_name;
+          const findAsset = function (suffix) {
+            return rel.assets.find(function (a) { return typeof a.name === 'string' && a.name.endsWith(suffix); });
+          };
+          const setup = findAsset('-setup.exe');
+          const zip = findAsset('-portable.zip');
+          const apk = findAsset('.apk');
+          const fmtMb = function (b) { return (b / 1048576).toFixed(1) + ' MB'; };
+
+          document.getElementById('nav-ver').textContent = ver;
+          document.getElementById('hero-ver').textContent = ver;
+          document.getElementById('dl-ver').textContent = ver;
+          if (rel.html_url) document.getElementById('release-pill').href = rel.html_url;
+
+          if (setup) {
+            document.getElementById('link-win-setup').href = setup.browser_download_url;
+            document.getElementById('meta-win-setup').textContent = setup.name + ' · ' + fmtMb(setup.size);
+          }
+          if (zip) {
+            document.getElementById('link-win-zip').href = zip.browser_download_url;
+            document.getElementById('meta-win-zip').textContent = zip.name + ' · ' + fmtMb(zip.size);
+          }
+          if (apk) {
+            document.getElementById('link-android').href = apk.browser_download_url;
+            document.getElementById('meta-android').textContent = apk.name + ' · ' + fmtMb(apk.size);
+          }
+          applySmartPlatform(
+            ver,
+            setup ? setup.browser_download_url : defaultWin,
+            apk ? apk.browser_download_url : defaultApk
+          );
+        })
+        .catch(function () { /* keep static v3.2.0 links gracefully */ });
+    })();
+  </script>
+</body>
+</html>

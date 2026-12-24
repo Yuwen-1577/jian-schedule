@@ -2,6 +2,7 @@
 // 客户端契约保持兼容；服务端负责 JWT 鉴权、原子配额、输入/上游资源限制和脱敏错误。
 
 import { createClient } from "@supabase/supabase-js";
+import { handleAdminRequest } from "./admin.ts";
 
 const corsHeaders: Record<string, string> = {
   "Access-Control-Allow-Origin": "*",
@@ -1110,10 +1111,17 @@ export async function handleRequestWithDeps(
   req: Request,
   deps: HandleRequestDeps = {},
 ): Promise<Response> {
+  const url = new URL(req.url);
+  if (url.pathname.startsWith("/admin/api/")) {
+    return await handleAdminRequest(req, {
+      getEnv: deps.getEnv,
+      createAdminClient: deps.createAdminClient,
+      fetchFn: deps.fetchFn,
+    });
+  }
   if (req.method === "OPTIONS") {
     return new Response("ok", { headers: corsHeaders });
   }
-  const url = new URL(req.url);
   if (req.method === "GET" && url.pathname.endsWith("/health")) {
     return jsonResponse({ ok: true, service: "ai-proxy" });
   }

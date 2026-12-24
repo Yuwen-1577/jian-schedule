@@ -36,7 +36,35 @@
 		}
 	}
 
-	# 密码重置静态落地页（承接 GoTrue /auth/v1/recover 邮件回调，仅暴露单页）
+	# 官网功能介绍与双端引导下载落地页（根路径）
+	@landing path / /index.html
+	handle @landing {
+		root * /srv/public
+		rewrite * /index.html
+		header Content-Security-Policy "default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self' https://api.github.com; frame-ancestors 'none'"
+		header Referrer-Policy "strict-origin-when-cross-origin"
+		header Cache-Control "public, max-age=300"
+		file_server
+	}
+
+	# 私有运维后台 API（默认 Fail-Closed；需强口令登录后签发 HttpOnly Cookie）
+	handle /admin/api/* {
+		reverse_proxy ai-proxy:8000
+	}
+
+	# 私有运维后台页面（静态壳不含任何数据，全部数据经 /admin/api/* 鉴权获取）
+	@admin path /admin /admin/
+	handle @admin {
+		root * /srv/public
+		rewrite * /admin.html
+		header Content-Security-Policy "default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'"
+		header Referrer-Policy "no-referrer"
+		header X-Robots-Tag "noindex, nofollow"
+		header Cache-Control "no-store"
+		file_server
+	}
+
+	# 密码重置静态落地页（承接 GoTrue /auth/v1/recover 邮件回调）
 	handle /reset-password {
 		root * /srv/public
 		rewrite * /reset-password.html
@@ -46,7 +74,7 @@
 		file_server
 	}
 
-	# 其余未匹配路径直接返回 404（不对外暴露主页或管理面板）
+	# 其余未匹配路径直接返回 404
 	handle {
 		respond "Not Found" 404
 	}

@@ -839,3 +839,134 @@ Deno.test("handleRequestWithDeps forwards p_global_daily_limit and pads reasonin
   );
   assertEquals(assistantToolMsg?.reasoning_content, "");
 });
+
+import { handleAdminRequest, signAdminSession, verifyAdminSession } from "./admin.ts";
+
+Deno.test("admin API fails closed with 404 when ADMIN_PASSWORD is unset or too short", async () => {
+  const res = await handleAdminRequest(
+    new Request("https://schedule.yarrowiching.com/admin/api/session"),
+    { getEnv: () => "" },
+  );
+  assertEquals(res.status, 404);
+
+  const shortRes = await handleAdminRequest(
+    new Request("https://schedule.yarrowiching.com/admin/api/session"),
+    { getEnv: (k) => (k === "ADMIN_PASSWORD" ? "short" : "") },
+  );
+  assertEquals(shortRes.status, 404);
+});
+
+Deno.test("admin API login issues HttpOnly signed cookie, enforces brute-force limit and CSRF header", async () => {
+  const envMap: Record<string, string> = {
+    ADMIN_USERNAME: "admin",
+    ADMIN_PASSWORD: "SuperStrongAdminPassword123!",
+    ADMIN_SESSION_SECRET: "super-strong-session-secret-key-0123456789",
+    SUPABASE_URL: "http://caddy:8080",
+    SUPABASE_ANON_KEY: "anon",
+    SUPABASE_SERVICE_ROLE_KEY: "svc-key",
+    DEEPSEEK_MODEL: "deepseek-flash",
+    DAILY_AI_QUOTA: "20",
+    GLOBAL_DAILY_AI_QUOTA: "300",
+  };
+  const rateLimitMap = new Map<string, number[]>();
+
+  // Missing CSRF header -> 400
+  const noCsrf = await handleAdminRequest(
+    new Request("https://schedule.yarrowiching.com/admin/api/login", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Real-IP": "1.2.3.4" },
+      body: JSON.stringify({ username: "admin", password: "wrong" }),
+    }),
+    { getEnv: (k) => envMap[k], rateLimitMap },
+  );
+  assertEquals(noCsrf.status, 400);
+
+  // 5 wrong attempts -> 6th hits 429
+  for (let i = 0; i < 5; i++) {
+    const fail = await handleAdminRequest(
+      new Request("https://schedule.yarrowiching.com/admin/api/login", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Requested-With": "fetch",
+          "X-Real-IP": "1.2.3.4",
+        },
+        body: JSON.stringify({ username: "admin", password: "wrong" }),
+      }),
+      { getEnv: (k) => envMap[k], rateLimitMap },
+    );
+    assertEquals(fail.status, 401);
+  }
+  const locked = await handleAdminRequest(
+    new Request("https://schedule.yarrowiching.com/admin/api/login", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Requested-With": "fetch",
+        "X-Real-IP": "1.2.3.4",
+      },
+      body: JSON.stringify({
+        username: "admin",
+        password: envMap.ADMIN_PASSWORD,
+      }),
+    }),
+    { getEnv: (k) => envMap[k], rateLimitMap },
+  );
+  assertEquals(locked.status, 429);
+
+  // Valid login from a fresh IP succeeds and sets HttpOnly Secure cookie
+  const okLogin = await handleAdminRequest(
+    new Request("https://schedule.yarrowiching.com/admin/api/login", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Requested-With": "fetch",
+        "X-Real-IP": "5.6.7.8",
+      },
+      body: JSON.stringify({
+        username: "admin",
+        password: envMap.ADMIN_PASSWORD,
+      }),
+    }),
+    { getEnv: (k) => envMap[k], rateLimitMap },
+  );
+  assertEquals(okLogin.status, 200);
+  const cookie = okLogin.headers.get("set-cookie") ?? "";
+  assertStringIncludes(cookie, "ss_admin_session=");
+  assertStringIncludes(cookie, "HttpOnly");
+  assertStringIncludes(cookie, "SameSite=Strict");
+  assertStringIncludes(cookie, "Secure");
+
+  // Signed session roundtrip verification
+  const signed = await signAdminSession("admin", envMap.ADMIN_SESSION_SECRET);
+  const verified = await verifyAdminSession(signed, envMap.ADMIN_SESSION_SECRET);
+  assertEquals(verified?.username, "admin");
+  assertEquals(
+    await verifyAdminSession(signed + "tamper", envMap.ADMIN_SESSION_SECRET),
+    null,
+  );
+
+  // Authenticated overview succeeds
+  const overviewRes = await handleAdminRequest(
+    new Request("https://schedule.yarrowiching.com/admin/api/overview", {
+      headers: { Cookie: `ss_admin_session=${signed}` },
+    }),
+    {
+      getEnv: (k) => envMap[k],
+      createAdminClient: () => ({
+        rpc: () => Promise.resolve({ data: { users: { total: 2 } }, error: null }),
+      }),
+      fetchFn: () => Promise.resolve(new Response("{}", { status: 200 })),
+      listBackupsFn: () =>
+        Promise.resolve([
+          { name: "simple_schedule_20261225.sql.gz", sizeBytes: 16384, modifiedAt: "2026-12-25T01:00:00Z" },
+        ]),
+    },
+  );
+  assertEquals(overviewRes.status, 200);
+  const overviewJson = await overviewRes.json();
+  assertEquals(overviewJson.overview.users.total, 2);
+  assertEquals(overviewJson.backups.length, 1);
+  assertEquals(overviewJson.config.daily_ai_quota, 20);
+  assertEquals(overviewJson.config.global_daily_ai_quota, 300);
+});

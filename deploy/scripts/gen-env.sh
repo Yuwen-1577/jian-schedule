@@ -21,7 +21,7 @@ if [[ -f "$ENV_FILE" ]]; then
   exit 1
 fi
 
-read -r POSTGRES_PASSWORD JWT_SECRET ANON_KEY SERVICE_ROLE_KEY < <(python3 - <<'PY'
+read -r POSTGRES_PASSWORD JWT_SECRET ANON_KEY SERVICE_ROLE_KEY ADMIN_PASSWORD ADMIN_SESSION_SECRET < <(python3 - <<'PY'
 import base64, hashlib, hmac, json, secrets, time
 
 def b64url(data: bytes) -> str:
@@ -35,12 +35,14 @@ def sign_jwt(payload: dict, secret: str) -> str:
 
 pg_pw = secrets.token_urlsafe(24).replace("-", "A").replace("_", "B")
 jwt_secret = secrets.token_urlsafe(40)
+admin_pw = secrets.token_urlsafe(18).replace("-", "K").replace("_", "M")
+admin_secret = secrets.token_urlsafe(32)
 now = int(time.time())
 exp = now + 10 * 365 * 24 * 3600  # 10 年有效期的公开 anon 与服务内 service_role 密钥
 
 anon_key = sign_jwt({"role": "anon", "iss": "supabase", "iat": now, "exp": exp}, jwt_secret)
 service_key = sign_jwt({"role": "service_role", "iss": "supabase", "iat": now, "exp": exp}, jwt_secret)
-print(pg_pw, jwt_secret, anon_key, service_key)
+print(pg_pw, jwt_secret, anon_key, service_key, admin_pw, admin_secret)
 PY
 )
 
@@ -73,6 +75,10 @@ UPSTREAM_MAX_TOKENS=8192
 DEEPSEEK_VISION_API_URL=
 DEEPSEEK_VISION_API_KEY=
 DEEPSEEK_VISION_MODEL=
+
+ADMIN_USERNAME=admin
+ADMIN_PASSWORD=${ADMIN_PASSWORD}
+ADMIN_SESSION_SECRET=${ADMIN_SESSION_SECRET}
 EOF
 
 chmod 600 "$ENV_FILE"
