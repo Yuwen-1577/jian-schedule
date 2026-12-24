@@ -1,8 +1,8 @@
 # 简课表 (Simple Schedule)
 
-简课表 V3 是一个 **Local-First（本地优先）** 的大学生课程与学习工作台。当前已发布 **Windows x64 与 Android `v3.1.0` 双端正式版**（Windows 提供安装向导 `Setup.exe` 与免安装便携 `.zip`，Android 提供正式签名 `.apk`，离线 + BYOK 开箱即用）。
+简课表 V3 是一个 **Local-First（本地优先）** 的大学生课程与学习工作台。当前已发布 **Windows x64 与 Android `v3.1.1` 双端正式版**（Windows 提供中文安装向导 `Setup.exe` 与免安装便携 `.zip`，Android 提供正式签名 `.apk`，离线 + 自备模型密钥开箱即用）。
 
-- 当前版本：`3.1.0`
+- 当前版本：`3.1.1`
 - Windows & Android 正式版下载：[GitHub Releases](../../releases)
 - 未登录、未配置云端时，核心课表、学习工作台与 BYOK AI 助手完全离线/直连可用。
 - 云同步和官方托管 AI 均为可选能力；客户端不会默认上传课程、笔记或错题。
@@ -16,7 +16,7 @@
 - 任意周次课程、单双周、课程颜色、教室、教师和提醒。
 - 课程空间：DDL/考试、阅读优先 Markdown 速记 2.1（沉浸阅读视图、按需单栏/分栏编辑、快捷格式栏与 4 套学生模板）、单选/多选/判断/闪卡题库（支持 JSON & TSV 批量导入、逐题编辑与本轮错题复刷）、自动错题本。
 - 纯 Dart 轻量 Agent Harness：独立 AI 对话工作台 + 悬浮快问面板，5 个原生工具（查课表/待办/学习数据/暂存写入/单科隔离出题），内嵌声明式交互卡片与图表（Generative UI），SQLite v7 Append-Only 对话账本 + DeepSeek KV Prefix Cache 友好派生窗口 + 自动/手动 `/compact` 压缩，支持回复一键「存为速记」与消息编辑重发。
-- 标准 RFC 5545 `.ics` 系统日历导出（含课程 `activeWeeks`、`LOCATION`、`VALARM` 课前提醒与 DDL/考试）、一键复制本周课表文本与一键零额度服务器健康诊断面板。
+- 标准 RFC 5545 `.ics` 系统日历双向导出与离线导入（含课程 `activeWeeks`、`RRULE`、`LOCATION`、`VALARM` 课前提醒与 DDL/考试）、一键复制本周课表文本与一键零额度服务器健康诊断面板。
 - AI 写入先预览再原子提交，支持版本保护的一键撤销与冲突跳过提示。
 - Windows 桌面原生体验：无边框融合标题栏、系统托盘与关闭最小化到托盘、Windows 本地课前与 DDL/考试提醒、`Ctrl+K` 全局检索（课程/DDL/Markdown 笔记正文/跨课程题库直达刷题）、文件拖放与剪贴板贴图、同步冲突恢复 UI、本地安全恢复点管理。
 - 商业级开源混排字体与高帧率动效：内置 SIL OFL 1.1 开源 `Inter` + 思源黑体四字重 + 思源宋体 + `CascadiaMono`，默认启用「温润书卷体」（支持「现代极简黑体 / 系统原生字体」0ms 秒切）；引入 Google 官方 `animations` 与 M3 Expressive 物理弹簧 + GPU `RasterCache` 纹理缓存级丝滑转场。
@@ -37,8 +37,8 @@
 
 | 平台 | 状态 |
 |---|---|
-| Windows | 正式版 GA（`v3.1.0`）；支持便携 `.zip` 与 Inno Setup 安装向导（`tools/package_windows.ps1`） |
-| Android | 正式版 GA（`v3.1.0`）；支持正式签名 `.apk`、亮/暗自适应桌面小组件、状态栏单色通知图标与横竖屏无障碍适配 |
+| Windows | 正式版 GA（`v3.1.1`）；支持便携 `.zip` 与中文 Inno Setup 安装向导（`tools/package_windows.ps1`） |
+| Android | 正式版 GA（`v3.1.1`）；支持正式签名 `.apk`、亮/暗自适应桌面小组件与 Android 12+ 静态预览、精确闹钟与横竖屏无障碍适配 |
 | iOS / macOS | 实验性，原生权限、通知和打包仍需完整验证 |
 | Linux | 实验性 |
 | Web | 暂不建议发布，数据层和文件导入仍依赖 `dart:io` / SQLite |
@@ -206,6 +206,21 @@ GitHub Actions 覆盖：
 自 v3.1.0 起，Windows（安装版 / 便携版）与 Android（正式签名 APK）均已纳入双端正式发布流程，并与 CI 回归门禁保持同步。
 
 ## 更新日志
+
+### v3.1.1 (2026-12-24) [Windows & Android 双端稳定加固正式版]
+
+- **后端安全与全链路性能优化**：
+  - **封堵 AI 配额 `requestId` 复放绕过漏洞**：`reserve_ai_quota` 拒绝已占/已完成的重复 `request_id`，`ai-proxy` 返回 `HTTP 409 Conflict`（保留 `refunded` 失败退款重试），同步提供零停机增量迁移 `supabase/migrations/20261224_quota_replay_and_sync_batch_perf.sql`。
+  - **AI 流式与文档解析起飞**：`AiChatPage` 拆分为细粒度 `Selector`、`AiMarkdownBody` 新增 128 条 LRU AST 缓存与富文本 JSON 缓存，流式回复不再全页重解析；`DocumentExtractService` 将 PDF/Office/大文本提取迁入 `Isolate.run`，告别主线程冻结与 ANR 风险；`AiTargetResolver` 预编译正则并消除重复计划校验、`TokenEstimator` 缓存工具定义 Token 并将自动压缩降为 O(N)。
+  - **数据库与云同步提速**：新增热路径复合索引与同步状态索引（保持 SQLite v7 兼容）；工作区笔记/题库编辑改为单科局部无闪烁刷新；`refreshPendingDirtyCount` 改为单 SQL `countDirtyChanges` 取代 8 表全扫；Token 刷新移出同步队列锁；`sync_push_batch` 消除逐行 `pg_attribute` 循环；`pullChanges` 改为 8 表并发拉取并去除多余 `Prefer: count=exact`；并行化冷启动独立 I/O。
+- **课表体验、数据安全与竞品追齐**：
+  - **数据防误删闭环**：载入演示数据前自动保存本地安全恢复点；删除恢复点增加二次确认；桌面/移动端全部 4 条删除课程路径均支持 5 秒「撤销」恢复。
+  - **离线 `.ics` 导入与课表增强**：新增纯 Dart 标准日历 `.ics` 离线导入（支持 `RRULE` 周次展开与预览确认，接入周课表、空课表引导卡、设置中心与 `Ctrl+K`）；贯通学期真实 `maxWeeks`（支持新建/编辑学期自选开学日与 16/18/20/25 总周数）；支持可选淡显非本周课程；保存课程前检测时间冲突并让重叠 `+N` 角标可点击切换；首次安装新增第一教学周周一引导。
+  - **任务与学习工作区精修**：任务编辑器新增提醒提前量选择（含静音）与切回 DDL 自动清空残留考场地点；按自然日历日计算倒计时（修复次日 23:59 误报“剩 2 天”）；速记列表摘要剥离原始 Markdown 符号；AI 出题关闭/重配防丢额度、题库编辑完整保留 E/F 选项、工作区加载失败显示重试态、先校验 AI 配置再弹隐私授权并全面脱敏异常与面向学生的工程术语。
+- **平台能力、无障碍与打包精修**：
+  - **Android 升级**：声明 `SCHEDULE_EXACT_ALARM` 支持精确闹钟调度与自动降级，设置页新增系统通知/闹钟设置直达与国产 ROM（HyperOS/ColorOS/OriginOS/HarmonyOS）保活指引；新增 3 款小组件 Android 12+ 静态样式预览（`res/xml-v31/`）；重新签发正式发布证书（`CN=Simple Schedule, OU=Release, O=Yuwen-1577, C=CN`）；修复导出文件 Toast 展示实际保存路径且不被 Android SAF 返回吞掉。
+  - **Windows 安装向导与无障碍**：Inno Setup 6 安装与卸载向导全量汉化且 0 警告编译；桌面开关、色盘弹窗（开启十六进制键盘输入）与命令面板全键盘可达，刷题对错新增非纯色图标/文字与 `liveRegion` 播报，强化浅/暗色边框与次要文本 WCAG 对比度，并清理 `today_courses.dart` 等死代码。
+- **质量保障**：`flutter analyze` 0 issues，`flutter test` **310/310** 全通过（新增 68 条回归测试），`ai-proxy` 25 条单测全绿，Windows 安装版/便携版 + Android 正式签名 APK 全链路验收通过。
 
 ### v3.1.0 (2026-12-21) [Windows & Android 双端正式版]
 
