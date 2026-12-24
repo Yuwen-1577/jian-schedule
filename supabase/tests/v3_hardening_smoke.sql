@@ -245,7 +245,7 @@ begin
     insert into public.schedule_slots (
       owner_id, id, subject_id, day, start_period, duration, active_weeks
     ) values (
-      auth.uid(), 'slot-invalid-range', 'subject-a1', 1, 47, 2, '[1]'::jsonb
+      auth.uid(), 'slot-invalid-range', 'subject-a1', 1, 48, 2, '[1]'::jsonb
     );
     raise exception 'EXPECTED_CHECK_VIOLATION';
   exception when check_violation then
