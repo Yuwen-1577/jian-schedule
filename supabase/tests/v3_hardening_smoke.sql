@@ -407,7 +407,8 @@ begin
       'start_period', 1,
       'duration', 2,
       'room', '教一 101',
-      'active_weeks', '[1,2,3]'::jsonb
+      'active_weeks', '[1,2,3]'::jsonb,
+      'reminder_minutes_before', 15
     ))
   );
   perform pg_temp.assert_true(r4.status = 'applied', 'schedule_slots 插入应返回 applied');
