@@ -30,7 +30,7 @@ if [[ "$AUTH_READY" != "1" ]]; then
 fi
 
 echo "==> 2/4 同步 supabase_auth_admin / authenticator 密码与权限..."
-docker exec -i ss_db psql -U supabase_admin -d postgres -v ON_ERROR_STOP=1 -v pg_pass="${POSTGRES_PASSWORD}" <<'SQL'
+docker exec -e PGPASSWORD="${POSTGRES_PASSWORD}" -i ss_db psql -U supabase_admin -d postgres -v ON_ERROR_STOP=1 -v pg_pass="${POSTGRES_PASSWORD}" <<'SQL'
 SELECT format('ALTER USER supabase_auth_admin WITH PASSWORD %L', :'pg_pass') \gexec
 SELECT format('ALTER USER authenticator WITH PASSWORD %L', :'pg_pass') \gexec
 GRANT USAGE ON SCHEMA public TO anon, authenticated, service_role;
