@@ -1,11 +1,11 @@
 # 简课表 (Simple Schedule)
 
-简课表 V3 是一个 **Local-First（本地优先）** 的大学生课程与学习工作台。当前已发布 **Windows x64 与 Android `v3.1.1` 双端正式版**（Windows 提供中文安装向导 `Setup.exe` 与免安装便携 `.zip`，Android 提供正式签名 `.apk`，离线 + 自备模型密钥开箱即用）。
+简课表 V3 是一个 **Local-First（本地优先）** 的大学生课程与学习工作台。当前已发布 **Windows x64 与 Android `v3.2.0` 双端正式版**（Windows 提供中文安装向导 `Setup.exe` 与免安装便携 `.zip`，Android 提供正式签名 `.apk`，**内置官方云同步账号与免费托管 `deepseek-flash` 多模态 AI 开箱即用**，同时支持完全离线与自备模型密钥）。
 
-- 当前版本：`3.1.1`
+- 当前版本：`3.2.0`
 - Windows & Android 正式版下载：[GitHub Releases](../../releases)
-- 未登录、未配置云端时，核心课表、学习工作台与 BYOK AI 助手完全离线/直连可用。
-- 云同步和官方托管 AI 均为可选能力；客户端不会默认上传课程、笔记或错题。
+- 未登录时，核心课表、学习工作台与 BYOK AI 助手完全离线/直连可用；注册账号即可一键开启多端增量云同步与官方免费 AI 额度。
+- 官方云同步和托管 AI 均可随时切换为自建后端或自备模型密钥；客户端不会在未登录时上传课程、笔记或错题。
 
 ## 主要功能
 
@@ -37,8 +37,8 @@
 
 | 平台 | 状态 |
 |---|---|
-| Windows | 正式版 GA（`v3.1.1`）；支持便携 `.zip` 与中文 Inno Setup 安装向导（`tools/package_windows.ps1`） |
-| Android | 正式版 GA（`v3.1.1`）；支持正式签名 `.apk`、亮/暗自适应桌面小组件与 Android 12+ 静态预览、精确闹钟与横竖屏无障碍适配 |
+| Windows | 正式版 GA（`v3.2.0`）；支持便携 `.zip` 与中文 Inno Setup 安装向导（`tools/package_windows.ps1`），开箱内置官方云同步与托管 AI |
+| Android | 正式版 GA（`v3.2.0`）；支持正式签名 `.apk`、亮/暗自适应桌面小组件与 Android 12+ 静态预览、精确闹钟与横竖屏无障碍适配，开箱内置官方云同步与托管 AI |
 | iOS / macOS | 实验性，原生权限、通知和打包仍需完整验证 |
 | Linux | 实验性 |
 | Web | 暂不建议发布，数据层和文件导入仍依赖 `dart:io` / SQLite |
@@ -206,6 +206,18 @@ GitHub Actions 覆盖：
 自 v3.1.0 起，Windows（安装版 / 便携版）与 Android（正式签名 APK）均已纳入双端正式发布流程，并与 CI 回归门禁保持同步。
 
 ## 更新日志
+
+### v3.2.0 (2026-12-25) [官方云同步账号 & 托管多模态 AI 正式上线]
+
+- **官方云端基础设施上线 & 客户端开箱即用**：
+  - 正式上线简课表自托管五容器云端栈（PostgreSQL 15 + GoTrue Auth + PostgREST + Deno `ai-proxy` + Caddy 自动 HTTPS，全链路 9 项数据库安全与同步自检 100% 通过，每日 `03:30` 自动加密权限备份）。
+  - Windows 与 Android `v3.2.0` 正式包通过 `--dart-define` 内置官方云端服务地址与公开 `Anon Key`，新装无需手动填服务器配置，直接即可注册/登录账号，自动认领并双向增量同步课表、DDL、笔记与题库（同时保留随时切换自建服的自由）。
+- **官方托管多模态 AI（`deepseek-flash`）与双层配额熔断**：
+  - 服务端正式接入 `deepseek-flash` 多模态推理引擎，单通道统一支持流式对话、多轮原生工具调用与图片/课表识别。
+  - **深度适配思考模型多轮工具协议**：客户端（`AiChatTurn` / `AiAgentRunner` / `ContextWindowBuilder` / `UnifiedAiGateway`）与 `ai-proxy` 端到端透传 `assistant(tool_calls)` 的 `reasoning_content`，并对旧版客户端自动补齐兼容字段，避免思考模式多轮工具调用被上游拒收；`UPSTREAM_MAX_TOKENS` 提升至 `8192` 保障长思维链与 JSON 完整输出。
+  - **个人日额度 + 全站日熔断双层保护**：个人每日免费额度设为 `20` 次（UTC 0 点 / 北京时间 08:00 自动重置），新增数据库原子全站日熔断上限（`GLOBAL_DAILY_AI_QUOTA=300` + 并发无死锁双锁顺序 + 部分索引 `idx_ai_usage_global_day` + 增量迁移 `20261225_global_daily_ai_quota.sql`），触发全站熔断时返回 `HTTP 503` 友好提示并引导次日恢复或切自备 Key。
+- **部署脚本与密码重置页修复**：
+  - 修复 `deploy/public/reset-password.html` 未定义变量导致的提交失败、`deploy/init/99-set-role-passwords.sh` 与 `init-db.sh` 在 `supabase/postgres:15.8.1.060` 下的超级用户（`supabase_admin`）初始化顺序问题，以及 `v3_hardening_smoke.sql` 边界断言问题。
 
 ### v3.1.1 (2026-12-24) [Windows & Android 双端稳定加固正式版]
 

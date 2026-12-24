@@ -445,7 +445,7 @@ class _OcrConfigSectionState extends State<OcrConfigSection> {
                   builder: (context, quota, _) {
                     final subtitle = quota == null
                         ? '登录后发送任意 AI 请求将同步当日剩余免费次数'
-                        : '今日剩余 ${quota.remainingQuota} / ${quota.dailyQuota} 次（北京时间次日 00:00 重置）';
+                        : '今日剩余 ${quota.remainingQuota} / ${quota.dailyQuota} 次（每日 UTC 0 点 / 北京时间 08:00 重置）';
                     return ListTile(
                       leading: Icon(
                         Icons.bolt_outlined,

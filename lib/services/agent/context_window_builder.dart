@@ -561,6 +561,7 @@ class ContextWindowBuilder {
             AiChatTurn(
               role: 'assistant',
               content: msg.content,
+              reasoningContent: msg.reasoningContent,
               toolCalls: msg.toolCalls,
             ),
           );

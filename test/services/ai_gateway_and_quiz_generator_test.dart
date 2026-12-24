@@ -364,6 +364,72 @@ def f():
     );
 
     test(
+      'completeAgentTurn preserves reasoning_content on assistant tool_calls messages',
+      () async {
+        late Map<String, dynamic> capturedBody;
+        final client = MockClient((request) async {
+          capturedBody = jsonDecode(request.body) as Map<String, dynamic>;
+          return http.Response.bytes(
+            utf8.encode(jsonEncode({'content': '已整理好本周课表'})),
+            200,
+          );
+        });
+
+        final gateway = UnifiedAiGateway(
+          config: const AiGatewayConfig(
+            routeMode: AiRouteMode.serverManaged,
+            supabaseUrl: 'https://demo.supabase.co',
+            supabaseAnonKey: 'anon-key',
+            userAccessToken: 'jwt-token',
+          ),
+          client: client,
+        );
+
+        final res = await gateway.completeAgentTurn(
+          messages: const [
+            AiChatTurn(role: 'system', content: 'sys'),
+            AiChatTurn(role: 'user', content: '查下第 5 周课表'),
+            AiChatTurn(
+              role: 'assistant',
+              content: '',
+              reasoningContent: '先调用 query_schedule 获取第 5 周课程',
+              toolCalls: [
+                AiToolCall(
+                  id: 'call_1',
+                  name: 'query_schedule',
+                  argumentsJson: '{"week":5}',
+                ),
+              ],
+            ),
+            AiChatTurn(
+              role: 'tool',
+              toolCallId: 'call_1',
+              content: '{"courses":[]}',
+            ),
+          ],
+          tools: const [
+            AiToolDefinition(
+              name: 'query_schedule',
+              description: '查询课表',
+              parameters: {'type': 'object', 'properties': {}},
+            ),
+          ],
+        );
+
+        expect(res.content, '已整理好本周课表');
+        final sentMessages = (capturedBody['messages'] as List)
+            .cast<Map<String, dynamic>>();
+        final assistantTurn = sentMessages.firstWhere(
+          (m) => m['role'] == 'assistant',
+        );
+        expect(
+          assistantTurn['reasoning_content'],
+          '先调用 query_schedule 获取第 5 周课程',
+        );
+      },
+    );
+
+    test(
       'SSE stream separates reasoning_content, handles list parts, captures finish_reason and handles non-[DONE] EOF',
       () async {
         final sseBody = [

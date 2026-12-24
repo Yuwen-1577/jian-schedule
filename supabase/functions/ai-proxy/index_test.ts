@@ -16,6 +16,7 @@ import {
   ProxyError,
   publicErrorMessage,
   readRequestBodyLimited,
+  requiresReasoningContentOnToolCalls,
   resolveUpstreamConfig,
   validateProxyRequestBody,
 } from "./index.ts";
@@ -722,4 +723,119 @@ Deno.test("handleRequestWithDeps returns 429 DAILY_QUOTA_EXCEEDED when log_id is
   assertEquals(body.code, "DAILY_QUOTA_EXCEEDED");
   assertEquals(body.remainingQuota, 0);
   assertEquals(upstreamCalls, 0);
+});
+
+Deno.test("buildQuotaDeniedResponse returns 503 GLOBAL_DAILY_QUOTA_EXCEEDED when global cap trips", async () => {
+  const globalRes = buildQuotaDeniedResponse(
+    { allowed: false, log_id: null, used_count: 3, remaining_quota: 17 },
+    20,
+  );
+  assertEquals(globalRes?.status, 503);
+  const body = await globalRes?.json();
+  assertEquals(body.code, "GLOBAL_DAILY_QUOTA_EXCEEDED");
+  assertEquals(body.dailyQuota, 20);
+  assertEquals(body.remainingQuota, 17);
+});
+
+Deno.test("handleRequestWithDeps forwards p_global_daily_limit and pads reasoning_content for deepseek-flash tool calls", async () => {
+  const rpcCalls: Array<{ name: string; args?: Record<string, unknown> }> = [];
+  let capturedPayload: Record<string, unknown> | null = null;
+
+  assertEquals(requiresReasoningContentOnToolCalls("deepseek-flash"), true);
+  assertEquals(requiresReasoningContentOnToolCalls("deepseek-reasoner"), true);
+  assertEquals(requiresReasoningContentOnToolCalls("gpt-4o-mini"), false);
+
+  const envMap: Record<string, string> = {
+    SUPABASE_URL: "https://demo.supabase.co",
+    SUPABASE_ANON_KEY: "anon-key",
+    SUPABASE_SERVICE_ROLE_KEY: "service-role-key",
+    DEEPSEEK_API_URL: "https://api.deepseek.com/chat/completions",
+    DEEPSEEK_API_KEY: "sk-test-key",
+    DEEPSEEK_MODEL: "deepseek-flash",
+    DAILY_AI_QUOTA: "20",
+    GLOBAL_DAILY_AI_QUOTA: "300",
+  };
+
+  const response = await handleRequestWithDeps(
+    new Request("https://example.com/functions/v1/ai-proxy", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: "Bearer valid-jwt",
+      },
+      body: JSON.stringify({
+        requestId: "req-flash-tool-round2",
+        messages: [
+          { role: "system", content: "sys" },
+          { role: "user", content: "query schedule" },
+          {
+            role: "assistant",
+            content: null,
+            tool_calls: [{
+              id: "call_1",
+              type: "function",
+              function: { name: "query_schedule", arguments: '{"week":5}' },
+            }],
+          },
+          { role: "tool", tool_call_id: "call_1", content: '{"courses":[]}' },
+        ],
+        tools: [{
+          type: "function",
+          function: {
+            name: "query_schedule",
+            parameters: { type: "object", properties: {} },
+          },
+        }],
+      }),
+    }),
+    {
+      getEnv: (key) => envMap[key],
+      envObject: () => ({ ...envMap }),
+      getAuthUser: () => Promise.resolve({ id: "00000000-0000-4000-8000-0000000000a1" }),
+      createAdminClient: () => ({
+        rpc: (name, args) => {
+          rpcCalls.push({ name, args });
+          if (name === "reserve_ai_quota") {
+            return Promise.resolve({
+              data: [{
+                allowed: true,
+                log_id: "22222222-2222-4222-8222-222222222222",
+                used_count: 1,
+                remaining_quota: 19,
+              }],
+              error: null,
+            });
+          }
+          return Promise.resolve({ data: null, error: null });
+        },
+      }),
+      fetchFn: (_input, init) => {
+        capturedPayload = JSON.parse(String(init?.body ?? "{}"));
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              choices: [{
+                message: { role: "assistant", content: "ok" },
+                finish_reason: "stop",
+              }],
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      },
+    },
+  );
+
+  assertEquals(response.status, 200);
+  assertEquals(rpcCalls[0].name, "reserve_ai_quota");
+  assertEquals(rpcCalls[0].args?.p_daily_limit, 20);
+  assertEquals(rpcCalls[0].args?.p_global_daily_limit, 300);
+
+  const sentMessages = (capturedPayload?.messages ?? []) as Array<
+    Record<string, unknown>
+  >;
+  const assistantToolMsg = sentMessages.find((m) =>
+    m.role === "assistant" && Array.isArray(m.tool_calls)
+  );
+  assertEquals(assistantToolMsg?.reasoning_content, "");
 });

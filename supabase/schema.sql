@@ -264,6 +264,9 @@ create index if not exists idx_attempts_sync_keyset
 
 create index if not exists idx_ai_usage_owner_day
   on public.ai_usage_logs (owner_id, created_at desc);
+create index if not exists idx_ai_usage_global_day
+  on public.ai_usage_logs (created_at desc)
+  where status in ('reserved', 'succeeded');
 create unique index if not exists uq_ai_usage_owner_request
   on public.ai_usage_logs (owner_id, request_id)
   where request_id is not null;
@@ -528,16 +531,20 @@ revoke all on function public.sync_push_batch(text, jsonb) from public, anon;
 grant execute on function public.sync_push_batch(text, jsonb) to authenticated;
 
 -- 原子 AI 配额预占：Edge Function 使用 service_role 调用。
--- 返回契约（与既有 RETURNS TABLE 签名 100% 兼容，支持零停机 CREATE OR REPLACE）：
---   - allowed = true,  log_id = <uuid> : 预占成功（含已退款 request_id 在额度内的重试）
---   - allowed = false, log_id = <uuid> : 重复的 request_id（已处于 reserved 或 succeeded），拒绝重放（调用方返回 HTTP 409）
---   - allowed = false, log_id = null   : 当日免费额度已耗尽（调用方返回 HTTP 429）
+-- 返回契约（与既有 RETURNS TABLE 签名 100% 兼容）：
+--   - allowed = true,  log_id = <uuid>                      : 预占成功（含已退款 request_id 在额度内的重试）
+--   - allowed = false, log_id = <uuid>                      : 重复的 request_id（已处于 reserved 或 succeeded），拒绝重放（调用方返回 HTTP 409）
+--   - allowed = false, log_id = null, remaining_quota = 0   : 当日个人免费额度已耗尽（调用方返回 HTTP 429）
+--   - allowed = false, log_id = null, remaining_quota > 0   : 当日全站总熔断上限已触发（调用方返回 HTTP 503）
+drop function if exists public.reserve_ai_quota(uuid, text, text, integer, text);
+
 create or replace function public.reserve_ai_quota(
   p_owner_id uuid,
   p_kind text,
   p_model text,
   p_daily_limit integer,
-  p_request_id text default null
+  p_request_id text default null,
+  p_global_daily_limit integer default null
 )
 returns table(allowed boolean, log_id uuid, used_count integer, remaining_quota integer)
 language plpgsql
@@ -548,12 +555,16 @@ declare
   v_day_start timestamptz;
   v_request_id text;
   v_count integer;
+  v_global_count integer;
   v_existing_id uuid;
   v_existing_status text;
   v_new_log_id uuid;
 begin
   if p_owner_id is null or p_daily_limit < 1 then
     raise exception 'INVALID_QUOTA_INPUT' using errcode = '22023';
+  end if;
+  if p_global_daily_limit is not null and p_global_daily_limit < 1 then
+    raise exception 'INVALID_GLOBAL_QUOTA_INPUT' using errcode = '22023';
   end if;
   if p_kind not in ('text', 'vision') then
     raise exception 'INVALID_AI_KIND' using errcode = '22023';
@@ -567,6 +578,12 @@ begin
 
   v_request_id := nullif(btrim(p_request_id), '');
 
+  -- 固定加锁顺序（先全局锁、再单用户锁），彻底避免并发死锁。
+  if p_global_daily_limit is not null then
+    perform pg_advisory_xact_lock(
+      hashtextextended('ai_quota:global', 0)
+    );
+  end if;
   perform pg_advisory_xact_lock(
     hashtextextended('ai_quota:' || p_owner_id::text, 0)
   );
@@ -613,6 +630,23 @@ begin
     remaining_quota := 0;
     return next;
     return;
+  end if;
+
+  if p_global_daily_limit is not null then
+    select count(*)
+    into v_global_count
+    from public.ai_usage_logs l
+    where l.created_at >= v_day_start
+      and l.status in ('reserved', 'succeeded');
+
+    if v_global_count >= p_global_daily_limit then
+      allowed := false;
+      log_id := null;
+      used_count := v_count;
+      remaining_quota := greatest(1, p_daily_limit - v_count);
+      return next;
+      return;
+    end if;
   end if;
 
   if v_existing_id is not null and v_existing_status = 'refunded' then
@@ -675,7 +709,7 @@ begin
 end;
 $$;
 
-revoke all on function public.reserve_ai_quota(uuid, text, text, integer, text) from public, anon, authenticated;
+revoke all on function public.reserve_ai_quota(uuid, text, text, integer, text, integer) from public, anon, authenticated;
 revoke all on function public.finalize_ai_quota(uuid, text) from public, anon, authenticated;
-grant execute on function public.reserve_ai_quota(uuid, text, text, integer, text) to service_role;
+grant execute on function public.reserve_ai_quota(uuid, text, text, integer, text, integer) to service_role;
 grant execute on function public.finalize_ai_quota(uuid, text) to service_role;

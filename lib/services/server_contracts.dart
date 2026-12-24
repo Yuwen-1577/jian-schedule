@@ -401,6 +401,7 @@ class AiChatTurn {
   const AiChatTurn({
     required this.role, // 'user' | 'assistant' | 'system' | 'tool'
     required this.content,
+    this.reasoningContent,
     this.images = const [],
     this.toolCalls = const [],
     this.toolCallId,
@@ -409,6 +410,7 @@ class AiChatTurn {
 
   final String role;
   final String content;
+  final String? reasoningContent;
   final List<AiImagePayload> images;
   final List<AiToolCall> toolCalls;
   final String? toolCallId;

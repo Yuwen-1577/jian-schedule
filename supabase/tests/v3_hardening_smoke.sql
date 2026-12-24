@@ -435,7 +435,7 @@ $$;
 
 reset role;
 
--- 9. AI 配额：上限、拒绝重放（reserved/succeeded）、退款后重试与释放。
+-- 9. AI 配额：单人上限、拒绝重放（reserved/succeeded）、退款后重试与全站日熔断上限。
 do $$
 declare
   r1 record;
@@ -444,6 +444,8 @@ declare
   r4 record;
   r5 record;
   r6 record;
+  r7 record;
+  r8 record;
 begin
   select * into r1
   from public.reserve_ai_quota(
@@ -498,6 +500,27 @@ begin
   perform pg_temp.assert_true(
     r6.allowed and r6.used_count = 2 and r6.remaining_quota = 3,
     '新 request_id 在剩余额度内应允许预占'
+  );
+
+  -- 此时全站今日已有 2 条活跃记录（r4 succeeded + r6 reserved）；设置全站上限为 2，验证 user B 被熔断。
+  select * into r7
+  from public.reserve_ai_quota(
+    '00000000-0000-4000-8000-0000000000b2', 'text', 'test-model', 5, 'smoke-global-1', 2
+  );
+  perform pg_temp.assert_true(
+    not r7.allowed and r7.log_id is null and r7.used_count = 0 and r7.remaining_quota = 5,
+    '达到全站日熔断上限时应返回 allowed=false, log_id=null 且 remaining_quota>0 供 503 识别'
+  );
+
+  -- 退还 r6 后全站活跃数降为 1，user B 再次请求应放行。
+  perform public.finalize_ai_quota(r6.log_id, 'refunded');
+  select * into r8
+  from public.reserve_ai_quota(
+    '00000000-0000-4000-8000-0000000000b2', 'text', 'test-model', 5, 'smoke-global-1', 2
+  );
+  perform pg_temp.assert_true(
+    r8.allowed and r8.log_id is not null and r8.used_count = 1 and r8.remaining_quota = 4,
+    '释放全站活跃占用后其他用户应可正常预占'
   );
 end;
 $$;

@@ -260,7 +260,7 @@ class AiAgentRunner {
           role: 'assistant',
           entryType: AiMessageEntryType.toolCall,
           content: result.content,
-          reasoningContent: result.reasoningContent,
+          reasoningContent: effectiveRoundReasoning,
           toolCalls: result.toolCalls,
           promptTokens: result.usage?.promptTokens,
           completionTokens: result.usage?.completionTokens,

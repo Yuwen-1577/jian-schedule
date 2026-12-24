@@ -191,7 +191,11 @@ class UnifiedAiGateway implements AgentAiGateway {
     if (response.statusCode == 429) {
       throw AiGatewayException(
         isServerProxy
-            ? '今日官方免费 AI 额度已用完，明日自动重置，或可切至「自备 API Key」继续使用'
+            ? _extractErrorMessage(
+                response,
+                fallback:
+                    '今日官方免费 AI 额度已用完，明日 UTC 0 点（北京时间 08:00）自动重置，或可切至「自备 API Key」继续使用',
+              )
             : '模型服务触发速率限制或余额不足（HTTP 429）',
         statusCode: 429,
       );
@@ -856,6 +860,9 @@ class UnifiedAiGateway implements AgentAiGateway {
           <String, dynamic>{
             'role': 'assistant',
             'content': turn.content.isEmpty ? null : turn.content,
+            if (turn.reasoningContent != null &&
+                turn.reasoningContent!.isNotEmpty)
+              'reasoning_content': turn.reasoningContent,
             'tool_calls': [
               for (final tc in turn.toolCalls)
                 {

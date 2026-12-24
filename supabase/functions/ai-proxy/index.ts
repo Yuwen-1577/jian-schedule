@@ -87,6 +87,7 @@ export interface ValidatedAgentMessage {
       | { type: "text"; text: string }
       | { type: "image_url"; image_url: { url: string } }
     >;
+  reasoning_content?: string;
   tool_calls?: Array<{
     id: string;
     type: "function";
@@ -509,6 +510,18 @@ export function validateProxyRequestBody(
           totalTextChars += textContent.length;
         }
 
+        let reasoningContent: string | undefined;
+        if (
+          rawMsg.reasoning_content !== undefined &&
+          rawMsg.reasoning_content !== null
+        ) {
+          if (typeof rawMsg.reasoning_content !== "string") {
+            throw new ProxyError("assistant reasoning_content 必须是字符串");
+          }
+          reasoningContent = rawMsg.reasoning_content;
+          totalTextChars += reasoningContent.length;
+        }
+
         let validatedToolCalls: ValidatedAgentMessage["tool_calls"];
         if (rawMsg.tool_calls !== undefined && rawMsg.tool_calls !== null) {
           if (!Array.isArray(rawMsg.tool_calls)) {
@@ -553,6 +566,9 @@ export function validateProxyRequestBody(
         validatedMessages.push({
           role: "assistant",
           content: textContent,
+          ...(reasoningContent !== undefined
+            ? { reasoning_content: reasoningContent }
+            : {}),
           ...(validatedToolCalls && validatedToolCalls.length > 0
             ? { tool_calls: validatedToolCalls }
             : {}),
@@ -672,7 +688,7 @@ export function resolveUpstreamConfig(
 
   let url = textUrl;
   let key = textKey;
-  let model = env.DEEPSEEK_MODEL ?? "deepseek-chat";
+  let model = env.DEEPSEEK_MODEL ?? "deepseek-flash";
 
   if (hasImage && visionUrlRaw) {
     const visionUrl = parseHttpsUrl(visionUrlRaw, "视觉上游地址");
@@ -694,7 +710,7 @@ export function resolveUpstreamConfig(
   const parsedMaxTokens = Number.parseInt(env.UPSTREAM_MAX_TOKENS ?? "", 10);
   const maxTokens = Number.isFinite(parsedMaxTokens) && parsedMaxTokens > 0
     ? Math.min(parsedMaxTokens, 16_384)
-    : 4096;
+    : 8192;
 
   return {
     url: url.toString(),
@@ -963,6 +979,14 @@ export function firstQuotaRow(data: unknown): QuotaReservation | null {
   };
 }
 
+export function requiresReasoningContentOnToolCalls(model: string): boolean {
+  const lower = model.trim().toLowerCase();
+  return lower.includes("deepseek-flash") ||
+    lower.includes("deepseek-v4-flash") ||
+    lower.includes("deepseek-reasoner") ||
+    lower.includes("thinking");
+}
+
 export function buildQuotaDeniedResponse(
   reservation: QuotaReservation,
   dailyQuota: number,
@@ -980,9 +1004,21 @@ export function buildQuotaDeniedResponse(
       409,
     );
   }
+  if (remainingQuota > 0) {
+    return jsonResponse(
+      {
+        error:
+          "今日全站官方免费 AI 总额度已达保护上限，明日 UTC 0 点（北京时间 08:00）自动恢复，或可切至「自备 API Key」继续使用",
+        code: "GLOBAL_DAILY_QUOTA_EXCEEDED",
+        dailyQuota,
+        remainingQuota,
+      },
+      503,
+    );
+  }
   return jsonResponse(
     {
-      error: "今日官方免费 AI 额度已用完，明日 UTC 0 点自动重置",
+      error: "今日官方免费 AI 额度已用完，明日 UTC 0 点（北京时间 08:00）自动重置",
       code: "DAILY_QUOTA_EXCEEDED",
       dailyQuota,
       remainingQuota: 0,
@@ -1147,6 +1183,16 @@ export async function handleRequestWithDeps(
       ? parsedDailyQuota
       : 20;
 
+    const rawGlobalQuota = getEnv("GLOBAL_DAILY_AI_QUOTA");
+    const parsedGlobalQuota = rawGlobalQuota === undefined ||
+        rawGlobalQuota.trim() === ""
+      ? 300
+      : Number.parseInt(rawGlobalQuota, 10);
+    const globalDailyQuota =
+      Number.isFinite(parsedGlobalQuota) && parsedGlobalQuota > 0
+        ? parsedGlobalQuota
+        : null;
+
     const resolvedAdminClient = createAdminClient(supabaseUrl, serviceRoleKey);
     adminClient = resolvedAdminClient;
 
@@ -1159,6 +1205,7 @@ export async function handleRequestWithDeps(
           p_model: upstream.model,
           p_daily_limit: dailyQuota,
           p_request_id: body.requestId,
+          p_global_daily_limit: globalDailyQuota,
         },
       );
     if (quotaError) {
@@ -1179,6 +1226,24 @@ export async function handleRequestWithDeps(
     reservationLogId = reservation.log_id;
 
     const allowTools = (body.tools?.length ?? 0) > 0;
+    const padThinkingToolCalls = requiresReasoningContentOnToolCalls(
+      upstream.model,
+    );
+    const normalizeAgentMessage = (
+      m: ValidatedAgentMessage,
+    ): Record<string, unknown> => {
+      const copy: Record<string, unknown> = { ...m };
+      if (
+        padThinkingToolCalls &&
+        m.role === "assistant" &&
+        m.tool_calls &&
+        m.tool_calls.length > 0 &&
+        copy.reasoning_content === undefined
+      ) {
+        copy.reasoning_content = "";
+      }
+      return copy;
+    };
     let upstreamMessages: Array<Record<string, unknown>>;
     if (body.mode === "agent" && body.messages) {
       if (body.messages[0].role === "system") {
@@ -1190,7 +1255,7 @@ export async function handleRequestWithDeps(
             role: "system",
             content: buildGuardedSystemPrompt(leadingText, { allowTools }),
           },
-          ...body.messages.slice(1).map((m) => ({ ...m })),
+          ...body.messages.slice(1).map(normalizeAgentMessage),
         ];
       } else {
         upstreamMessages = [
@@ -1198,7 +1263,7 @@ export async function handleRequestWithDeps(
             role: "system",
             content: buildGuardedSystemPrompt("", { allowTools }),
           },
-          ...body.messages.map((m) => ({ ...m })),
+          ...body.messages.map(normalizeAgentMessage),
         ];
       }
     } else {
