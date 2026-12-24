@@ -30,7 +30,7 @@ services:
       - max_connections=60
     volumes:
       - db_data:/var/lib/postgresql/data
-      - ./init/99-set-role-passwords.sh:/docker-entrypoint-initdb.d/99-set-role-passwords.sh:ro
+      - ./init/99-set-role-passwords.sh:/docker-entrypoint-initdb.d/zz-99-set-role-passwords.sh:ro
       - ../supabase:/supabase:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U postgres -h localhost"]
