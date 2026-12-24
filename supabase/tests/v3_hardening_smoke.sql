@@ -551,7 +551,7 @@ begin
     (v_ov->'users'->>'total')::integer >= 2 and jsonb_array_length(v_ov->'tables') = 8,
     'admin_dashboard_overview 应返回完整用户与 8 张表聚合统计'
   );
-  select count(*) into v_user_cnt from public.admin_list_users('smoke', 10, 0);
+  select count(*) into v_user_cnt from public.admin_list_users('track-a2', 10, 0);
   perform pg_temp.assert_true(v_user_cnt >= 2, 'admin_list_users 应支持邮箱检索');
   select count(*) into v_log_cnt from public.admin_list_ai_logs(null, null, 20);
   perform pg_temp.assert_true(v_log_cnt >= 1, 'admin_list_ai_logs 应返回审计记录');
