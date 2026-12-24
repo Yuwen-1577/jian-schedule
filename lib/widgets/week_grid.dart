@@ -7,10 +7,13 @@ import '../models/course.dart';
 import '../models/time_slot.dart';
 import '../providers/schedule_provider.dart';
 import '../providers/settings_provider.dart';
+import '../providers/workspace_provider.dart';
+import '../services/ics_import_helper.dart';
 import '../services/ocr_import_helper.dart';
 import '../services/wakeup_bin_import_helper.dart';
 import '../theme/app_theme.dart';
 import '../utils/constants.dart';
+import '../utils/provider_extensions.dart';
 import '../utils/time_utils.dart';
 import '../pages/course_edit_page.dart';
 import '../pages/course_detail_sheet.dart';
@@ -27,6 +30,7 @@ class WeekGrid extends StatefulWidget {
   final void Function(Course course, Offset globalPosition)?
   onSecondaryTapCourse;
   final VoidCallback? onImportWakeupBin;
+  final VoidCallback? onImportIcs;
   final VoidCallback? onImportOcr;
 
   /// 可选时钟注入（用于单元测试验证跨分钟/跨天自动刷新，P2-4.2）。
@@ -40,6 +44,7 @@ class WeekGrid extends StatefulWidget {
     this.onOpenSubject,
     this.onSecondaryTapCourse,
     this.onImportWakeupBin,
+    this.onImportIcs,
     this.onImportOcr,
     this.clock,
   });
@@ -136,6 +141,13 @@ class _WeekGridState extends State<WeekGrid> with WidgetsBindingObserver {
     final handleImportWakeup =
         widget.onImportWakeupBin ??
         () => WakeupBinImportHelper.importFromWakeupBin(context, provider);
+    final handleImportIcs =
+        widget.onImportIcs ??
+        () => IcsImportHelper.importFromIcs(
+          context,
+          provider,
+          workspaceProvider: context.tryRead<WorkspaceProvider>(),
+        );
     final handleImportOcr =
         widget.onImportOcr ??
         () => OcrImportHelper.importFromOcr(context, provider, settings);
@@ -221,6 +233,7 @@ class _WeekGridState extends State<WeekGrid> with WidgetsBindingObserver {
                             isCompletelyEmpty: true,
                             onAddCourse: handleAddCourse,
                             onImportWakeupBin: handleImportWakeup,
+                            onImportIcs: handleImportIcs,
                             onImportOcr: handleImportOcr,
                           ),
                         ),
@@ -466,6 +479,7 @@ class _EmptyWeekFloatingBanner extends StatelessWidget {
     required this.isCompletelyEmpty,
     required this.onAddCourse,
     this.onImportWakeupBin,
+    this.onImportIcs,
     this.onImportOcr,
   });
 
@@ -473,6 +487,7 @@ class _EmptyWeekFloatingBanner extends StatelessWidget {
   final bool isCompletelyEmpty;
   final VoidCallback onAddCourse;
   final VoidCallback? onImportWakeupBin;
+  final VoidCallback? onImportIcs;
   final VoidCallback? onImportOcr;
 
   @override
@@ -523,7 +538,7 @@ class _EmptyWeekFloatingBanner extends StatelessWidget {
                 ),
                 const SizedBox(height: 6),
                 Text(
-                  '导入 WakeUp 课表、用 AI 识别课表截图，或直接点击空白格手动排课。',
+                  '导入 WakeUp / .ics 课表、用 AI 识别课表截图，或直接点击空白格手动排课。',
                   style: TextStyle(
                     fontSize: 12.5,
                     height: 1.45,
@@ -540,6 +555,15 @@ class _EmptyWeekFloatingBanner extends StatelessWidget {
                         onPressed: onImportWakeupBin,
                         icon: const Icon(Icons.file_open_outlined, size: 15),
                         label: const Text('导入 WakeUp (.bin)'),
+                      ),
+                    if (onImportIcs != null)
+                      FilledButton.tonalIcon(
+                        onPressed: onImportIcs,
+                        icon: const Icon(
+                          Icons.event_note_outlined,
+                          size: 15,
+                        ),
+                        label: const Text('导入日历 (.ics)'),
                       ),
                     if (onImportOcr != null)
                       FilledButton.tonalIcon(

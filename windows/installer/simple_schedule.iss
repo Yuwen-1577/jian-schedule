@@ -59,7 +59,6 @@ ButtonNo=否(&N)
 ButtonFinish=完成(&F)
 ButtonBrowse=浏览(&R)...
 ButtonNewFolder=新建文件夹(&M)
-WizardWelcome=欢迎使用 {#AppName} 安装向导
 WelcomeLabel1=欢迎使用 [name] 安装向导
 WelcomeLabel2=即将把 [name/ver] 安装到你的电脑。%n%n建议在继续前关闭正在运行的 {#AppName} 实例。
 ClickNext=点击「下一步」继续，或点击「取消」退出安装程序。
