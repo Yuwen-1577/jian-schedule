@@ -739,7 +739,7 @@ Deno.test("buildQuotaDeniedResponse returns 503 GLOBAL_DAILY_QUOTA_EXCEEDED when
 
 Deno.test("handleRequestWithDeps forwards p_global_daily_limit and pads reasoning_content for deepseek-flash tool calls", async () => {
   const rpcCalls: Array<{ name: string; args?: Record<string, unknown> }> = [];
-  let capturedPayload: Record<string, unknown> | null = null;
+  const capturedPayloads: Array<Record<string, unknown>> = [];
 
   assertEquals(requiresReasoningContentOnToolCalls("deepseek-flash"), true);
   assertEquals(requiresReasoningContentOnToolCalls("deepseek-reasoner"), true);
@@ -810,7 +810,7 @@ Deno.test("handleRequestWithDeps forwards p_global_daily_limit and pads reasonin
         },
       }),
       fetchFn: (_input, init) => {
-        capturedPayload = JSON.parse(String(init?.body ?? "{}"));
+        capturedPayloads.push(JSON.parse(String(init?.body ?? "{}")));
         return Promise.resolve(
           new Response(
             JSON.stringify({
@@ -831,7 +831,7 @@ Deno.test("handleRequestWithDeps forwards p_global_daily_limit and pads reasonin
   assertEquals(rpcCalls[0].args?.p_daily_limit, 20);
   assertEquals(rpcCalls[0].args?.p_global_daily_limit, 300);
 
-  const sentMessages = (capturedPayload?.messages ?? []) as Array<
+  const sentMessages = (capturedPayloads[0]?.messages ?? []) as Array<
     Record<string, unknown>
   >;
   const assistantToolMsg = sentMessages.find((m) =>
