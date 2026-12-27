@@ -114,7 +114,12 @@ class CourseEditBottomSheet extends StatefulWidget {
         padding: EdgeInsets.only(
           bottom: MediaQuery.viewInsetsOf(sheetCtx).bottom,
         ),
-        child: editor,
+        child: ConstrainedBox(
+          constraints: BoxConstraints(
+            maxHeight: MediaQuery.sizeOf(sheetCtx).height * 0.92,
+          ),
+          child: editor,
+        ),
       ),
     );
   }
@@ -123,11 +128,40 @@ class CourseEditBottomSheet extends StatefulWidget {
   State<CourseEditBottomSheet> createState() => _CourseEditBottomSheetState();
 }
 
+class _ExtraCourseSlot {
+  _ExtraCourseSlot({
+    required this.day,
+    required this.startPeriod,
+    required this.duration,
+    required this.room,
+    required List<int> activeWeeks,
+  }) : activeWeeks = List<int>.from(activeWeeks)..sort();
+
+  int day;
+  int startPeriod;
+  int duration;
+  String room;
+  List<int> activeWeeks;
+
+  String get formattedWeeks => Course(
+    id: '',
+    name: '',
+    day: day,
+    startPeriod: startPeriod,
+    duration: duration,
+    activeWeeks: activeWeeks,
+  ).formattedWeeks;
+
+  String snapshot() =>
+      '$day:$startPeriod:$duration:$room:${(List<int>.from(activeWeeks)..sort()).join(',')}';
+}
+
 class _CourseEditBottomSheetState extends State<CourseEditBottomSheet> {
   static const List<int> _reminderOptions = [0, 5, 10, 15, 30, 60];
 
   final _formKey = GlobalKey<FormState>();
   bool _showAdvanced = false;
+  final List<_ExtraCourseSlot> _extraSlots = [];
 
   late TextEditingController _nameCtrl;
   late TextEditingController _roomCtrl;
@@ -516,6 +550,430 @@ class _CourseEditBottomSheetState extends State<CourseEditBottomSheet> {
     }
   }
 
+  Future<void> _addOrEditExtraSlot({int? editIndex}) async {
+    final provider = context.read<ScheduleProvider>();
+    final slotsCount = provider.timeSlots.length;
+    final maxPeriods = slotsCount > 0 ? slotsCount : 12;
+    final semesterMaxWeeks = provider.maxWeeks.clamp(1, maxWeekCount);
+    final existing = editIndex != null ? _extraSlots[editIndex] : null;
+
+    int tempDay = existing?.day ??
+        (_extraSlots.isEmpty
+            ? ((_day + 1) <= 5 ? _day + 2 : 1).clamp(1, 7)
+            : ((_extraSlots.last.day % 7) + 1));
+    int tempStart = (existing?.startPeriod ?? _startPeriod).clamp(1, maxPeriods);
+    int tempDuration = (existing?.duration ?? _duration).clamp(
+      1,
+      (maxPeriods - tempStart + 1).clamp(1, maxPeriods),
+    );
+    var tempWeeks = List<int>.from(
+      existing != null && existing.activeWeeks.isNotEmpty
+          ? existing.activeWeeks
+          : _activeWeeks,
+    )..sort();
+    if (tempWeeks.isEmpty) {
+      final defaultEnd = semesterMaxWeeks < 16 ? semesterMaxWeeks : 16;
+      tempWeeks = List.generate(defaultEnd, (i) => i + 1);
+    }
+    var showWeekGrid = false;
+    final roomCtrl = TextEditingController(
+      text: existing?.room ?? _roomCtrl.text.trim(),
+    );
+
+    final weeksAll = List.generate(semesterMaxWeeks, (i) => i + 1);
+    final weeks1to16 =
+        semesterMaxWeeks > 16 ? List.generate(16, (i) => i + 1) : null;
+    final weeksOdd = weeksAll.where((w) => w % 2 == 1).toList();
+    final weeksEven = weeksAll.where((w) => w % 2 == 0).toList();
+
+    try {
+      final saved = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => StatefulBuilder(
+          builder: (ctx, setDialogState) {
+            final cs = Theme.of(ctx).colorScheme;
+            final maxDur = (maxPeriods - tempStart + 1).clamp(1, maxPeriods);
+            final safeDur = tempDuration.clamp(1, maxDur);
+            final gridWeekCount = tempWeeks
+                .fold<int>(semesterMaxWeeks, (maxW, w) => w > maxW ? w : maxW)
+                .clamp(1, maxWeekCount);
+            final formatted = Course(
+              id: '',
+              name: '',
+              day: tempDay,
+              startPeriod: tempStart,
+              duration: safeDur,
+              activeWeeks: tempWeeks,
+            ).formattedWeeks;
+
+            return AlertDialog(
+              title: Text(
+                existing == null ? '添加额外上课时间段' : '修改额外上课时间段',
+                style: const TextStyle(fontSize: 17),
+              ),
+              content: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 380),
+                child: SingleChildScrollView(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      Row(
+                        children: [
+                          Expanded(
+                            child: DropdownButtonFormField<int>(
+                              initialValue: tempDay.clamp(1, 7),
+                              isDense: true,
+                              decoration: const InputDecoration(
+                                labelText: '星期',
+                                isDense: true,
+                              ),
+                              items: List.generate(
+                                7,
+                                (i) => DropdownMenuItem(
+                                  value: i + 1,
+                                  child: Text(weekdayNames[i]),
+                                ),
+                              ),
+                              onChanged: (v) {
+                                if (v != null) {
+                                  setDialogState(() => tempDay = v);
+                                }
+                              },
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: DropdownButtonFormField<int>(
+                              initialValue: tempStart,
+                              isDense: true,
+                              decoration: const InputDecoration(
+                                labelText: '开始',
+                                isDense: true,
+                              ),
+                              items: List.generate(
+                                maxPeriods,
+                                (i) => DropdownMenuItem(
+                                  value: i + 1,
+                                  child: Text('第${i + 1}节'),
+                                ),
+                              ),
+                              onChanged: (v) {
+                                if (v == null) return;
+                                setDialogState(() {
+                                  tempStart = v;
+                                  final remain = maxPeriods - tempStart + 1;
+                                  if (tempDuration > remain) {
+                                    tempDuration = remain.clamp(1, maxPeriods);
+                                  }
+                                });
+                              },
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: DropdownButtonFormField<int>(
+                              initialValue: safeDur,
+                              isDense: true,
+                              decoration: const InputDecoration(
+                                labelText: '持续',
+                                isDense: true,
+                              ),
+                              items: List.generate(
+                                maxDur,
+                                (i) => DropdownMenuItem(
+                                  value: i + 1,
+                                  child: Text('${i + 1}节'),
+                                ),
+                              ),
+                              onChanged: (v) {
+                                if (v != null) {
+                                  setDialogState(() => tempDuration = v);
+                                }
+                              },
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 12),
+                      TextField(
+                        controller: roomCtrl,
+                        style: const TextStyle(fontSize: 13.5),
+                        decoration: const InputDecoration(
+                          labelText: '此时段教室（可选）',
+                          hintText: '留空则沿用主时段教室',
+                          isDense: true,
+                        ),
+                      ),
+                      const SizedBox(height: 12),
+                      Row(
+                        children: [
+                          Text(
+                            '上课周数：',
+                            style: TextStyle(
+                              fontSize: 12,
+                              color: cs.onSurfaceVariant,
+                            ),
+                          ),
+                          Expanded(
+                            child: Text(
+                              tempWeeks.isEmpty ? '请至少选一周' : formatted,
+                              style: TextStyle(
+                                fontSize: 12,
+                                fontWeight: FontWeight.w600,
+                                color: tempWeeks.isEmpty
+                                    ? cs.error
+                                    : cs.primary,
+                              ),
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ),
+                          TextButton(
+                            onPressed: () => setDialogState(
+                              () => showWeekGrid = !showWeekGrid,
+                            ),
+                            child: Text(
+                              showWeekGrid ? '收起周次' : '按周点选',
+                              style: const TextStyle(fontSize: 12),
+                            ),
+                          ),
+                        ],
+                      ),
+                      Wrap(
+                        spacing: 6,
+                        runSpacing: 6,
+                        children: [
+                          if (_activeWeeks.isNotEmpty)
+                            ChoiceChip(
+                              label: const Text(
+                                '同主时段',
+                                style: TextStyle(fontSize: 11.5),
+                              ),
+                              visualDensity: VisualDensity.compact,
+                              selected: _sameWeeks(tempWeeks, _activeWeeks),
+                              onSelected: (_) => setDialogState(() {
+                                tempWeeks = List<int>.from(_activeWeeks)..sort();
+                              }),
+                            ),
+                          for (final preset in [
+                            if (weeks1to16 != null) ('1–16周', weeks1to16),
+                            ('全学期', weeksAll),
+                            ('单周', weeksOdd),
+                            ('双周', weeksEven),
+                          ])
+                            ChoiceChip(
+                              label: Text(
+                                preset.$1,
+                                style: const TextStyle(fontSize: 11.5),
+                              ),
+                              visualDensity: VisualDensity.compact,
+                              selected: _sameWeeks(tempWeeks, preset.$2),
+                              onSelected: (_) => setDialogState(() {
+                                tempWeeks = List<int>.from(preset.$2);
+                              }),
+                            ),
+                        ],
+                      ),
+                      if (showWeekGrid) ...[
+                        const SizedBox(height: 10),
+                        SizedBox(
+                          width: 300,
+                          height: 180,
+                          child: GridView.builder(
+                            itemCount: gridWeekCount,
+                            gridDelegate:
+                                const SliverGridDelegateWithFixedCrossAxisCount(
+                                  crossAxisCount: 5,
+                                  mainAxisSpacing: 6,
+                                  crossAxisSpacing: 6,
+                                ),
+                            itemBuilder: (_, idx) {
+                              final week = idx + 1;
+                              final selected = tempWeeks.contains(week);
+                              return Semantics(
+                                button: true,
+                                selected: selected,
+                                label: '第$week周',
+                                child: InkWell(
+                                  customBorder: const CircleBorder(),
+                                  onTap: () => setDialogState(() {
+                                    if (selected) {
+                                      tempWeeks.remove(week);
+                                    } else {
+                                      tempWeeks.add(week);
+                                      tempWeeks.sort();
+                                    }
+                                  }),
+                                  child: ExcludeSemantics(
+                                    child: Container(
+                                      alignment: Alignment.center,
+                                      decoration: BoxDecoration(
+                                        shape: BoxShape.circle,
+                                        color: selected
+                                            ? cs.primary
+                                            : cs.surfaceContainerHigh,
+                                      ),
+                                      child: Text(
+                                        '$week',
+                                        style: TextStyle(
+                                          fontSize: 12,
+                                          color: selected
+                                              ? cs.onPrimary
+                                              : cs.onSurface,
+                                          fontWeight: selected
+                                              ? FontWeight.w700
+                                              : FontWeight.normal,
+                                          fontFeatures: tabularFigureFeatures,
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              );
+                            },
+                          ),
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
+              ),
+              actions: [
+                TextButton(
+                  onPressed: () => Navigator.pop(ctx, false),
+                  child: const Text('取消'),
+                ),
+                FilledButton(
+                  onPressed: tempWeeks.isEmpty
+                      ? null
+                      : () => Navigator.pop(ctx, true),
+                  child: const Text('确定'),
+                ),
+              ],
+            );
+          },
+        ),
+      );
+
+      if (saved == true && mounted) {
+        final maxDur = (maxPeriods - tempStart + 1).clamp(1, maxPeriods);
+        final slot = _ExtraCourseSlot(
+          day: tempDay.clamp(1, 7),
+          startPeriod: tempStart,
+          duration: tempDuration.clamp(1, maxDur),
+          room: roomCtrl.text.trim(),
+          activeWeeks: tempWeeks,
+        );
+        setState(() {
+          if (editIndex != null) {
+            _extraSlots[editIndex] = slot;
+          } else {
+            _extraSlots.add(slot);
+          }
+        });
+      }
+    } finally {
+      roomCtrl.dispose();
+    }
+  }
+
+  Widget _buildExtraSlotsSection(BuildContext context, ColorScheme cs) {
+    final wsColors = WorkspaceColors.of(context);
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+      decoration: BoxDecoration(
+        color: cs.surfaceContainerLow,
+        borderRadius: BorderRadius.circular(AppRadius.sm),
+        border: Border.all(color: wsColors.subtleBorder, width: 0.75),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            children: [
+              Icon(Icons.event_repeat_outlined, size: 15, color: cs.primary),
+              const SizedBox(width: 6),
+              Expanded(
+                child: Text(
+                  _extraSlots.isEmpty
+                      ? '同一门课每周上多次？可一次录入全部时段'
+                      : '已附带 ${_extraSlots.length} 个额外上课时间段',
+                  style: TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w600,
+                    color: cs.onSurfaceVariant,
+                  ),
+                ),
+              ),
+              TextButton.icon(
+                onPressed: _submitting ? null : () => _addOrEditExtraSlot(),
+                style: TextButton.styleFrom(
+                  visualDensity: VisualDensity.compact,
+                  padding: const EdgeInsets.symmetric(horizontal: 8),
+                ),
+                icon: const Icon(Icons.add, size: 15),
+                label: const Text(
+                  '添加时间段',
+                  style: TextStyle(fontSize: 12),
+                ),
+              ),
+            ],
+          ),
+          if (_extraSlots.isNotEmpty) ...[
+            const SizedBox(height: 4),
+            for (int i = 0; i < _extraSlots.length; i++)
+              Padding(
+                padding: const EdgeInsets.only(top: 4),
+                child: Container(
+                  padding: const EdgeInsets.fromLTRB(10, 4, 4, 4),
+                  decoration: BoxDecoration(
+                    color: wsColors.cardBg,
+                    borderRadius: BorderRadius.circular(6),
+                    border: Border.all(
+                      color: wsColors.subtleBorder,
+                      width: 0.75,
+                    ),
+                  ),
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: Text(
+                          '时段 ${i + 2}：${weekdayNames[_extraSlots[i].day - 1]} '
+                          '第${_extraSlots[i].startPeriod}-${_extraSlots[i].startPeriod + _extraSlots[i].duration - 1}节'
+                          '${_extraSlots[i].room.isNotEmpty ? ' · ${_extraSlots[i].room}' : ''}'
+                          ' · ${_extraSlots[i].formattedWeeks}',
+                          style: const TextStyle(fontSize: 12),
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ),
+                      IconButton(
+                        tooltip: '修改此时段',
+                        visualDensity: VisualDensity.compact,
+                        iconSize: 15,
+                        icon: const Icon(Icons.edit_outlined),
+                        onPressed: _submitting
+                            ? null
+                            : () => _addOrEditExtraSlot(editIndex: i),
+                      ),
+                      IconButton(
+                        tooltip: '移除此时段',
+                        visualDensity: VisualDensity.compact,
+                        iconSize: 15,
+                        icon: Icon(Icons.close, color: cs.error),
+                        onPressed: _submitting
+                            ? null
+                            : () => setState(() => _extraSlots.removeAt(i)),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+          ],
+        ],
+      ),
+    );
+  }
+
   Future<void> _save() async {
     if (_submitting) return;
     if (!_formKey.currentState!.validate()) return;
@@ -531,36 +989,104 @@ class _CourseEditBottomSheetState extends State<CourseEditBottomSheet> {
     final safeDur = maxPeriods > 0
         ? _duration.clamp(1, (maxPeriods - safeStart + 1).clamp(1, maxPeriods))
         : _duration;
+    final isEditing =
+        widget.initialCourse != null && widget.initialCourse!.id.isNotEmpty;
+    final trimmedName = _nameCtrl.text.trim();
+    final trimmedRoom = _roomCtrl.text.trim();
+    final trimmedTeacher = _teacherCtrl.text.trim();
+    final trimmedNote = _noteCtrl.text.trim();
+    final targetSetId =
+        widget.initialCourse?.scheduleSetId ?? provider.activeSetId;
+
     final course = Course(
-      id: widget.initialCourse?.id ?? const Uuid().v4(),
-      name: _nameCtrl.text.trim(),
-      room: _roomCtrl.text.trim(),
-      teacher: _teacherCtrl.text.trim(),
+      id: isEditing ? widget.initialCourse!.id : const Uuid().v4(),
+      subjectId: widget.initialCourse?.subjectId,
+      name: trimmedName,
+      room: trimmedRoom,
+      teacher: trimmedTeacher,
       day: _day.clamp(1, 7),
       startPeriod: safeStart,
       duration: safeDur,
-      activeWeeks: _activeWeeks,
+      activeWeeks: List<int>.from(_activeWeeks)..sort(),
       colorValue: _colorValue,
-      note: _noteCtrl.text.trim(),
-      scheduleSetId:
-          widget.initialCourse?.scheduleSetId ?? provider.activeSetId,
+      note: trimmedNote,
+      scheduleSetId: targetSetId,
       reminderMinutesBefore: _reminderMinutesBefore,
     );
 
-    // 保存前检测同星期、节次重叠且存在交集周次的冲突课程并给出明确提示
-    final newWeeksSet = course.activeWeeks.toSet();
+    final coursesToSave = <Course>[course];
+    if (!isEditing && _extraSlots.isNotEmpty) {
+      for (final extra in _extraSlots) {
+        final extraStart = maxPeriods > 0
+            ? extra.startPeriod.clamp(1, maxPeriods)
+            : extra.startPeriod;
+        final extraDur = maxPeriods > 0
+            ? extra.duration.clamp(
+                1,
+                (maxPeriods - extraStart + 1).clamp(1, maxPeriods),
+              )
+            : extra.duration;
+        final extraWeeks = extra.activeWeeks.isNotEmpty
+            ? (List<int>.from(extra.activeWeeks)..sort())
+            : (List<int>.from(_activeWeeks)..sort());
+        final candidate = Course(
+          id: const Uuid().v4(),
+          subjectId: widget.initialCourse?.subjectId,
+          name: trimmedName,
+          room: extra.room.trim().isNotEmpty ? extra.room.trim() : trimmedRoom,
+          teacher: trimmedTeacher,
+          day: extra.day.clamp(1, 7),
+          startPeriod: extraStart,
+          duration: extraDur,
+          activeWeeks: extraWeeks,
+          colorValue: _colorValue,
+          note: trimmedNote,
+          scheduleSetId: targetSetId,
+          reminderMinutesBefore: _reminderMinutesBefore,
+        );
+        final isExactDup = coursesToSave.any(
+          (c) =>
+              c.day == candidate.day &&
+              c.startPeriod == candidate.startPeriod &&
+              c.duration == candidate.duration &&
+              _sameWeeks(c.activeWeeks, candidate.activeWeeks),
+        );
+        if (!isExactDup) {
+          coursesToSave.add(candidate);
+        }
+      }
+    }
+
+    // 保存前检测所有待存时段与既有课程（以及多个新建时段之间）是否存在同星期、节次与周次重叠冲突
     final conflicts = <({Course other, List<int> overlapWeeks})>[];
-    for (final existing in provider.courses) {
-      if (existing.id == course.id) continue;
-      if (existing.day != course.day) continue;
-      final periodOverlap =
-          existing.startPeriod < course.startPeriod + course.duration &&
-          existing.startPeriod + existing.duration > course.startPeriod;
-      if (!periodOverlap) continue;
-      final sharedWeeks =
-          existing.activeWeeks.where(newWeeksSet.contains).toList()..sort();
-      if (sharedWeeks.isNotEmpty) {
-        conflicts.add((other: existing, overlapWeeks: sharedWeeks));
+    for (int idx = 0; idx < coursesToSave.length; idx++) {
+      final candidate = coursesToSave[idx];
+      final newWeeksSet = candidate.activeWeeks.toSet();
+      for (final existing in provider.courses) {
+        if (existing.id == candidate.id) continue;
+        if (existing.day != candidate.day) continue;
+        final periodOverlap =
+            existing.startPeriod < candidate.startPeriod + candidate.duration &&
+            existing.startPeriod + existing.duration > candidate.startPeriod;
+        if (!periodOverlap) continue;
+        final sharedWeeks =
+            existing.activeWeeks.where(newWeeksSet.contains).toList()..sort();
+        if (sharedWeeks.isNotEmpty) {
+          conflicts.add((other: existing, overlapWeeks: sharedWeeks));
+        }
+      }
+      for (int prev = 0; prev < idx; prev++) {
+        final sibling = coursesToSave[prev];
+        if (sibling.day != candidate.day) continue;
+        final periodOverlap =
+            sibling.startPeriod < candidate.startPeriod + candidate.duration &&
+            sibling.startPeriod + sibling.duration > candidate.startPeriod;
+        if (!periodOverlap) continue;
+        final sharedWeeks =
+            sibling.activeWeeks.where(newWeeksSet.contains).toList()..sort();
+        if (sharedWeeks.isNotEmpty) {
+          conflicts.add((other: sibling, overlapWeeks: sharedWeeks));
+        }
       }
     }
     if (conflicts.isNotEmpty) {
@@ -568,7 +1094,7 @@ class _CourseEditBottomSheetState extends State<CourseEditBottomSheet> {
         final wPreview = item.overlapWeeks.length <= 4
             ? '第 ${item.overlapWeeks.join('、')} 周'
             : '第 ${item.overlapWeeks.first}–${item.overlapWeeks.last} 周等 ${item.overlapWeeks.length} 周';
-        return '• ${item.other.name}（第${item.other.startPeriod}-${item.other.endPeriod}节，$wPreview）';
+        return '• ${item.other.name}（${weekdayNames[(item.other.day - 1).clamp(0, 6)]} 第${item.other.startPeriod}-${item.other.endPeriod}节，$wPreview）';
       }).join('\n');
       final allowOverlap = await showDialog<bool>(
         context: context,
@@ -592,12 +1118,62 @@ class _CourseEditBottomSheetState extends State<CourseEditBottomSheet> {
       if (allowOverlap != true || !mounted) return;
     }
 
+    // 编辑多时段课程且修改了课程名时，明确询问「同步重命名整门课程」还是「仅拆分本节排课」
+    var renameWholeSubject = false;
+    if (isEditing) {
+      final oldName = widget.initialCourse!.name.trim();
+      final subjId = widget.initialCourse!.subjectId;
+      final siblingCount = (subjId != null && subjId.isNotEmpty)
+          ? provider.courses
+                .where((c) => c.id != course.id && c.subjectId == subjId)
+                .length
+          : 0;
+      if (oldName != trimmedName && siblingCount > 0) {
+        final renameChoice = await showDialog<bool>(
+          context: context,
+          builder: (ctx) => AlertDialog(
+            title: const Text('选择课程改名范围'),
+            content: Text(
+              '「$oldName」在本学期还有另外 $siblingCount 节排课（共享同一课程空间、速记与题库）。\n\n'
+              '要将整门课程统一改名为「$trimmedName」，还是仅将当前这一节拆分为独立新课程？',
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(ctx, null),
+                child: const Text('取消'),
+              ),
+              OutlinedButton(
+                onPressed: () => Navigator.pop(ctx, false),
+                child: const Text('仅拆分本节课'),
+              ),
+              FilledButton(
+                onPressed: () => Navigator.pop(ctx, true),
+                child: const Text('同步重命名整门课'),
+              ),
+            ],
+          ),
+        );
+        if (renameChoice == null || !mounted) return;
+        renameWholeSubject = renameChoice;
+      }
+    }
+
     setState(() => _submitting = true);
     try {
-      if (widget.initialCourse != null) {
-        await provider.updateCourse(course);
+      if (isEditing) {
+        await provider.updateCourse(
+          course,
+          renameWholeSubject: renameWholeSubject,
+        );
       } else {
-        await provider.addCourse(course);
+        await provider.addCourses(coursesToSave);
+      }
+      if (mounted) {
+        try {
+          context.read<WorkspaceProvider>().refresh();
+        } on ProviderNotFoundException {
+          // 单测未挂载 WorkspaceProvider 时安全跳过
+        }
       }
       if (!mounted) return;
       if (_reminderMinutesBefore > 0) {
@@ -683,6 +1259,7 @@ class _CourseEditBottomSheetState extends State<CourseEditBottomSheet> {
       weeks.join(','),
       _colorValue,
       _reminderMinutesBefore,
+      _extraSlots.map((s) => s.snapshot()).join(';'),
     ].join('|');
   }
 
@@ -769,7 +1346,8 @@ class _CourseEditBottomSheetState extends State<CourseEditBottomSheet> {
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
-    final isEditing = widget.initialCourse != null;
+    final isEditing =
+        widget.initialCourse != null && widget.initialCourse!.id.isNotEmpty;
     final wide = isDesktopSize(MediaQuery.sizeOf(context));
     final wsColors = WorkspaceColors.of(context);
 
@@ -1124,6 +1702,10 @@ class _CourseEditBottomSheetState extends State<CourseEditBottomSheet> {
                           ),
                         ],
                       ),
+                      if (!isEditing) ...[
+                        const SizedBox(height: Gap.md),
+                        _buildExtraSlotsSection(context, cs),
+                      ],
                       const SizedBox(height: Gap.md),
 
                       // 紧凑单行课程配色
@@ -1350,6 +1932,16 @@ class _CourseEditBottomSheetState extends State<CourseEditBottomSheet> {
     ColorScheme cs,
     bool isEditing,
   ) {
+    WorkspaceProvider? ws;
+    try {
+      ws = context.read<WorkspaceProvider>();
+    } on ProviderNotFoundException {
+      ws = null;
+    }
+    final subjects = (widget.initialCourse == null && ws != null)
+        ? ws.subjects
+        : const <SubjectSummary>[];
+
     return Container(
       padding: const EdgeInsets.all(Gap.xl),
       decoration: BoxDecoration(
@@ -1395,6 +1987,47 @@ class _CourseEditBottomSheetState extends State<CourseEditBottomSheet> {
                 ],
               ),
               const SizedBox(height: Gap.xl),
+              if (subjects.isNotEmpty) ...[
+                Text(
+                  '快速复用已有课程',
+                  style: TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w600,
+                    color: cs.onSurfaceVariant,
+                  ),
+                ),
+                const SizedBox(height: 6),
+                Wrap(
+                  spacing: 6,
+                  runSpacing: 6,
+                  children: [
+                    for (final s in subjects.take(6))
+                      ActionChip(
+                        visualDensity: VisualDensity.compact,
+                        avatar: Container(
+                          width: 8,
+                          height: 8,
+                          decoration: BoxDecoration(
+                            color: intToColor(s.subject.colorValue),
+                            shape: BoxShape.circle,
+                          ),
+                        ),
+                        label: Text(
+                          s.subject.name,
+                          style: const TextStyle(fontSize: 12),
+                        ),
+                        onPressed: () {
+                          setState(() {
+                            _nameCtrl.text = s.subject.name;
+                            _teacherCtrl.text = s.subject.teacher;
+                            _colorValue = s.subject.colorValue;
+                          });
+                        },
+                      ),
+                  ],
+                ),
+                const SizedBox(height: Gap.md),
+              ],
               TextFormField(
                 controller: _nameCtrl,
                 decoration: const InputDecoration(labelText: '课程名称'),
@@ -1509,6 +2142,10 @@ class _CourseEditBottomSheetState extends State<CourseEditBottomSheet> {
                   _weeksError!,
                   style: TextStyle(fontSize: 12, color: cs.error),
                 ),
+              ],
+              if (!isEditing) ...[
+                const SizedBox(height: Gap.md),
+                _buildExtraSlotsSection(context, cs),
               ],
 
               const SizedBox(height: Gap.md),

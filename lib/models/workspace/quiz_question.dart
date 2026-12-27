@@ -125,6 +125,17 @@ class QuizQuestion {
   }
 }
 
+/// 题目熟练度分级（100% 基于既有 SQLite Schema v7 字段纯计算派生，不改变云同步表结构）。
+enum QuizMasteryTier {
+  wrong('待攻克'),
+  due('待复习'),
+  learning('巩固中'),
+  mastered('已掌握');
+
+  const QuizMasteryTier(this.label);
+  final String label;
+}
+
 /// 题目的作答与错题状态记录（独立成表，便于双端按最新复习时间同步错题本）。
 class QuizAttempt {
   QuizAttempt({
@@ -139,6 +150,8 @@ class QuizAttempt {
        lastReviewedAt = (lastReviewedAt ?? DateTime.now()).toUtc(),
        sync = sync ?? SyncMetadata.now();
 
+  static const List<int> _spacedIntervalDays = [1, 3, 7, 14, 30];
+
   final String id;
   final String questionId;
   final bool isWrong;
@@ -146,6 +159,52 @@ class QuizAttempt {
   final int correctCount;
   final DateTime lastReviewedAt;
   final SyncMetadata sync;
+
+  int get totalAttempts => wrongCount + correctCount;
+
+  /// 净掌握阶梯（答对升阶、曾错降阶，限制在 0..4 对应 1/3/7/14/30 天间隔）。
+  int get masteryStep => (correctCount - wrongCount - 1).clamp(0, 4);
+
+  /// 下次间隔重复复习间隔（若最近一次答错则立即到期）。
+  Duration get reviewInterval {
+    if (isWrong || correctCount <= 0) return Duration.zero;
+    return Duration(days: _spacedIntervalDays[masteryStep]);
+  }
+
+  DateTime get nextReviewAt => lastReviewedAt.add(reviewInterval);
+
+  bool isDueForReview([DateTime? clock]) {
+    if (isWrong || correctCount <= 0) return true;
+    final now = (clock ?? DateTime.now()).toUtc();
+    return !now.isBefore(nextReviewAt);
+  }
+
+  QuizMasteryTier masteryTier([DateTime? clock]) {
+    if (isWrong) return QuizMasteryTier.wrong;
+    if (isDueForReview(clock)) return QuizMasteryTier.due;
+    if (correctCount >= 3 && correctCount > wrongCount) {
+      return QuizMasteryTier.mastered;
+    }
+    return QuizMasteryTier.learning;
+  }
+
+  /// 智能复习排序优先级分值（分值越高越优先出题：当前错题 > 到期复习 > 曾错高频 > 巩固中 > 已掌握）。
+  /// 未作答新题由调用方赋予中间基准分（如 450），保证错题与到期题优先于新题，新题优先于已掌握旧题。
+  int reviewPriorityScore([DateTime? clock]) {
+    final now = (clock ?? DateTime.now()).toUtc();
+    if (isWrong) {
+      return 1000 + (wrongCount.clamp(0, 20) * 15);
+    }
+    if (isDueForReview(now)) {
+      final overdueHours = now.difference(nextReviewAt).inHours.clamp(0, 240);
+      return 650 + overdueHours + (wrongCount.clamp(0, 10) * 10);
+    }
+    final tier = masteryTier(now);
+    if (tier == QuizMasteryTier.learning) {
+      return 260 + (wrongCount.clamp(0, 10) * 12) - (correctCount.clamp(0, 10) * 8);
+    }
+    return (100 - (correctCount.clamp(0, 10) * 6)).clamp(10, 100);
+  }
 
   Map<String, dynamic> toMap() {
     return {

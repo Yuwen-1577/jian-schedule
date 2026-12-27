@@ -77,6 +77,13 @@ class SettingsProvider extends ChangeNotifier {
   bool get minimizeToTray => _minimizeToTray;
   bool get semesterStartConfirmed => _semesterStartConfirmed;
   AppFontPreset get fontPreset => _fontPreset;
+  bool get hasBuiltInCloudServerConfig =>
+      envSupabaseUrl.trim().isNotEmpty && envSupabaseAnonKey.trim().isNotEmpty;
+  bool get isUsingBuiltInCloudServerConfig =>
+      hasBuiltInCloudServerConfig &&
+      _supabaseUrl.trim().replaceAll(RegExp(r'/+$'), '') ==
+          envSupabaseUrl.trim().replaceAll(RegExp(r'/+$'), '') &&
+      _supabaseAnonKey.trim() == envSupabaseAnonKey.trim();
   bool get hasCloudServerConfig =>
       _supabaseUrl.trim().isNotEmpty && _supabaseAnonKey.trim().isNotEmpty;
   bool get initialized => _initialized;
@@ -148,14 +155,18 @@ class SettingsProvider extends ChangeNotifier {
       if (_disposed) return;
       _ocrModelName = _prefs!.getString('ocrModelName') ?? defaultAiModelName;
 
-      final savedSupabaseUrl = _prefs!.getString('supabaseUrl') ?? '';
-      final savedSupabaseKey = _prefs!.getString('supabaseAnonKey') ?? '';
-      _supabaseUrl = savedSupabaseUrl.isNotEmpty
-          ? savedSupabaseUrl
-          : envSupabaseUrl;
-      _supabaseAnonKey = savedSupabaseKey.isNotEmpty
-          ? savedSupabaseKey
-          : envSupabaseAnonKey;
+      final hasCustomCloudOverride =
+          _prefs!.containsKey('supabaseUrl') ||
+          _prefs!.containsKey('supabaseAnonKey');
+      if (hasCustomCloudOverride) {
+        _supabaseUrl = (_prefs!.getString('supabaseUrl') ?? '')
+            .trim()
+            .replaceAll(RegExp(r'/+$'), '');
+        _supabaseAnonKey = (_prefs!.getString('supabaseAnonKey') ?? '').trim();
+      } else {
+        _supabaseUrl = envSupabaseUrl.trim().replaceAll(RegExp(r'/+$'), '');
+        _supabaseAnonKey = envSupabaseAnonKey.trim();
+      }
 
       final savedMode = _prefs!.getString('aiRouteMode');
       if (savedMode == AiRouteMode.serverManaged.name) {
@@ -261,6 +272,17 @@ class SettingsProvider extends ChangeNotifier {
     final prefs = await _ensurePrefs();
     await prefs?.setString('supabaseUrl', _supabaseUrl);
     await prefs?.setString('supabaseAnonKey', _supabaseAnonKey);
+    _safeNotify();
+  }
+
+  /// 恢复打包内置的官方云端服务地址（清除用户手动覆写键，避免误清后无法找回内置凭据）。
+  Future<void> resetToBuiltInCloudServerConfig() async {
+    if (!hasBuiltInCloudServerConfig) return;
+    _supabaseUrl = envSupabaseUrl.trim().replaceAll(RegExp(r'/+$'), '');
+    _supabaseAnonKey = envSupabaseAnonKey.trim();
+    final prefs = await _ensurePrefs();
+    await prefs?.remove('supabaseUrl');
+    await prefs?.remove('supabaseAnonKey');
     _safeNotify();
   }
 

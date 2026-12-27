@@ -4,6 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <meta name="robots" content="noindex, nofollow" />
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
   <title>运维控制台 · 简课表 V3</title>
   <style>
     :root {
@@ -13,7 +14,7 @@
       --bg-hover: #302C26;
       --ink: #F3EEE7;
       --ink-muted: #B6ADA0;
-      --ink-soft: #8A8175;
+      --ink-soft: #9D9386;
       --border: #34302A;
       --border-strong: #464038;
       --accent: #E08263;
@@ -41,7 +42,7 @@
       --bg-hover: #E7E0D4;
       --ink: #1E1B18;
       --ink-muted: #595249;
-      --ink-soft: #797065;
+      --ink-soft: #6B6258;
       --border: #E2D9CC;
       --border-strong: #CFC2B1;
       --accent: #8A4A35;
@@ -461,11 +462,34 @@
         border-right: 0;
         border-bottom: 1px solid var(--border);
         padding: 12px;
+        gap: 10px;
       }
+      .side-top { gap: 10px; }
       .side-nav { flex-direction: row; overflow-x: auto; }
       .nav-item { width: auto; white-space: nowrap; }
-      .side-foot { display: none; }
+      .side-foot {
+        flex-direction: row;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        padding-top: 10px;
+        gap: 8px;
+      }
+      .side-user { padding: 0; gap: 12px; }
       .main { padding: 16px; }
+    }
+    .pager-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+      margin-top: 12px;
+      font-size: 0.8rem;
+      color: var(--ink-soft);
+    }
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after { transition-duration: 0.01ms !important; }
     }
     @media (max-width: 520px) {
       .kpi-grid { grid-template-columns: 1fr; }
@@ -485,7 +509,7 @@
         </div>
         <div>
           <h1>简课表 · 私有运维控制台</h1>
-          <p class="sub">schedule.yarrowiching.com</p>
+          <p class="sub" id="login-host">schedule.yarrowiching.com</p>
         </div>
       </div>
 
@@ -519,7 +543,7 @@
           </div>
           <div>
             <strong>简课表运维台</strong>
-            <span class="mono">v3.2 Ops</span>
+            <span class="mono">v3.3 Ops</span>
           </div>
         </div>
 
@@ -572,6 +596,10 @@
           <div class="meta" id="last-updated">等待加载…</div>
         </div>
         <div class="bar-actions">
+          <label class="badge badge-muted" style="cursor:pointer;height:30px;padding:0 10px;">
+            <input type="checkbox" id="auto-refresh-chk" style="accent-color:var(--accent);margin:0 4px 0 0;" />
+            30s 自动刷新
+          </label>
           <button class="btn btn-ghost btn-sm" id="refresh-all-btn" type="button">刷新数据</button>
         </div>
       </div>
@@ -644,7 +672,7 @@
           <div class="card">
             <div class="card-hdr">
               <h3>容器服务实时健康探针</h3>
-              <span class="badge badge-ok" id="svc-overall">检测中</span>
+              <span class="badge badge-muted" id="svc-overall">检测中</span>
             </div>
             <div id="svc-list"></div>
           </div>
@@ -663,8 +691,10 @@
       <section id="tab-users" class="hidden">
         <div class="card">
           <div class="toolbar">
-            <input class="input" id="user-search" type="search" placeholder="按邮箱或用户 ID 搜索…" />
+            <input class="input" id="user-search" type="search" aria-label="按邮箱或用户 ID 搜索" placeholder="按邮箱或用户 ID 搜索…" />
             <button class="btn btn-primary btn-sm" id="user-search-btn" type="button">搜索</button>
+            <button class="btn btn-ghost btn-sm" id="user-clear-btn" type="button">重置</button>
+            <button class="btn btn-ghost btn-sm" id="user-export-csv-btn" type="button" style="margin-left:auto;">导出 CSV</button>
           </div>
           <div class="table-wrap">
             <table>
@@ -685,6 +715,13 @@
               </tbody>
             </table>
           </div>
+          <div class="pager-bar">
+            <span id="users-page-info" class="mono">第 1 页</span>
+            <div style="display:flex;gap:8px;">
+              <button class="btn btn-ghost btn-sm" id="users-prev-btn" type="button" disabled>← 上一页</button>
+              <button class="btn btn-ghost btn-sm" id="users-next-btn" type="button" disabled>下一页 →</button>
+            </div>
+          </div>
         </div>
       </section>
 
@@ -692,6 +729,7 @@
       <section id="tab-logs" class="hidden">
         <div class="card">
           <div class="toolbar">
+            <input class="input" id="log-search" type="search" aria-label="按邮箱、Request ID 或模型搜索" placeholder="搜索邮箱 / Request ID…" />
             <select class="select" id="log-status" aria-label="按状态筛选">
               <option value="">全部状态</option>
               <option value="succeeded">succeeded (成功)</option>
@@ -703,7 +741,9 @@
               <option value="text">text (文本/工具)</option>
               <option value="vision">vision (识图)</option>
             </select>
-            <button class="btn btn-ghost btn-sm" id="log-refresh-btn" type="button">筛选刷新</button>
+            <button class="btn btn-primary btn-sm" id="log-refresh-btn" type="button">查询</button>
+            <button class="btn btn-ghost btn-sm" id="log-clear-btn" type="button">重置</button>
+            <button class="btn btn-ghost btn-sm" id="log-export-csv-btn" type="button">导出 CSV</button>
             <button class="btn btn-danger btn-sm" id="cleanup-stuck-btn" type="button" style="margin-left:auto;">清理超时预占 (&gt;15分钟)</button>
           </div>
           <div class="table-wrap">
@@ -722,6 +762,13 @@
                 <tr><td colspan="6" class="empty-row">加载中…</td></tr>
               </tbody>
             </table>
+          </div>
+          <div class="pager-bar">
+            <span id="logs-page-info" class="mono">第 1 页</span>
+            <div style="display:flex;gap:8px;">
+              <button class="btn btn-ghost btn-sm" id="logs-prev-btn" type="button" disabled>← 上一页</button>
+              <button class="btn btn-ghost btn-sm" id="logs-next-btn" type="button" disabled>下一页 →</button>
+            </div>
           </div>
         </div>
       </section>
@@ -776,6 +823,18 @@
       let activeTab = 'overview';
       let currentConfig = { daily_ai_quota: 20, global_daily_ai_quota: 300 };
       let toastTimer = null;
+      let autoRefreshTimer = null;
+      const USER_PAGE_SIZE = 50;
+      const LOG_PAGE_SIZE = 80;
+      let userOffset = 0;
+      let logOffset = 0;
+      let latestUsersRows = [];
+      let latestLogsRows = [];
+
+      if (window.location.host) {
+        const hostEl = document.getElementById('login-host');
+        if (hostEl) hostEl.textContent = window.location.host;
+      }
 
       // Theme
       const savedTheme = localStorage.getItem('ss_admin_theme') || 'dark';
@@ -803,7 +862,35 @@
         if (!iso) return '—';
         const d = new Date(iso);
         if (isNaN(d.getTime())) return '—';
-        return d.toLocaleString('zh-CN', { hour12: false, month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' });
+        return d.toLocaleString('zh-CN', {
+          hour12: false,
+          year: 'numeric',
+          month: '2-digit',
+          day: '2-digit',
+          hour: '2-digit',
+          minute: '2-digit',
+          second: '2-digit'
+        });
+      }
+
+      function downloadCsv(filename, headers, rows) {
+        function safeCell(val) {
+          let s = String(val == null ? '' : val).replace(/\r?\n/g, ' ');
+          if (/^[=+\-@\t\r]/.test(s)) s = "'" + s;
+          if (/[",]/.test(s)) s = '"' + s.replace(/"/g, '""') + '"';
+          return s;
+        }
+        const lines = [headers.map(safeCell).join(',')];
+        rows.forEach(function (r) { lines.push(r.map(safeCell).join(',')); });
+        const blob = new Blob(['\uFEFF' + lines.join('\r\n')], { type: 'text/csv;charset=utf-8;' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = filename;
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        URL.revokeObjectURL(url);
       }
 
       function fmtBytes(n) {
@@ -923,13 +1010,20 @@
         document.getElementById('kpi-users-7d').textContent = '+' + (users.last_7d_new || 0) + ' / 7日';
         document.getElementById('kpi-users-sub').textContent = '今日新增 ' + (users.today_new || 0) + ' · 封禁 ' + (users.banned || 0);
 
-        const globalCap = cfg.global_daily_ai_quota || 300;
+        const globalCap = cfg.global_daily_ai_quota;
         const activeToday = ai.today_active || 0;
-        const pct = Math.min(100, Math.round((activeToday / globalCap) * 100));
-        document.getElementById('kpi-ai-today').textContent = activeToday + ' / ' + globalCap;
-        document.getElementById('kpi-ai-pct').textContent = pct + '%';
-        document.getElementById('kpi-ai-bar').style.width = pct + '%';
-        document.getElementById('kpi-ai-bar').style.background = pct >= 85 ? 'var(--err)' : (pct >= 60 ? 'var(--warn)' : 'var(--accent)');
+        if (typeof globalCap === 'number' && globalCap > 0) {
+          const pct = Math.min(100, Math.round((activeToday / globalCap) * 100));
+          document.getElementById('kpi-ai-today').textContent = activeToday + ' / ' + globalCap;
+          document.getElementById('kpi-ai-pct').textContent = pct + '%';
+          document.getElementById('kpi-ai-bar').style.width = pct + '%';
+          document.getElementById('kpi-ai-bar').style.background = pct >= 85 ? 'var(--err)' : (pct >= 60 ? 'var(--warn)' : 'var(--accent)');
+        } else {
+          document.getElementById('kpi-ai-today').textContent = activeToday + ' / 未限额';
+          document.getElementById('kpi-ai-pct').textContent = '未限额';
+          document.getElementById('kpi-ai-bar').style.width = '0%';
+          document.getElementById('kpi-ai-bar').style.background = 'var(--accent)';
+        }
         document.getElementById('kpi-ai-sub').textContent =
           '成功 ' + (ai.today_succeeded || 0) + ' · 退款 ' + (ai.today_refunded || 0) + ' · 识图 ' + (ai.today_vision || 0) + ' · 单人限 ' + (cfg.daily_ai_quota || 20);
 
@@ -1002,6 +1096,12 @@
             document.getElementById('kpi-balance').textContent = '未配置 Key';
             return;
           }
+          if (data.supported === false) {
+            document.getElementById('kpi-balance').textContent = '非官方源';
+            document.getElementById('kpi-balance-sub').textContent =
+              '当前上游 (' + (data.providerOrigin || '自定义网关') + ') 不支持 DeepSeek 余额查询';
+            return;
+          }
           const infos = data.balances || [];
           const cny = infos.find(function (b) { return b.currency === 'CNY'; }) || infos[0];
           if (cny) {
@@ -1022,10 +1122,20 @@
       async function loadUsers() {
         const q = encodeURIComponent(document.getElementById('user-search').value.trim());
         const tbody = document.getElementById('users-tbody');
+        const prevBtn = document.getElementById('users-prev-btn');
+        const nextBtn = document.getElementById('users-next-btn');
+        const pageInfo = document.getElementById('users-page-info');
         tbody.innerHTML = '<tr><td colspan="8" class="empty-row">加载中…</td></tr>';
         try {
-          const data = await api('/users?q=' + q + '&limit=100');
-          const users = data.users || [];
+          const data = await api('/users?q=' + q + '&limit=' + (USER_PAGE_SIZE + 1) + '&offset=' + userOffset);
+          const rawUsers = data.users || [];
+          const hasNext = rawUsers.length > USER_PAGE_SIZE;
+          const users = hasNext ? rawUsers.slice(0, USER_PAGE_SIZE) : rawUsers;
+          latestUsersRows = users;
+          const pageNo = Math.floor(userOffset / USER_PAGE_SIZE) + 1;
+          pageInfo.textContent = '第 ' + pageNo + ' 页 · 本页 ' + users.length + ' 条';
+          prevBtn.disabled = userOffset <= 0;
+          nextBtn.disabled = !hasNext;
           if (users.length === 0) {
             tbody.innerHTML = '<tr><td colspan="8" class="empty-row">暂无匹配的注册用户</td></tr>';
             return;
@@ -1074,11 +1184,22 @@
       async function loadLogs() {
         const st = encodeURIComponent(document.getElementById('log-status').value);
         const kd = encodeURIComponent(document.getElementById('log-kind').value);
+        const q = encodeURIComponent(document.getElementById('log-search').value.trim());
         const tbody = document.getElementById('logs-tbody');
+        const prevBtn = document.getElementById('logs-prev-btn');
+        const nextBtn = document.getElementById('logs-next-btn');
+        const pageInfo = document.getElementById('logs-page-info');
         tbody.innerHTML = '<tr><td colspan="6" class="empty-row">加载中…</td></tr>';
         try {
-          const data = await api('/ai-logs?status=' + st + '&kind=' + kd + '&limit=120');
-          const logs = data.logs || [];
+          const data = await api('/ai-logs?status=' + st + '&kind=' + kd + '&q=' + q + '&limit=' + (LOG_PAGE_SIZE + 1) + '&offset=' + logOffset);
+          const rawLogs = data.logs || [];
+          const hasNext = rawLogs.length > LOG_PAGE_SIZE;
+          const logs = hasNext ? rawLogs.slice(0, LOG_PAGE_SIZE) : rawLogs;
+          latestLogsRows = logs;
+          const pageNo = Math.floor(logOffset / LOG_PAGE_SIZE) + 1;
+          pageInfo.textContent = '第 ' + pageNo + ' 页 · 本页 ' + logs.length + ' 条';
+          prevBtn.disabled = logOffset <= 0;
+          nextBtn.disabled = !hasNext;
           if (logs.length === 0) {
             tbody.innerHTML = '<tr><td colspan="6" class="empty-row">暂无 AI 调用记录</td></tr>';
             return;
@@ -1109,16 +1230,108 @@
         }
       }
 
-      // Wire buttons
+      // Wire buttons, pagination, CSV export & 30s auto-refresh
       document.getElementById('refresh-all-btn').addEventListener('click', loadAll);
       document.getElementById('check-bal-btn').addEventListener('click', loadBalance);
-      document.getElementById('user-search-btn').addEventListener('click', loadUsers);
-      document.getElementById('user-search').addEventListener('keydown', function (e) {
-        if (e.key === 'Enter') loadUsers();
+      document.getElementById('user-search-btn').addEventListener('click', function () {
+        userOffset = 0;
+        loadUsers();
       });
-      document.getElementById('log-refresh-btn').addEventListener('click', loadLogs);
-      document.getElementById('log-status').addEventListener('change', loadLogs);
-      document.getElementById('log-kind').addEventListener('change', loadLogs);
+      document.getElementById('user-clear-btn').addEventListener('click', function () {
+        document.getElementById('user-search').value = '';
+        userOffset = 0;
+        loadUsers();
+      });
+      document.getElementById('user-search').addEventListener('keydown', function (e) {
+        if (e.key === 'Enter') {
+          userOffset = 0;
+          loadUsers();
+        }
+      });
+      document.getElementById('users-prev-btn').addEventListener('click', function () {
+        userOffset = Math.max(0, userOffset - USER_PAGE_SIZE);
+        loadUsers();
+      });
+      document.getElementById('users-next-btn').addEventListener('click', function () {
+        userOffset += USER_PAGE_SIZE;
+        loadUsers();
+      });
+      document.getElementById('user-export-csv-btn').addEventListener('click', function () {
+        if (!latestUsersRows.length) {
+          showToast('当前页没有可导出的用户数据');
+          return;
+        }
+        downloadCsv(
+          'jian_schedule_users_' + new Date().toISOString().slice(0, 10) + '.csv',
+          ['用户ID', '邮箱', '封禁截止', '今日AI用量', '累计AI用量', '活跃同步记录数', '注册时间', '最近登录'],
+          latestUsersRows.map(function (u) {
+            return [u.id, u.email || '', u.banned_until || '', u.today_ai_used || 0, u.total_ai_used || 0, u.active_records || 0, u.created_at || '', u.last_sign_in_at || ''];
+          })
+        );
+      });
+
+      document.getElementById('log-refresh-btn').addEventListener('click', function () {
+        logOffset = 0;
+        loadLogs();
+      });
+      document.getElementById('log-clear-btn').addEventListener('click', function () {
+        document.getElementById('log-search').value = '';
+        document.getElementById('log-status').value = '';
+        document.getElementById('log-kind').value = '';
+        logOffset = 0;
+        loadLogs();
+      });
+      document.getElementById('log-search').addEventListener('keydown', function (e) {
+        if (e.key === 'Enter') {
+          logOffset = 0;
+          loadLogs();
+        }
+      });
+      document.getElementById('log-status').addEventListener('change', function () {
+        logOffset = 0;
+        loadLogs();
+      });
+      document.getElementById('log-kind').addEventListener('change', function () {
+        logOffset = 0;
+        loadLogs();
+      });
+      document.getElementById('logs-prev-btn').addEventListener('click', function () {
+        logOffset = Math.max(0, logOffset - LOG_PAGE_SIZE);
+        loadLogs();
+      });
+      document.getElementById('logs-next-btn').addEventListener('click', function () {
+        logOffset += LOG_PAGE_SIZE;
+        loadLogs();
+      });
+      document.getElementById('log-export-csv-btn').addEventListener('click', function () {
+        if (!latestLogsRows.length) {
+          showToast('当前页没有可导出的审计日志');
+          return;
+        }
+        downloadCsv(
+          'jian_schedule_ai_logs_' + new Date().toISOString().slice(0, 10) + '.csv',
+          ['时间', '用户邮箱', '用户ID', '类型', '模型', '状态', 'RequestID'],
+          latestLogsRows.map(function (l) {
+            return [l.created_at || '', l.email || '', l.owner_id || '', l.kind || '', l.model || '', l.status || '', l.request_id || ''];
+          })
+        );
+      });
+
+      const autoChk = document.getElementById('auto-refresh-chk');
+      autoChk.addEventListener('change', function () {
+        if (autoRefreshTimer) {
+          clearInterval(autoRefreshTimer);
+          autoRefreshTimer = null;
+        }
+        if (autoChk.checked) {
+          autoRefreshTimer = setInterval(function () {
+            if (!document.hidden && !appView.classList.contains('hidden')) {
+              loadAll();
+            }
+          }, 30000);
+          showToast('已开启每 30 秒自动刷新（切至后台自动暂停）');
+        }
+      });
 
       document.getElementById('cleanup-stuck-btn').addEventListener('click', async function () {
         if (!confirm('将所有超过 15 分钟仍处于 reserved 状态的异常记录退还为 refunded？')) return;

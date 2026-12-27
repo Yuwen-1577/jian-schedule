@@ -106,6 +106,28 @@ class _OcrConfigSectionState extends State<OcrConfigSection> {
             ],
           ),
           actions: [
+            if (settings.hasBuiltInCloudServerConfig &&
+                !settings.isUsingBuiltInCloudServerConfig)
+              TextButton(
+                onPressed: saving
+                    ? null
+                    : () async {
+                        setDialogState(() => saving = true);
+                        try {
+                          await settings.resetToBuiltInCloudServerConfig();
+                          if (ctx.mounted) Navigator.pop(ctx);
+                          if (context.mounted) {
+                            AppToast.show(context, '已恢复官方默认云服务地址');
+                          }
+                        } catch (e) {
+                          if (ctx.mounted) {
+                            setDialogState(() => saving = false);
+                            AppToast.show(ctx, '恢复失败：$e', isError: true);
+                          }
+                        }
+                      },
+                child: const Text('恢复官方默认'),
+              ),
             TextButton(
               onPressed: saving ? null : () => Navigator.pop(ctx),
               child: const Text('取消'),
@@ -148,10 +170,23 @@ class _OcrConfigSectionState extends State<OcrConfigSection> {
     final config = settings.buildAiGatewayConfig(
       userAccessToken: cloud?.session?.accessToken,
     );
+    if (!config.isReady &&
+        config.routeMode == AiRouteMode.serverManaged &&
+        settings.hasCloudServerConfig &&
+        !(cloud?.isLoggedIn ?? false)) {
+      final loggedIn = await AccountAuthDialog.show(
+        context,
+        onOpenServerSettings: () => _editServerConfig(context, settings),
+      );
+      if (loggedIn != true || !mounted) return;
+    }
+    final refreshedConfig = settings.buildAiGatewayConfig(
+      userAccessToken: context.tryRead<CloudSyncProvider>()?.session?.accessToken,
+    );
     setState(() => _testingAi = true);
     try {
       final reply = await UnifiedAiGateway(
-        config: config,
+        config: refreshedConfig,
         tokenProvider: cloud?.ensureValidAccessToken,
       ).ping();
       if (!mounted) return;
@@ -161,7 +196,11 @@ class _OcrConfigSectionState extends State<OcrConfigSection> {
       );
     } catch (e) {
       if (!mounted) return;
-      AppToast.show(context, '连接测试失败：$e', isError: true);
+      AppToast.show(
+        context,
+        '连接测试失败：${UnifiedAiGateway.sanitizeUserErrorMessage(e)}',
+        isError: true,
+      );
     } finally {
       if (mounted) setState(() => _testingAi = false);
     }

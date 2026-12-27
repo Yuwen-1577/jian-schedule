@@ -1059,7 +1059,10 @@ class _AiInteractiveChartCardState extends State<_AiInteractiveChartCard> {
                                   color: cs.onSurface.withValues(alpha: 0.06),
                                 ),
                                 AnimatedContainer(
-                                  duration: const Duration(milliseconds: 220),
+                                  duration: AppMotion.duration(
+                                    context,
+                                    const Duration(milliseconds: 220),
+                                  ),
                                   width: math.max(
                                     data[i].value > 0 ? 4.0 : 0.0,
                                     c.maxWidth * frac,

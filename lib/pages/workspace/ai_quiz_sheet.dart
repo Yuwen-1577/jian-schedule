@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
 import '../../models/workspace/workspace_models.dart';
+import 'account_auth_dialog.dart';
 import '../../providers/cloud_sync_provider.dart';
 import '../../providers/settings_provider.dart';
 import '../../providers/workspace_provider.dart';
@@ -355,6 +356,16 @@ class _AiQuizGenerateSheetState extends State<AiQuizGenerateSheet> {
     final cs = Theme.of(context).colorScheme;
     final ws = WorkspaceColors.of(context);
     final settings = context.watch<SettingsProvider>();
+    CloudSyncProvider? cloud;
+    try {
+      cloud = context.watch<CloudSyncProvider>();
+    } on ProviderNotFoundException {
+      cloud = null;
+    }
+    final canQuickLogin =
+        settings.aiRouteMode == AiRouteMode.serverManaged &&
+        settings.hasCloudServerConfig &&
+        !(cloud?.isLoggedIn ?? false);
     final inPreview = _generated != null;
 
     return PopScope(
@@ -440,6 +451,18 @@ class _AiQuizGenerateSheetState extends State<AiQuizGenerateSheet> {
                         ),
                       ),
                     )
+                  else if (canQuickLogin && !inPreview)
+                    Expanded(
+                      child: Text(
+                        '当前已就绪官方免费 AI，登录后即可一键命题（保留当前草稿）',
+                        style: TextStyle(
+                          fontSize: 12,
+                          color: cs.primary,
+                        ),
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    )
                   else
                     Expanded(
                       child: Text(
@@ -453,6 +476,21 @@ class _AiQuizGenerateSheetState extends State<AiQuizGenerateSheet> {
                       ),
                     ),
                   const SizedBox(width: Gap.md),
+                  if (!inPreview && canQuickLogin) ...[
+                    FilledButton.tonalIcon(
+                      onPressed: _generating
+                          ? null
+                          : () async {
+                              final ok = await AccountAuthDialog.show(context);
+                              if (ok == true && mounted) {
+                                setState(() => _error = null);
+                              }
+                            },
+                      icon: const Icon(Icons.login_rounded, size: 16),
+                      label: const Text('登录 / 注册'),
+                    ),
+                    const SizedBox(width: Gap.sm),
+                  ],
                   if (inPreview)
                     FilledButton.icon(
                       onPressed: (_checkedIds.isEmpty || _importing)

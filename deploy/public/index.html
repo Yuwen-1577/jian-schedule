@@ -3,10 +3,35 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <meta name="description" content="简课表 V3 — 开源、免费、无广告的大学生个人学习工作台。支持 Windows 与 Android 双端云同步、多学期周课表、DDL 考试倒计时、Markdown 速记、题库错题本与官方托管多模态 AI 助手。" />
-  <meta name="theme-color" content="#FAF8F5" media="(prefers-color-scheme: light)" />
-  <meta name="theme-color" content="#1C1B18" media="(prefers-color-scheme: dark)" />
+  <meta name="description" content="简课表 V3 — 开源、免费、无广告的大学生个人学习工作台。支持 Windows 与 Android 双端云同步、多学期周课表、离线 Excel/CSV/ICS/WakeUp 导入、DDL 考试倒计时、Markdown 速记、间隔重复题库错题本与官方托管多模态 AI 助手。" />
+  <meta name="theme-color" id="meta-theme-light" content="#FAF8F5" media="(prefers-color-scheme: light)" />
+  <meta name="theme-color" id="meta-theme-dark" content="#1C1B18" media="(prefers-color-scheme: dark)" />
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+  <link rel="canonical" href="https://schedule.yarrowiching.com/" />
+  <meta property="og:type" content="website" />
+  <meta property="og:locale" content="zh_CN" />
+  <meta property="og:site_name" content="简课表 Simple Schedule" />
+  <meta property="og:title" content="简课表 V3 · 大学生个人学习工作台" />
+  <meta property="og:description" content="把大学课表、DDL 考试倒计时、Markdown 速记、间隔重复刷题与官方托管 AI 助手收进一张温润纸面。Windows & Android 本地优先、双端云同步、MIT 开源无广告。" />
+  <meta property="og:url" content="https://schedule.yarrowiching.com/" />
+  <meta name="twitter:card" content="summary" />
+  <meta name="twitter:title" content="简课表 V3 · 大学生个人学习工作台" />
+  <meta name="twitter:description" content="开源免费无广告的 Windows & Android 大学生学习工作台，支持 WakeUp / Excel·CSV / .ics 导入、双端增量云同步与每日免费多模态 AI 助手。" />
   <title>简课表 V3 · 大学生个人学习工作台</title>
+  <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "SoftwareApplication",
+      "name": "简课表 Simple Schedule",
+      "operatingSystem": "Windows 10+, Android 7.0+",
+      "applicationCategory": "EducationalApplication",
+      "softwareVersion": "3.3.0",
+      "license": "https://opensource.org/licenses/MIT",
+      "url": "https://schedule.yarrowiching.com/",
+      "downloadUrl": "https://github.com/Yuwen-1577/jian-schedule/releases/latest",
+      "offers": { "@type": "Offer", "price": "0", "priceCurrency": "CNY" }
+    }
+  </script>
   <style>
     :root {
       --bg: #FAF8F5;
@@ -15,7 +40,7 @@
       --bg-chip: #EFE9DF;
       --ink: #1F1C18;
       --ink-muted: #5C554C;
-      --ink-soft: #756D62;
+      --ink-soft: #6B6359;
       --border: #E5DDD2;
       --border-strong: #D4C8B8;
       --accent: #8A4A35;
@@ -900,13 +925,73 @@
       border: 1px solid var(--border);
       background: var(--bg-elev);
       color: var(--ink);
-      font-size: 0.74rem;
+      font-size: 0.76rem;
       font-weight: 600;
-      padding: 5px 10px;
-      border-radius: 7px;
+      min-height: 36px;
+      padding: 6px 12px;
+      border-radius: 8px;
       cursor: pointer;
     }
     .copy-mini:hover { border-color: var(--accent); color: var(--accent); }
+
+    .mobile-quick-nav {
+      display: none;
+      gap: 6px;
+      padding: 0 0 10px;
+      overflow-x: auto;
+    }
+    .mobile-quick-nav a {
+      text-decoration: none;
+      font-size: 0.82rem;
+      font-weight: 600;
+      color: var(--ink-muted);
+      background: var(--bg-elev);
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      padding: 6px 12px;
+      white-space: nowrap;
+    }
+    .mobile-quick-nav a:hover { border-color: var(--accent); color: var(--accent); }
+
+    .faq-list {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .faq-item {
+      background: var(--bg-elev);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      overflow: hidden;
+    }
+    .faq-item summary {
+      list-style: none;
+      cursor: pointer;
+      padding: 18px 22px;
+      font-size: 0.98rem;
+      font-weight: 700;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 14px;
+    }
+    .faq-item summary::-webkit-details-marker { display: none; }
+    .faq-item summary::after {
+      content: "+";
+      font-size: 1.2rem;
+      font-weight: 600;
+      color: var(--accent);
+      flex-shrink: 0;
+    }
+    .faq-item[open] summary::after { content: "−"; }
+    .faq-body {
+      padding: 0 22px 18px;
+      font-size: 0.91rem;
+      color: var(--ink-muted);
+      line-height: 1.68;
+      border-top: 1px solid color-mix(in srgb, var(--border) 60%, transparent);
+      padding-top: 14px;
+    }
 
     /* 3-Step Onboarding Strip */
     .steps-grid {
@@ -993,6 +1078,7 @@
       .span-7, .span-5, .span-4, .span-6 { grid-column: span 12; }
       .dl-cards, .steps-grid { grid-template-columns: 1fr; }
       .nav-links { display: none; }
+      .mobile-quick-nav { display: flex; }
     }
     @media (max-width: 560px) {
       .container { width: calc(100% - 28px); }
@@ -1033,6 +1119,7 @@
       <nav class="nav-links" aria-label="主导航">
         <a href="#features">功能亮点</a>
         <a href="#download">双端下载</a>
+        <a href="#faq">常见问题</a>
         <a href="#privacy">开源与隐私</a>
         <a href="https://github.com/Yuwen-1577/jian-schedule" target="_blank" rel="noopener noreferrer">GitHub</a>
       </nav>
@@ -1050,6 +1137,13 @@
         <a class="btn btn-primary btn-sm" href="#download">立即下载</a>
       </div>
     </div>
+    <nav class="container mobile-quick-nav" aria-label="快捷锚点导航">
+      <a href="#features">功能亮点</a>
+      <a href="#download">双端下载</a>
+      <a href="#faq">常见问题</a>
+      <a href="#privacy">开源与隐私</a>
+      <a href="https://github.com/Yuwen-1577/jian-schedule" target="_blank" rel="noopener noreferrer">GitHub 源码</a>
+    </nav>
   </header>
 
   <main id="main">
@@ -1101,9 +1195,9 @@
           <div class="stage-chrome">
             <div class="window-dots" aria-hidden="true"><i></i><i></i><i></i></div>
             <div class="stage-tabs" role="tablist" aria-label="切换预览视图">
-              <button class="stage-tab" role="tab" aria-selected="true" aria-controls="panel-schedule" id="tab-schedule" type="button">周课表</button>
-              <button class="stage-tab" role="tab" aria-selected="false" aria-controls="panel-ai" id="tab-ai" type="button">AI 助手</button>
-              <button class="stage-tab" role="tab" aria-selected="false" aria-controls="panel-study" id="tab-study" type="button">速记 &amp; 刷题</button>
+              <button class="stage-tab" role="tab" aria-selected="true" tabindex="0" aria-controls="panel-schedule" id="tab-schedule" type="button">周课表</button>
+              <button class="stage-tab" role="tab" aria-selected="false" tabindex="-1" aria-controls="panel-ai" id="tab-ai" type="button">AI 助手</button>
+              <button class="stage-tab" role="tab" aria-selected="false" tabindex="-1" aria-controls="panel-study" id="tab-study" type="button">速记 &amp; 刷题</button>
             </div>
             <div class="stage-status">
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true"><path d="M20 6L9 17l-5-5"/></svg>
@@ -1237,14 +1331,14 @@
               <div class="bento-icon" aria-hidden="true">
                 <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="17" rx="2"/><path d="M16 2v4M8 2v4M3 10h18M8 14h2M14 14h2M8 18h2M14 18h2"/></svg>
               </div>
-              <h3>多学期周课表、5×5 周次矩阵与多种导入方式</h3>
-              <p>自由设定任意教学周与单双周，支持重叠课程角标切换、淡显非本周课程、空白格单击幽灵新建、拖拽调课撤销。原生支持 <strong>WakeUp <code>.bin</code></strong>、标准日历 <strong><code>.ics</code> 双向导入导出</strong>，以及 <strong>AI 截屏识图</strong> 快速建表。</p>
+              <h3>多学期周课表、多时段排课与全格式离线导课</h3>
+              <p>自由设定任意教学周与单双周，支持同门课多时段一次录入、重叠课程角标切换、淡显非本周课程与拖拽调课撤销。原生离线支持 <strong>WakeUp <code>.bin</code></strong>、教务二维矩阵 <strong>Excel <code>.xlsx</code> / <code>.csv</code></strong>（含合并单元格）、标准日历 <strong><code>.ics</code> 双向互通</strong>，以及 <strong>AI 截屏识图</strong> 快速建表。</p>
             </div>
             <div class="bento-tags">
-              <span class="chip">自定义 16/18/20/25 周</span>
+              <span class="chip">离线 Excel / CSV 导课</span>
               <span class="chip">WakeUp .bin 导入</span>
               <span class="chip">RFC 5545 .ics 双向互通</span>
-              <span class="chip">冲突检测与撤销</span>
+              <span class="chip">同科多时段排课</span>
             </div>
           </article>
 
@@ -1283,13 +1377,13 @@
               <div class="bento-icon slate" aria-hidden="true">
                 <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>
               </div>
-              <h3>单科工作空间：速记 2.1、题库闪卡与自动错题本</h3>
-              <p>每门课独立聚合排课、DDL/考试倒计时、阅读优先 Markdown 速记（4 套学生模板 + 实时字数）与四题型题库（单选 / 多选 / 判断 / 闪卡）。刷题自动收集错题，支持本轮错题专项复刷与 <code>Ctrl+K</code> 全局检索。</p>
+              <h3>单科工作空间：速记 2.1、间隔重复题库与自动错题本</h3>
+              <p>每门课独立聚合排课、DDL/考试倒计时、阅读优先 Markdown 速记（4 套学生模板 + 实时字数）与四题型题库（单选 / 多选 / 判断 / 闪卡）。内置 1/3/7/14/30 天间隔重复智能优先复习队列与错题专项复刷，支持 <code>Ctrl+K</code> 秒搜全库。</p>
             </div>
             <div class="bento-tags">
+              <span class="chip">间隔重复智能队列</span>
               <span class="chip">沉浸阅读 Markdown</span>
               <span class="chip">JSON / TSV 导题</span>
-              <span class="chip">本轮错题复刷</span>
               <span class="chip">Ctrl+K 秒搜全库</span>
             </div>
           </article>
@@ -1411,7 +1505,7 @@
             <div class="step-box">
               <span class="step-num">2</span>
               <strong>30 秒导入已有课表</strong>
-              <span>支持 WakeUp `.bin`、系统日历 `.ics` 或直接截图 AI 识课。</span>
+              <span>离线支持 WakeUp `.bin`、教务 `.xlsx / .csv`、日历 `.ics`，或截图 AI 识课。</span>
             </div>
             <div class="step-box">
               <span class="step-num">3</span>
@@ -1419,6 +1513,42 @@
               <span>邮箱秒注册即可自动同步 Windows 与 Android，并解锁每日 20 次免费 AI。</span>
             </div>
           </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="faq" style="padding-top:16px;padding-bottom:44px;">
+      <div class="container">
+        <div class="section-head">
+          <span class="kicker">使用指引与常见问题</span>
+          <h2>安装与日常使用中可能会遇到的 4 个问题</h2>
+          <p>无需折腾复杂环境，以下是 Windows 与 Android 同学最常关心的问题解答。</p>
+        </div>
+        <div class="faq-list">
+          <details class="faq-item">
+            <summary>Windows 安装时弹出蓝色「Microsoft Defender SmartScreen 已阻止无法识别的应用」怎么办？</summary>
+            <div class="faq-body">
+              简课表是完全免费开源的个人项目，未购买每年数千元的商业 EV 代码签名证书，因此新版本刚发布时 Windows 会显示常规未知发布者提示。你可以展开上方 <strong>SHA-256 校验值</strong> 核对安装包完全一致后，在弹窗点击<strong>「更多信息」→「仍要运行」</strong>即可正常安装；或者直接下载免安装的 <strong>Windows 便携版 (.zip)</strong> 解压使用。
+            </div>
+          </details>
+          <details class="faq-item">
+            <summary>Android 手机（澎湃 HyperOS / ColorOS / OriginOS / HarmonyOS）如何保证课前闹钟准时响？</summary>
+            <div class="faq-body">
+              简课表已适配 Android 12+ 精确闹钟权限（<code>SCHEDULE_EXACT_ALARM</code>）。首次开启课前或 DDL 提醒时请允许「通知」与「闹钟和提醒」权限；若使用国产定制系统，可在 App 内「设置 → 提醒与通知」查看对应品牌的<strong>自启动 / 省电策略无限制</strong>一键设置指引，并将简课表桌面小组件添加到主屏幕以增强驻留。
+            </div>
+          </details>
+          <details class="faq-item">
+            <summary>不注册云同步账号能不能用？以后退出登录会清空我电脑或手机上的课表吗？</summary>
+            <div class="faq-body">
+              <strong>不注册也能 100% 完整使用</strong>（包括多学期排课、离线导入 WakeUp <code>.bin</code> / Excel <code>.xlsx</code> / <code>.csv</code> / <code>.ics</code>、DDL 倒计时、Markdown 速记、题库刷题与自备 API Key）。后续随时注册登录时，本机离线数据会自动合并上云；退出账号仅停止云同步，<strong>绝不会删除本机任何数据</strong>。
+            </div>
+          </details>
+          <details class="faq-item">
+            <summary>每日 20 次官方免费 AI 额度怎么计算？能切换成我自己的 DeepSeek / OpenAI Key 吗？</summary>
+            <div class="faq-body">
+              登录官方云同步账号即可直接使用托管 <code>deepseek-flash</code> 多模态模型（无需绑卡或填 Key）。仅当模型成功生成回答或工具规划时才计 1 次；若遇到网络中断、上游异常或思考超限未产出回答，服务端会自动退还当次额度。每日额度于北京时间 08:00（UTC 00:00）自动重置；重度用户亦可随时在设置中切至<strong>「自备 Key」</strong>无限制直连。
+            </div>
+          </details>
         </div>
       </div>
     </section>
@@ -1477,6 +1607,11 @@
         root.setAttribute('data-theme', mode);
         iconMoon.style.display = mode === 'dark' ? 'none' : 'block';
         iconSun.style.display = mode === 'dark' ? 'block' : 'none';
+        const hex = mode === 'dark' ? '#1C1B18' : '#FAF8F5';
+        const ml = document.getElementById('meta-theme-light');
+        const md = document.getElementById('meta-theme-dark');
+        if (ml) ml.setAttribute('content', hex);
+        if (md) md.setAttribute('content', hex);
       }
 
       const savedTheme = localStorage.getItem('ss_landing_theme');
@@ -1489,21 +1624,43 @@
         applyTheme(next);
       });
 
-      // 2. Interactive Hero Preview Tabs
+      // 2. Interactive Hero Preview Tabs (WAI-ARIA roving tabindex + ArrowLeft/Right/Home/End)
       const tabs = Array.from(document.querySelectorAll('.stage-tab'));
       const panels = Array.from(document.querySelectorAll('.stage-panel'));
-      tabs.forEach(function (tab) {
-        tab.addEventListener('click', function () {
-          tabs.forEach(function (t) { t.setAttribute('aria-selected', String(t === tab)); });
-          const targetId = tab.getAttribute('aria-controls');
-          panels.forEach(function (p) { p.classList.toggle('active', p.id === targetId); });
+      function activatePreviewTab(tab, moveFocus) {
+        tabs.forEach(function (t) {
+          const active = t === tab;
+          t.setAttribute('aria-selected', String(active));
+          t.setAttribute('tabindex', active ? '0' : '-1');
+        });
+        const targetId = tab.getAttribute('aria-controls');
+        panels.forEach(function (p) { p.classList.toggle('active', p.id === targetId); });
+        if (moveFocus) tab.focus();
+      }
+      tabs.forEach(function (tab, idx) {
+        tab.addEventListener('click', function () { activatePreviewTab(tab, false); });
+        tab.addEventListener('keydown', function (e) {
+          let nextIdx = -1;
+          if (e.key === 'ArrowRight') nextIdx = (idx + 1) % tabs.length;
+          else if (e.key === 'ArrowLeft') nextIdx = (idx - 1 + tabs.length) % tabs.length;
+          else if (e.key === 'Home') nextIdx = 0;
+          else if (e.key === 'End') nextIdx = tabs.length - 1;
+          if (nextIdx !== -1) {
+            e.preventDefault();
+            activatePreviewTab(tabs[nextIdx], true);
+          }
         });
       });
 
-      // 3. Demo interactive DDL checkboxes
+      // 3. Demo interactive DDL checkboxes (full row click + native checkbox click)
       document.querySelectorAll('[data-demo-task]').forEach(function (row) {
         const box = row.querySelector('input[type="checkbox"]');
         box.addEventListener('change', function () {
+          row.classList.toggle('checked', box.checked);
+        });
+        row.addEventListener('click', function (e) {
+          if (e.target === box || e.target.closest('label')) return;
+          box.checked = !box.checked;
           row.classList.toggle('checked', box.checked);
         });
       });
@@ -1577,7 +1734,35 @@
       const defaultApk = document.getElementById('link-android').href;
       applySmartPlatform(defaultVer, defaultWin, defaultApk);
 
-      // Quietly refresh latest version links from GitHub API if newer release exists
+      // Quietly refresh latest version links & SHA-256 checksums from GitHub API
+      function extractAssetSha256(asset, releaseBody) {
+        if (!asset) return '';
+        if (typeof asset.digest === 'string') {
+          const m = /^sha256:([0-9a-f]{64})$/i.exec(asset.digest.trim());
+          if (m) return m[1].toLowerCase();
+        }
+        if (typeof releaseBody === 'string' && typeof asset.name === 'string') {
+          const escName = asset.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+          const near = new RegExp(escName + '[\\s\\S]{0,180}?\\b([0-9a-f]{64})\\b', 'i').exec(releaseBody) ||
+            new RegExp('\\b([0-9a-f]{64})\\b[\\s\\S]{0,120}?' + escName, 'i').exec(releaseBody);
+          if (near) return near[1].toLowerCase();
+        }
+        return '';
+      }
+
+      function updateChecksumEl(codeId, hash, isNewerVersion) {
+        const codeEl = document.getElementById(codeId);
+        const copyBtn = document.querySelector('[data-copy-target="' + codeId + '"]');
+        if (!codeEl) return;
+        if (hash) {
+          codeEl.textContent = hash;
+          if (copyBtn) copyBtn.style.display = '';
+        } else if (isNewerVersion) {
+          codeEl.textContent = '请前往 GitHub Release 页面查看该版本最新 SHA-256';
+          if (copyBtn) copyBtn.style.display = 'none';
+        }
+      }
+
       fetch('https://api.github.com/repos/Yuwen-1577/jian-schedule/releases/latest', {
         headers: { 'Accept': 'application/vnd.github+json' }
       })
@@ -1585,11 +1770,14 @@
         .then(function (rel) {
           if (!rel || !rel.tag_name || !Array.isArray(rel.assets)) return;
           const ver = rel.tag_name;
+          const isNewer = ver !== defaultVer;
           const findAsset = function (suffix) {
-            return rel.assets.find(function (a) { return typeof a.name === 'string' && a.name.endsWith(suffix); });
+            return rel.assets.find(function (a) {
+              return typeof a.name === 'string' && a.name.toLowerCase().endsWith(suffix.toLowerCase());
+            });
           };
-          const setup = findAsset('-setup.exe');
-          const zip = findAsset('-portable.zip');
+          const setup = findAsset('setup.exe');
+          const zip = findAsset('portable.zip');
           const apk = findAsset('.apk');
           const fmtMb = function (b) { return (b / 1048576).toFixed(1) + ' MB'; };
 
@@ -1601,14 +1789,17 @@
           if (setup) {
             document.getElementById('link-win-setup').href = setup.browser_download_url;
             document.getElementById('meta-win-setup').textContent = setup.name + ' · ' + fmtMb(setup.size);
+            updateChecksumEl('sha-win-setup', extractAssetSha256(setup, rel.body), isNewer);
           }
           if (zip) {
             document.getElementById('link-win-zip').href = zip.browser_download_url;
             document.getElementById('meta-win-zip').textContent = zip.name + ' · ' + fmtMb(zip.size);
+            updateChecksumEl('sha-win-zip', extractAssetSha256(zip, rel.body), isNewer);
           }
           if (apk) {
             document.getElementById('link-android').href = apk.browser_download_url;
             document.getElementById('meta-android').textContent = apk.name + ' · ' + fmtMb(apk.size);
+            updateChecksumEl('sha-android', extractAssetSha256(apk, rel.body), isNewer);
           }
           applySmartPlatform(
             ver,
@@ -1616,7 +1807,7 @@
             apk ? apk.browser_download_url : defaultApk
           );
         })
-        .catch(function () { /* keep static v3.2.0 links gracefully */ });
+        .catch(function () { /* keep static links gracefully */ });
     })();
   </script>
 </body>

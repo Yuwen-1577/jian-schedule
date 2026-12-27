@@ -334,33 +334,44 @@ class ScheduleProvider extends ChangeNotifier {
     }
   }
 
-  // 添加课程
+  // 添加课程（写库后按当前学期回读权威联表行，确保新建排课的 subjectId 与同科属性立即可见）
   Future<void> addCourse(Course course) async {
+    await addCourses([course]);
+  }
+
+  /// 批量添加多节排课（同科多时段新建或离线表格导入），单事务写入并直接同步解析后的权威 subjectId，免去多余联表二次查询。
+  Future<void> addCourses(List<Course> courses) async {
+    if (courses.isEmpty) return;
     final targetSetId = _activeSetId;
-    course.scheduleSetId = targetSetId;
-    await _db.insertCourse(course);
+    for (final course in courses) {
+      course.scheduleSetId = targetSetId;
+    }
+    final inserted = await _db.insertCourses(courses);
     if (_disposed || _activeSetId != targetSetId) return;
-    final existingIndex = _courses.indexWhere((item) => item.id == course.id);
-    if (existingIndex == -1) {
-      _courses.add(course);
-    } else {
-      _courses[existingIndex] = course;
+    for (final c in inserted) {
+      final idx = _courses.indexWhere((existing) => existing.id == c.id);
+      if (idx >= 0) {
+        _courses[idx] = c;
+      } else {
+        _courses.add(c);
+      }
     }
     _syncAll();
     _safeNotify();
   }
 
-  // 更新课程
-  Future<void> updateCourse(Course course) async {
+  // 更新课程（写库后回读权威联表行，保证多时段同科目的教师/颜色/备注与重命名同步刷新）
+  Future<void> updateCourse(
+    Course course, {
+    bool renameWholeSubject = false,
+  }) async {
     final targetSetId = course.scheduleSetId.isNotEmpty
         ? course.scheduleSetId
         : _activeSetId;
-    await _db.updateCourse(course);
+    await _db.updateCourse(course, renameWholeSubject: renameWholeSubject);
     if (_disposed || _activeSetId != targetSetId) return;
-    final index = _courses.indexWhere((c) => c.id == course.id);
-    if (index != -1) {
-      _courses[index] = course;
-    }
+    _courses = await _db.getCoursesBySet(targetSetId);
+    if (_disposed || _activeSetId != targetSetId) return;
     _syncAll();
     _safeNotify();
   }

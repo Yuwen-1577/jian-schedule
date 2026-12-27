@@ -840,7 +840,221 @@ Deno.test("handleRequestWithDeps forwards p_global_daily_limit and pads reasonin
   assertEquals(assistantToolMsg?.reasoning_content, "");
 });
 
-import { handleAdminRequest, signAdminSession, verifyAdminSession } from "./admin.ts";
+import {
+  clientIpFromRequest,
+  handleAdminRequest,
+  MAX_RATE_LIMIT_IPS,
+  signAdminSession,
+  verifyAdminSession,
+} from "./admin.ts";
+
+Deno.test("extractOpenAiResponse and pipeUpstreamSseStream handle reasoning exhaustion and keep-alive/error refunds fairly", async () => {
+  // 1) Non-streaming reasoning-only length hit gives clear actionable message
+  const err = assertThrows(
+    () =>
+      extractOpenAiResponse({
+        choices: [{
+          message: {
+            role: "assistant",
+            content: "",
+            reasoning_content: "long chain of thought...",
+          },
+          finish_reason: "length",
+        }],
+      }),
+    ProxyError,
+  );
+  assertStringIncludes(err.message, "模型思考过程超出单次输出上限");
+
+  const enc = new TextEncoder();
+
+  // 2) Keep-alive comment only stream -> refunded
+  const keepAliveStatuses: string[] = [];
+  const keepAliveStream = new ReadableStream<Uint8Array>({
+    start(c) {
+      c.enqueue(enc.encode(": keep-alive\n\n"));
+      c.close();
+    },
+  });
+  await new Response(
+    pipeUpstreamSseStream({
+      upstreamBody: keepAliveStream,
+      onFinalize: (s) => {
+        keepAliveStatuses.push(s);
+        return Promise.resolve();
+      },
+    }),
+  ).text();
+  assertEquals(keepAliveStatuses, ["refunded"]);
+
+  // 3) Upstream SSE error payload without answer -> refunded
+  const errStatuses: string[] = [];
+  const errStream = new ReadableStream<Uint8Array>({
+    start(c) {
+      c.enqueue(enc.encode('data: {"error":{"message":"overloaded"}}\n\n'));
+      c.close();
+    },
+  });
+  await new Response(
+    pipeUpstreamSseStream({
+      upstreamBody: errStream,
+      onFinalize: (s) => {
+        errStatuses.push(s);
+        return Promise.resolve();
+      },
+    }),
+  ).text();
+  assertEquals(errStatuses, ["refunded"]);
+
+  // 4) Reasoning-only token exhaustion in stream -> refunded
+  const reasoningOnlyStatuses: string[] = [];
+  const reasoningStream = new ReadableStream<Uint8Array>({
+    start(c) {
+      c.enqueue(
+        enc.encode(
+          'data: {"choices":[{"delta":{"reasoning_content":"step 1..."}}]}\n\n',
+        ),
+      );
+      c.enqueue(
+        enc.encode(
+          'data: {"choices":[{"delta":{},"finish_reason":"length"}]}\n\n',
+        ),
+      );
+      c.enqueue(enc.encode("data: [DONE]\n\n"));
+      c.close();
+    },
+  });
+  await new Response(
+    pipeUpstreamSseStream({
+      upstreamBody: reasoningStream,
+      onFinalize: (s) => {
+        reasoningOnlyStatuses.push(s);
+        return Promise.resolve();
+      },
+    }),
+  ).text();
+  assertEquals(reasoningOnlyStatuses, ["refunded"]);
+
+  // 5) Reasoning followed by real content -> succeeded
+  const okStatuses: string[] = [];
+  const okStream = new ReadableStream<Uint8Array>({
+    start(c) {
+      c.enqueue(
+        enc.encode(
+          'data: {"choices":[{"delta":{"reasoning_content":"step 1"}}]}\n\n',
+        ),
+      );
+      c.enqueue(
+        enc.encode(
+          'data: {"choices":[{"delta":{"content":"你好！"},"finish_reason":"stop"}]}\n\n',
+        ),
+      );
+      c.enqueue(enc.encode("data: [DONE]\n\n"));
+      c.close();
+    },
+  });
+  await new Response(
+    pipeUpstreamSseStream({
+      upstreamBody: okStream,
+      onFinalize: (s) => {
+        okStatuses.push(s);
+        return Promise.resolve();
+      },
+    }),
+  ).text();
+  assertEquals(okStatuses, ["succeeded"]);
+});
+
+Deno.test("admin security hardening: X-Real-IP precedence, bounded rate-limit map, cross-origin balance key guard, and log pagination", async () => {
+  // 1) X-Real-IP set by Caddy wins over spoofed X-Forwarded-For
+  const spoofReq = new Request("https://schedule.yarrowiching.com/admin/api/login", {
+    headers: {
+      "X-Forwarded-For": "9.9.9.9, 1.2.3.4",
+      "X-Real-IP": "1.2.3.4",
+    },
+  });
+  assertEquals(clientIpFromRequest(spoofReq), "1.2.3.4");
+
+  // Fallback uses rightmost X-Forwarded-For when X-Real-IP is absent
+  const xffOnlyReq = new Request("https://schedule.yarrowiching.com/admin/api/login", {
+    headers: { "X-Forwarded-For": "8.8.8.8, 2.2.2.2" },
+  });
+  assertEquals(clientIpFromRequest(xffOnlyReq), "2.2.2.2");
+
+  // 2) Cross-origin DEEPSEEK_API_URL must NOT leak DEEPSEEK_API_KEY to api.deepseek.com/user/balance
+  const secret = "super-strong-session-secret-key-0123456789";
+  const signed = await signAdminSession("admin", secret);
+  let balanceFetchCount = 0;
+  const customOriginEnv: Record<string, string> = {
+    ADMIN_USERNAME: "admin",
+    ADMIN_PASSWORD: "SuperStrongAdminPassword123!",
+    ADMIN_SESSION_SECRET: secret,
+    SUPABASE_URL: "http://caddy:8080",
+    SUPABASE_SERVICE_ROLE_KEY: "svc-key",
+    DEEPSEEK_API_URL: "https://openrouter.ai/api/v1/chat/completions",
+    DEEPSEEK_API_KEY: "sk-custom-secret",
+  };
+  const balRes = await handleAdminRequest(
+    new Request("https://schedule.yarrowiching.com/admin/api/balance", {
+      headers: { Cookie: `ss_admin_session=${signed}` },
+    }),
+    {
+      getEnv: (k) => customOriginEnv[k],
+      fetchFn: () => {
+        balanceFetchCount++;
+        return Promise.resolve(new Response("{}", { status: 200 }));
+      },
+    },
+  );
+  assertEquals(balRes.status, 200);
+  const balJson = await balRes.json();
+  assertEquals(balJson.configured, true);
+  assertEquals(balJson.supported, false);
+  assertEquals(balJson.providerOrigin, "https://openrouter.ai");
+  assertEquals(balanceFetchCount, 0);
+
+  // 3) Rate-limit map never exceeds MAX_RATE_LIMIT_IPS + 2 entries
+  const map = new Map<string, number[]>();
+  const now = Date.now();
+  for (let i = 0; i < MAX_RATE_LIMIT_IPS + 25; i++) {
+    map.set(`10.0.${Math.floor(i / 256)}.${i % 256}`, [now]);
+  }
+  await handleAdminRequest(
+    new Request("https://schedule.yarrowiching.com/admin/api/login", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Requested-With": "fetch",
+        "X-Real-IP": "203.0.113.9",
+      },
+      body: JSON.stringify({ username: "admin", password: "wrong" }),
+    }),
+    { getEnv: (k) => customOriginEnv[k], rateLimitMap: map, nowMs: () => now },
+  );
+  assertEquals(map.size <= MAX_RATE_LIMIT_IPS + 1, true);
+
+  // 4) /admin/api/ai-logs forwards p_offset and p_query
+  let capturedLogArgs: Record<string, unknown> | undefined;
+  const logsRes = await handleAdminRequest(
+    new Request(
+      "https://schedule.yarrowiching.com/admin/api/ai-logs?status=succeeded&kind=vision&limit=50&offset=100&q=student",
+      { headers: { Cookie: `ss_admin_session=${signed}` } },
+    ),
+    {
+      getEnv: (k) => customOriginEnv[k],
+      createAdminClient: () => ({
+        rpc: (_name, args) => {
+          capturedLogArgs = args;
+          return Promise.resolve({ data: [], error: null });
+        },
+      }),
+    },
+  );
+  assertEquals(logsRes.status, 200);
+  assertEquals(capturedLogArgs?.p_offset, 100);
+  assertEquals(capturedLogArgs?.p_query, "student");
+  assertEquals(capturedLogArgs?.p_limit, 50);
+});
 
 Deno.test("admin API fails closed with 404 when ADMIN_PASSWORD is unset or too short", async () => {
   const res = await handleAdminRequest(

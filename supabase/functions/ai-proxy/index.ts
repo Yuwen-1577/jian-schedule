@@ -819,6 +819,12 @@ export function extractOpenAiResponse(value: unknown): ExtractedOpenAiResponse {
   }
 
   if (!content && toolCalls.length === 0) {
+    if (finishReason === "length" || reasoningContent.length > 0) {
+      throw new ProxyError(
+        "模型思考过程超出单次输出上限，未生成最终回答（本次未扣减免费额度，请精简问题或拆分步骤后重试）",
+        502,
+      );
+    }
     throw new ProxyError("上游模型返回了空内容", 502);
   }
 
@@ -1049,8 +1055,90 @@ export function pipeUpstreamSseStream(options: {
 }): ReadableStream<Uint8Array> {
   const maxBytes = options.maxBytes ?? MAX_UPSTREAM_STREAM_BYTES;
   const reader = options.upstreamBody.getReader();
+  const sseDecoder = new TextDecoder("utf-8");
+  let lineBuffer = "";
   let totalBytes = 0;
+  let hasDataFrame = false;
+  let sawErrorPayload = false;
+  let sawChoiceEntry = false;
+  let hasAnswerOrToolDelta = false;
+  let hasReasoningDelta = false;
+  let lastFinishReason: string | null = null;
   let finalized = false;
+
+  const inspectSseLine = (rawLine: string) => {
+    const line = rawLine.trim();
+    if (!line || line.startsWith(":")) return;
+    if (!line.startsWith("data:")) return;
+    const payload = line.slice(5).trim();
+    if (!payload) return;
+    hasDataFrame = true;
+    if (payload === "[DONE]") return;
+    try {
+      const parsed = JSON.parse(payload);
+      if (!isRecord(parsed)) return;
+      const choices = Array.isArray(parsed.choices) ? parsed.choices : null;
+      if (parsed.error && (!choices || choices.length === 0)) {
+        sawErrorPayload = true;
+        return;
+      }
+      if (!choices || choices.length === 0) return;
+      sawChoiceEntry = true;
+      for (const ch of choices) {
+        if (!isRecord(ch)) continue;
+        if (typeof ch.finish_reason === "string" && ch.finish_reason.trim()) {
+          lastFinishReason = ch.finish_reason.trim();
+        }
+        const delta = isRecord(ch.delta)
+          ? ch.delta
+          : (isRecord(ch.message) ? ch.message : null);
+        if (!delta) continue;
+        if (typeof delta.content === "string" && delta.content.length > 0) {
+          hasAnswerOrToolDelta = true;
+        } else if (Array.isArray(delta.content) && delta.content.length > 0) {
+          hasAnswerOrToolDelta = true;
+        }
+        if (Array.isArray(delta.tool_calls) && delta.tool_calls.length > 0) {
+          hasAnswerOrToolDelta = true;
+        }
+        if (
+          typeof delta.reasoning_content === "string" &&
+          delta.reasoning_content.trim().length > 0
+        ) {
+          hasReasoningDelta = true;
+        }
+      }
+    } catch {
+      // 非 JSON data 帧仍计为有效数据帧，避免误伤自定义兼容流
+    }
+  };
+
+  const feedChunk = (chunk?: Uint8Array, flush = false) => {
+    lineBuffer += chunk
+      ? sseDecoder.decode(chunk, { stream: !flush })
+      : (flush ? sseDecoder.decode() : "");
+    let nlIdx = lineBuffer.indexOf("\n");
+    while (nlIdx !== -1) {
+      const line = lineBuffer.slice(0, nlIdx);
+      lineBuffer = lineBuffer.slice(nlIdx + 1);
+      inspectSseLine(line);
+      nlIdx = lineBuffer.indexOf("\n");
+    }
+    if (flush && lineBuffer.trim().length > 0) {
+      inspectSseLine(lineBuffer);
+      lineBuffer = "";
+    }
+  };
+
+  const resolveSettlement = (): "succeeded" | "refunded" => {
+    if (totalBytes <= 0 || !hasDataFrame) return "refunded";
+    if (sawErrorPayload && !hasAnswerOrToolDelta) return "refunded";
+    const reasoningExhaustedOnly = sawChoiceEntry &&
+      !hasAnswerOrToolDelta &&
+      (hasReasoningDelta || lastFinishReason === "length");
+    if (reasoningExhaustedOnly) return "refunded";
+    return "succeeded";
+  };
 
   const finalizeOnce = async (status: "succeeded" | "refunded") => {
     if (finalized) return;
@@ -1067,31 +1155,43 @@ export function pipeUpstreamSseStream(options: {
       try {
         const { done, value } = await reader.read();
         if (done) {
+          feedChunk(undefined, true);
           reader.releaseLock();
-          await finalizeOnce(totalBytes > 0 ? "succeeded" : "refunded");
+          await finalizeOnce(resolveSettlement());
           controller.close();
           return;
         }
         totalBytes += value.byteLength;
+        feedChunk(value, false);
         if (totalBytes > maxBytes) {
           await reader.cancel();
           reader.releaseLock();
-          await finalizeOnce("succeeded");
+          await finalizeOnce(resolveSettlement());
           controller.close();
           return;
         }
         controller.enqueue(value);
       } catch (err) {
         try {
+          feedChunk(undefined, true);
+        } catch {
+          // ignore
+        }
+        try {
           reader.releaseLock();
         } catch {
           // ignore
         }
-        await finalizeOnce(totalBytes > 0 ? "succeeded" : "refunded");
+        await finalizeOnce(resolveSettlement());
         controller.error(err);
       }
     },
     async cancel() {
+      try {
+        feedChunk(undefined, true);
+      } catch {
+        // ignore
+      }
       try {
         await reader.cancel();
       } catch {
@@ -1102,7 +1202,7 @@ export function pipeUpstreamSseStream(options: {
       } catch {
         // ignore
       }
-      await finalizeOnce(totalBytes > 0 ? "succeeded" : "refunded");
+      await finalizeOnce(resolveSettlement());
     },
   });
 }

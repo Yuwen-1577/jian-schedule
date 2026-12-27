@@ -51,6 +51,7 @@ class _QuizSessionPageState extends State<QuizSessionPage> {
   bool _lastCorrect = false;
   bool _flashcardRevealed = false;
   bool _shortcutsEnabled = true;
+  bool _smartOrder = true;
   Set<String> _selected = {};
   String _chapter = '全部';
   late bool _wrongOnly;
@@ -91,6 +92,18 @@ class _QuizSessionPageState extends State<QuizSessionPage> {
       filtered = List<QuizQuestion>.from(source);
     }
     filtered.shuffle(_random);
+    if (_smartOrder && filtered.length > 1) {
+      final attempts = ws.attemptsForSubject(widget.subjectId);
+      final now = DateTime.now().toUtc();
+      // 先洗牌再按智能优先级稳定桶排：错题(1000+) > 到期复习(650+) > 未练新题(450) > 巩固中(260+) > 已掌握(<=100)
+      final scoreById = <String, int>{
+        for (final q in filtered)
+          q.id: attempts[q.id]?.reviewPriorityScore(now) ?? 450,
+      };
+      filtered.sort(
+        (a, b) => (scoreById[b.id] ?? 0).compareTo(scoreById[a.id] ?? 0),
+      );
+    }
     if (pinQuestionId != null && pinQuestionId.isNotEmpty) {
       final hitIdx = filtered.indexWhere((q) => q.id == pinQuestionId);
       if (hitIdx > 0) {
@@ -492,6 +505,21 @@ class _QuizSessionPageState extends State<QuizSessionPage> {
                     _buildDeck();
                   },
                 ),
+                FilterChip(
+                  avatar: Icon(
+                    _smartOrder
+                        ? Icons.psychology_alt_outlined
+                        : Icons.shuffle_rounded,
+                    size: 16,
+                  ),
+                  label: Text(_smartOrder ? '智能优先' : '随机洗牌'),
+                  tooltip: '智能优先：按错题 → 间隔到期复习 → 未练新题 → 已掌握排序',
+                  selected: _smartOrder,
+                  onSelected: (v) {
+                    setState(() => _smartOrder = v);
+                    _buildDeck();
+                  },
+                ),
                 if (chapters.length > 2)
                   Semantics(
                     label: '按章节筛选题目',
@@ -658,6 +686,60 @@ class _QuizSessionPageState extends State<QuizSessionPage> {
                     style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant),
                     overflow: TextOverflow.ellipsis,
                   ),
+                ),
+                Builder(
+                  builder: (context) {
+                    final attempt = context
+                        .watch<WorkspaceProvider>()
+                        .attemptsForSubject(widget.subjectId)[q.id];
+                    final String badgeText;
+                    final Color badgeColor;
+                    final Color badgeBg;
+                    if (attempt == null) {
+                      badgeText = '新题';
+                      badgeColor = cs.onSurfaceVariant;
+                      badgeBg = cs.surfaceContainerHighest;
+                    } else {
+                      final tier = attempt.masteryTier();
+                      switch (tier) {
+                        case QuizMasteryTier.wrong:
+                          badgeText = '曾错 ${attempt.wrongCount} 次';
+                          badgeColor = wsColors.urgent;
+                          badgeBg = wsColors.urgentBg;
+                        case QuizMasteryTier.due:
+                          badgeText = '到期复习';
+                          badgeColor = wsColors.exam;
+                          badgeBg = wsColors.examBg;
+                        case QuizMasteryTier.learning:
+                          badgeText = '巩固中';
+                          badgeColor = cs.primary;
+                          badgeBg = cs.primary.withValues(alpha: 0.12);
+                        case QuizMasteryTier.mastered:
+                          badgeText = '已掌握';
+                          badgeColor = wsColors.done;
+                          badgeBg = wsColors.doneBg;
+                      }
+                    }
+                    return Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 8,
+                        vertical: 3,
+                      ),
+                      decoration: BoxDecoration(
+                        color: badgeBg,
+                        borderRadius: BorderRadius.circular(AppRadius.sm),
+                      ),
+                      child: Text(
+                        badgeText,
+                        style: TextStyle(
+                          fontSize: 11,
+                          fontWeight: FontWeight.w600,
+                          color: badgeColor,
+                          fontFeatures: tabularFigureFeatures,
+                        ),
+                      ),
+                    );
+                  },
                 ),
               ],
             ),

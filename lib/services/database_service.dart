@@ -1332,6 +1332,29 @@ class DatabaseService {
     });
   }
 
+  Future<Map<String, QuizAttempt>> getQuizAttemptsBySubject(
+    String subjectId,
+  ) async {
+    final db = await database;
+    final ownerId = await getCurrentOwnerId();
+    final rows = await db.rawQuery(
+      '''
+      SELECT a.* FROM quiz_attempts a
+      INNER JOIN quiz_questions q ON a.question_id = q.id
+      WHERE q.subject_id = ? AND q.deleted_at IS NULL AND a.deleted_at IS NULL
+      ${_ownerFilterSql(ownerId, alias: 'q')}
+      ORDER BY a.last_reviewed_at DESC
+      ''',
+      [subjectId, if (ownerId != null) ownerId],
+    );
+    final result = <String, QuizAttempt>{};
+    for (final row in rows) {
+      final attempt = QuizAttempt.fromMap(row);
+      result.putIfAbsent(attempt.questionId, () => attempt);
+    }
+    return result;
+  }
+
   Future<void> recordQuizAttempt({
     required String questionId,
     required bool correct,
@@ -1597,12 +1620,13 @@ class DatabaseService {
     await insertCourses([course]);
   }
 
-  Future<void> insertCourses(List<Course> courses) async {
-    if (courses.isEmpty) return;
+  Future<List<Course>> insertCourses(List<Course> courses) async {
+    if (courses.isEmpty) return const [];
     final db = await database;
     final ownerId = await getCurrentOwnerId();
     final now = DateTime.now().toUtc();
     final sync = SyncMetadata.now(ownerId: ownerId, clock: now);
+    final inserted = <Course>[];
 
     await db.transaction((txn) async {
       for (final course in courses) {
@@ -1615,8 +1639,9 @@ class DatabaseService {
           course: course,
           sync: sync,
         );
+        final slotId = course.id.isEmpty ? const Uuid().v4() : course.id;
         final slot = ScheduleSlot(
-          id: course.id.isEmpty ? const Uuid().v4() : course.id,
+          id: slotId,
           subjectId: subjectId,
           day: course.day,
           startPeriod: course.startPeriod,
@@ -1631,11 +1656,23 @@ class DatabaseService {
           'schedule_slots',
           slot.toMap(),
         );
+        inserted.add(
+          course.copyWith(
+            id: slotId,
+            subjectId: subjectId,
+            scheduleSetId: semId,
+          ),
+        );
       }
     });
+    return inserted;
   }
 
-  Future<void> updateCourse(Course course) async {
+  // 更新课程。当 renameWholeSubject=true 时，同步重命名所属 Subject（保持同门课所有排课、笔记、DDL 与题库统一）。
+  Future<void> updateCourse(
+    Course course, {
+    bool renameWholeSubject = false,
+  }) async {
     final db = await database;
     final ownerId = await getCurrentOwnerId();
     final now = DateTime.now().toUtc();
@@ -1715,7 +1752,7 @@ class DatabaseService {
               [currentSubject.id],
             ),
           );
-          if ((siblingCount ?? 0) <= 1) {
+          if (renameWholeSubject || (siblingCount ?? 0) <= 1) {
             await txn.update(
               'subjects',
               currentSubject
@@ -1739,6 +1776,7 @@ class DatabaseService {
               semesterId: currentSubject.semesterId,
               course: course,
               sync: sync,
+              ignoreCourseSubjectId: true,
             );
           }
         }
@@ -1871,9 +1909,12 @@ class DatabaseService {
     required String semesterId,
     required Course course,
     required SyncMetadata sync,
+    bool ignoreCourseSubjectId = false,
   }) async {
     final name = course.name.trim().isEmpty ? '未命名课程' : course.name.trim();
-    if (course.subjectId != null && course.subjectId!.isNotEmpty) {
+    if (!ignoreCourseSubjectId &&
+        course.subjectId != null &&
+        course.subjectId!.isNotEmpty) {
       final byId = await txn.query(
         'subjects',
         columns: ['id'],

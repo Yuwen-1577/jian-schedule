@@ -373,6 +373,7 @@ class _AccountAuthDialogState extends State<AccountAuthDialog> {
               hintText: '至少 6 位字符',
               isDense: true,
               suffixIcon: IconButton(
+                tooltip: _obscurePassword ? '显示密码' : '隐藏密码',
                 icon: Icon(
                   _obscurePassword
                       ? Icons.visibility_outlined

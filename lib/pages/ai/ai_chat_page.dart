@@ -30,6 +30,7 @@ import '../../widgets/ai_chat/ai_plan_preview_card.dart';
 import '../../widgets/ai_consent_dialog.dart';
 import '../../widgets/app_toast.dart';
 import '../../widgets/desktop_window_bar.dart';
+import '../workspace/account_auth_dialog.dart';
 
 /// 简课表 V3 一级 AI 对话主屏幕（DeepSeek 风格极简对话 + 跨模块预览落库）：
 /// - 桌面端 (`>= 840px`)：可折叠 260px 分组历史侧栏 + 居中空态欢迎/多轮对话流 + 底部状态胶囊；
@@ -208,7 +209,10 @@ class _AiChatPageState extends State<AiChatPage> {
       } else {
         _threadScrollCtrl.animateTo(
           maxExtent,
-          duration: const Duration(milliseconds: 220),
+          duration: AppMotion.duration(
+            context,
+            const Duration(milliseconds: 220),
+          ),
           curve: Curves.easeOutCubic,
         );
       }
@@ -1023,8 +1027,8 @@ class _AiChatPageState extends State<AiChatPage> {
             child: _ModelStatusPill(
               settings: settings,
               cloud: cloud,
-              maxWidth: 92,
-              onTap: widget.onOpenAiSettings,
+              maxWidth: 108,
+              onTap: () => _openQuickLoginOrSettings(context, settings, cloud),
             ),
           ),
         ),
@@ -1131,7 +1135,7 @@ class _AiChatPageState extends State<AiChatPage> {
             settings: settings,
             cloud: cloud,
             maxWidth: 200,
-            onTap: widget.onOpenAiSettings,
+            onTap: () => _openQuickLoginOrSettings(context, settings, cloud),
           ),
           if (widget.onOpenAiSettings != null) ...[
             const SizedBox(width: 4),
@@ -1384,7 +1388,7 @@ class _AiChatPageState extends State<AiChatPage> {
                   cloud: cloud,
                   onTap: () {
                     if (inDrawer) Navigator.of(context).pop();
-                    widget.onOpenAiSettings?.call();
+                    _openQuickLoginOrSettings(context, settings, cloud);
                   },
                 ),
               ),
@@ -2256,6 +2260,24 @@ class _AiChatPageState extends State<AiChatPage> {
                                   label: const Text('纯文本重试'),
                                 ),
                               if (isAuthOrQuotaError &&
+                                  _canQuickLogin(
+                                    context.read<SettingsProvider>(),
+                                    _tryReadCloud(context),
+                                  ))
+                                FilledButton.tonalIcon(
+                                  onPressed: () =>
+                                      AccountAuthDialog.show(
+                                        context,
+                                        onOpenServerSettings:
+                                            widget.onOpenAiSettings,
+                                      ),
+                                  icon: const Icon(
+                                    Icons.login_rounded,
+                                    size: 14,
+                                  ),
+                                  label: const Text('立即登录 / 注册'),
+                                ),
+                              if (isAuthOrQuotaError &&
                                   widget.onOpenAiSettings != null)
                                 TextButton(
                                   onPressed: widget.onOpenAiSettings,
@@ -2589,6 +2611,34 @@ class _AiChatPageState extends State<AiChatPage> {
     );
   }
 
+  bool _canQuickLogin(
+    SettingsProvider settings,
+    CloudSyncProvider? cloud,
+  ) {
+    return settings.aiRouteMode == AiRouteMode.serverManaged &&
+        settings.hasCloudServerConfig &&
+        !(cloud?.isLoggedIn ?? false);
+  }
+
+  Future<void> _openQuickLoginOrSettings(
+    BuildContext context,
+    SettingsProvider settings,
+    CloudSyncProvider? cloud,
+  ) async {
+    if (_canQuickLogin(settings, cloud)) {
+      final chat = context.read<AiChatProvider>();
+      final ok = await AccountAuthDialog.show(
+        context,
+        onOpenServerSettings: widget.onOpenAiSettings,
+      );
+      if (ok == true && mounted) {
+        chat.clearError();
+      }
+      return;
+    }
+    widget.onOpenAiSettings?.call();
+  }
+
   Widget _buildProviderErrorBanner(
     BuildContext context,
     AiChatProvider chat,
@@ -2596,10 +2646,13 @@ class _AiChatPageState extends State<AiChatPage> {
     int? statusCode,
   ) {
     final cs = Theme.of(context).colorScheme;
+    final settings = context.read<SettingsProvider>();
+    final cloud = _tryReadCloud(context);
     final isAuth = UnifiedAiGateway.isAuthOrQuotaErrorMessage(
       msg,
       statusCode: statusCode,
     );
+    final canQuickLogin = isAuth && _canQuickLogin(settings, cloud);
     final isExpiredAttachment =
         msg.contains('重启后已失效') || msg.contains('仅基于文字重试');
 
@@ -2657,13 +2710,28 @@ class _AiChatPageState extends State<AiChatPage> {
                 ),
               ],
             ),
-            if (isAuth && widget.onOpenAiSettings != null ||
+            if (canQuickLogin ||
+                (isAuth && widget.onOpenAiSettings != null) ||
                 (isExpiredAttachment && lastUserWithContent != null)) ...[
               const SizedBox(height: 6),
               Wrap(
                 spacing: 8,
                 runSpacing: 6,
                 children: [
+                  if (canQuickLogin)
+                    FilledButton.tonalIcon(
+                      onPressed: () async {
+                        final ok = await AccountAuthDialog.show(
+                          context,
+                          onOpenServerSettings: widget.onOpenAiSettings,
+                        );
+                        if (ok == true && mounted) {
+                          chat.clearError();
+                        }
+                      },
+                      icon: const Icon(Icons.login_rounded, size: 14),
+                      label: const Text('立即登录 / 注册'),
+                    ),
                   if (isAuth && widget.onOpenAiSettings != null)
                     OutlinedButton(
                       onPressed: widget.onOpenAiSettings,
@@ -3093,7 +3161,11 @@ class _SidebarAccountEngineCapsule extends StatelessWidget {
                   builder: (context, quota, _) {
                     final String engineLabel;
                     if (!cfg.isReady) {
-                      engineLabel = '待配置 AI';
+                      engineLabel =
+                          cfg.routeMode == AiRouteMode.serverManaged &&
+                              settings.hasCloudServerConfig
+                          ? '登录享免费 AI'
+                          : '待配置 AI';
                     } else if (cfg.routeMode == AiRouteMode.serverManaged) {
                       engineLabel = quota != null
                           ? '官方托管 · 剩余 ${quota.remainingQuota}/${quota.dailyQuota}'
@@ -3170,8 +3242,11 @@ class _ModelStatusPill extends StatelessWidget {
         final String label;
         final Color badgeColor;
         if (!cfg.isReady) {
-          label = '待配置 AI';
-          badgeColor = wsColors.exam;
+          final needsLoginOnly =
+              cfg.routeMode == AiRouteMode.serverManaged &&
+              settings.hasCloudServerConfig;
+          label = needsLoginOnly ? '登录享免费 AI' : '待配置 AI';
+          badgeColor = needsLoginOnly ? cs.primary : wsColors.exam;
         } else if (cfg.routeMode == AiRouteMode.serverManaged) {
           label = quotaInfo != null
               ? '官方托管 · 剩余 ${quotaInfo.remainingQuota}/${quotaInfo.dailyQuota}'

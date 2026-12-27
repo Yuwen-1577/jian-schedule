@@ -544,7 +544,9 @@ do $$
 declare
   v_ov jsonb;
   v_user_cnt integer;
+  v_wildcard_cnt integer;
   v_log_cnt integer;
+  v_filtered_log_cnt integer;
 begin
   v_ov := public.admin_dashboard_overview();
   perform pg_temp.assert_true(
@@ -553,8 +555,12 @@ begin
   );
   select count(*) into v_user_cnt from public.admin_list_users('track-a2', 10, 0);
   perform pg_temp.assert_true(v_user_cnt >= 2, 'admin_list_users 应支持邮箱检索');
-  select count(*) into v_log_cnt from public.admin_list_ai_logs(null, null, 20);
+  select count(*) into v_wildcard_cnt from public.admin_list_users('100%', 10, 0);
+  perform pg_temp.assert_true(v_wildcard_cnt = 0, 'admin_list_users 必须转义 % 通配符防止枚举全部用户');
+  select count(*) into v_log_cnt from public.admin_list_ai_logs(null, null, 20, 0, '');
   perform pg_temp.assert_true(v_log_cnt >= 1, 'admin_list_ai_logs 应返回审计记录');
+  select count(*) into v_filtered_log_cnt from public.admin_list_ai_logs(null, null, 20, 0, 'smoke-request-1');
+  perform pg_temp.assert_true(v_filtered_log_cnt >= 1, 'admin_list_ai_logs 应支持按 request_id 关键字检索与分页');
   perform public.admin_refund_stuck_ai_reservations(15);
 end;
 $$;

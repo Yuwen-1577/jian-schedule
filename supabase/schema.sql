@@ -857,6 +857,10 @@ declare
   v_limit integer := least(greatest(coalesce(p_limit, 50), 1), 200);
   v_offset integer := greatest(coalesce(p_offset, 0), 0);
   v_q text := nullif(btrim(coalesce(p_query, '')), '');
+  v_pattern text := case
+    when v_q is null then null
+    else '%' || regexp_replace(v_q, '([%_\\])', '\\\1', 'g') || '%'
+  end;
 begin
   return query
   select
@@ -888,19 +892,23 @@ begin
       coalesce((select count(*) from public.quiz_questions t where t.owner_id = u.id and t.deleted_at is null), 0)
     )::bigint as active_records
   from auth.users u
-  where v_q is null
-     or coalesce(u.email, '') ilike ('%' || v_q || '%')
-     or u.id::text ilike ('%' || v_q || '%')
+  where v_pattern is null
+     or coalesce(u.email, '') ilike v_pattern escape '\'
+     or u.id::text ilike v_pattern escape '\'
   order by u.created_at desc
   limit v_limit
   offset v_offset;
 end;
 $$;
 
+drop function if exists public.admin_list_ai_logs(text, text, integer);
+
 create or replace function public.admin_list_ai_logs(
   p_status text default null,
   p_kind text default null,
-  p_limit integer default 100
+  p_limit integer default 100,
+  p_offset integer default 0,
+  p_query text default ''
 )
 returns table(
   id uuid,
@@ -918,8 +926,14 @@ set search_path = pg_catalog, public, auth
 as $$
 declare
   v_limit integer := least(greatest(coalesce(p_limit, 100), 1), 300);
+  v_offset integer := greatest(coalesce(p_offset, 0), 0);
   v_status text := nullif(btrim(coalesce(p_status, '')), '');
   v_kind text := nullif(btrim(coalesce(p_kind, '')), '');
+  v_q text := nullif(btrim(coalesce(p_query, '')), '');
+  v_pattern text := case
+    when v_q is null then null
+    else '%' || regexp_replace(v_q, '([%_\\])', '\\\1', 'g') || '%'
+  end;
 begin
   return query
   select
@@ -935,8 +949,16 @@ begin
   left join auth.users u on u.id = l.owner_id
   where (v_status is null or l.status = v_status)
     and (v_kind is null or l.kind = v_kind)
+    and (
+      v_pattern is null
+      or coalesce(u.email, '') ilike v_pattern escape '\'
+      or coalesce(l.request_id, '') ilike v_pattern escape '\'
+      or l.owner_id::text ilike v_pattern escape '\'
+      or coalesce(l.model, '') ilike v_pattern escape '\'
+    )
   order by l.created_at desc
-  limit v_limit;
+  limit v_limit
+  offset v_offset;
 end;
 $$;
 
@@ -963,9 +985,9 @@ $$;
 
 revoke all on function public.admin_dashboard_overview() from public, anon, authenticated;
 revoke all on function public.admin_list_users(text, integer, integer) from public, anon, authenticated;
-revoke all on function public.admin_list_ai_logs(text, text, integer) from public, anon, authenticated;
+revoke all on function public.admin_list_ai_logs(text, text, integer, integer, text) from public, anon, authenticated;
 revoke all on function public.admin_refund_stuck_ai_reservations(integer) from public, anon, authenticated;
 grant execute on function public.admin_dashboard_overview() to service_role;
 grant execute on function public.admin_list_users(text, integer, integer) to service_role;
-grant execute on function public.admin_list_ai_logs(text, text, integer) to service_role;
+grant execute on function public.admin_list_ai_logs(text, text, integer, integer, text) to service_role;
 grant execute on function public.admin_refund_stuck_ai_reservations(integer) to service_role;

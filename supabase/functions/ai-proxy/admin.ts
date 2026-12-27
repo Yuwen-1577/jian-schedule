@@ -11,6 +11,9 @@ const ADMIN_COOKIE_NAME = "ss_admin_session";
 const SESSION_TTL_SECONDS = 12 * 3600; // 12 小时
 const RATE_LIMIT_WINDOW_MS = 15 * 60 * 1000;
 const RATE_LIMIT_MAX_FAILURES = 5;
+const GLOBAL_RATE_LIMIT_KEY = "__global__";
+const GLOBAL_RATE_LIMIT_MAX_FAILURES = 60;
+export const MAX_RATE_LIMIT_IPS = 2048;
 const UUID_REGEX =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -190,26 +193,62 @@ function buildCookieHeader(value: string, maxAgeSeconds: number, secure: boolean
   return attrs.join("; ");
 }
 
-function clientIpFromRequest(req: Request): string {
+export function clientIpFromRequest(req: Request): string {
+  // 优先读取受信任反向代理（Caddy `header_up X-Real-IP {remote_host}`）覆盖注入的真实对端 IP，
+  // 杜绝客户端伪造 X-Forwarded-For 最左侧地址绕过防暴力破解并撑爆内存。
+  const realIp = req.headers.get("x-real-ip")?.trim();
+  if (realIp) return realIp.slice(0, 64);
+
   const xff = req.headers.get("x-forwarded-for");
   if (xff) {
-    const first = xff.split(",")[0]?.trim();
-    if (first) return first;
+    const parts = xff.split(",").map((s) => s.trim()).filter(Boolean);
+    if (parts.length > 0) {
+      return parts[parts.length - 1].slice(0, 64);
+    }
   }
-  return req.headers.get("x-real-ip")?.trim() || "unknown";
+  return "unknown";
+}
+
+function sweepRateLimitMap(
+  map: Map<string, number[]>,
+  cutoff: number,
+): void {
+  for (const [k, timestamps] of map.entries()) {
+    const valid = timestamps.filter((ts) => ts > cutoff);
+    if (valid.length > 0) {
+      map.set(k, valid);
+    } else {
+      map.delete(k);
+    }
+  }
+  while (map.size >= MAX_RATE_LIMIT_IPS) {
+    let evicted = false;
+    for (const k of map.keys()) {
+      if (k !== GLOBAL_RATE_LIMIT_KEY) {
+        map.delete(k);
+        evicted = true;
+        break;
+      }
+    }
+    if (!evicted) break;
+  }
 }
 
 function pruneFailures(
   map: Map<string, number[]>,
-  ip: string,
+  key: string,
   nowMs: number,
 ): number[] {
   const cutoff = nowMs - RATE_LIMIT_WINDOW_MS;
-  const recent = (map.get(ip) ?? []).filter((ts) => ts > cutoff);
+  if (map.size >= MAX_RATE_LIMIT_IPS) {
+    sweepRateLimitMap(map, cutoff);
+  }
+  const recent = (map.get(key) ?? []).filter((ts) => ts > cutoff);
   if (recent.length > 0) {
-    map.set(ip, recent);
+    map.delete(key);
+    map.set(key, recent);
   } else {
-    map.delete(ip);
+    map.delete(key);
   }
   return recent;
 }
@@ -304,7 +343,15 @@ export async function handleAdminRequest(
     const ip = clientIpFromRequest(req);
     const now = nowMs();
     const recentFailures = pruneFailures(rateLimitMap, ip, now);
-    if (recentFailures.length >= RATE_LIMIT_MAX_FAILURES) {
+    const globalFailures = pruneFailures(
+      rateLimitMap,
+      GLOBAL_RATE_LIMIT_KEY,
+      now,
+    );
+    if (
+      recentFailures.length >= RATE_LIMIT_MAX_FAILURES ||
+      globalFailures.length >= GLOBAL_RATE_LIMIT_MAX_FAILURES
+    ) {
       return adminJson(
         { error: "尝试次数过多，请 15 分钟后再试" },
         429,
@@ -332,6 +379,8 @@ export async function handleAdminRequest(
     if (!userOk || !passOk) {
       recentFailures.push(now);
       rateLimitMap.set(ip, recentFailures);
+      globalFailures.push(now);
+      rateLimitMap.set(GLOBAL_RATE_LIMIT_KEY, globalFailures);
       return adminJson({ error: "管理员账号或密码错误" }, 401);
     }
 
@@ -443,7 +492,30 @@ export async function handleAdminRequest(
   if (req.method === "GET" && path === "/admin/api/balance") {
     const deepseekKey = (getEnv("DEEPSEEK_API_KEY") ?? "").trim();
     if (!deepseekKey || deepseekKey.startsWith("REPLACE_WITH_")) {
-      return adminJson({ configured: false, balances: [] });
+      return adminJson({ configured: false, supported: false, balances: [] });
+    }
+    const upstreamRaw = (
+      getEnv("DEEPSEEK_API_URL") ?? "https://api.deepseek.com/chat/completions"
+    ).trim();
+    let upstreamOrigin = "";
+    try {
+      upstreamOrigin = new URL(upstreamRaw).origin;
+    } catch {
+      return adminJson({
+        configured: true,
+        supported: false,
+        error: "DEEPSEEK_API_URL 格式无效",
+        balances: [],
+      }, 400);
+    }
+    // 严格同源保护：仅当上游确为 api.deepseek.com 时才发送密钥查询余额，防止切至第三方兼容网关时跨源泄露密钥。
+    if (upstreamOrigin !== "https://api.deepseek.com") {
+      return adminJson({
+        configured: true,
+        supported: false,
+        providerOrigin: upstreamOrigin,
+        balances: [],
+      });
     }
     try {
       const res = await fetchFn("https://api.deepseek.com/user/balance", {
@@ -451,16 +523,25 @@ export async function handleAdminRequest(
         signal: AbortSignal.timeout(10_000),
       });
       if (!res.ok) {
-        return adminJson({ configured: true, error: `上游返回 HTTP ${res.status}` }, 502);
+        return adminJson({
+          configured: true,
+          supported: true,
+          error: `上游返回 HTTP ${res.status}`,
+        }, 502);
       }
       const data = await res.json();
       return adminJson({
         configured: true,
+        supported: true,
         is_available: Boolean(data?.is_available),
         balances: Array.isArray(data?.balance_infos) ? data.balance_infos : [],
       });
     } catch {
-      return adminJson({ configured: true, error: "查询 DeepSeek 余额超时或失败" }, 502);
+      return adminJson({
+        configured: true,
+        supported: true,
+        error: "查询 DeepSeek 余额超时或失败",
+      }, 502);
     }
   }
 
@@ -530,6 +611,7 @@ export async function handleAdminRequest(
   if (req.method === "GET" && path === "/admin/api/ai-logs") {
     const statusParam = (url.searchParams.get("status") ?? "").trim();
     const kindParam = (url.searchParams.get("kind") ?? "").trim();
+    const q = (url.searchParams.get("q") ?? "").trim().slice(0, 120);
     const statusFilter = ["reserved", "succeeded", "refunded"].includes(statusParam)
       ? statusParam
       : null;
@@ -538,11 +620,27 @@ export async function handleAdminRequest(
       Math.max(Number.parseInt(url.searchParams.get("limit") ?? "100", 10) || 100, 1),
       300,
     );
-    const { data, error } = await adminClient.rpc("admin_list_ai_logs", {
+    const offset = Math.max(
+      Number.parseInt(url.searchParams.get("offset") ?? "0", 10) || 0,
+      0,
+    );
+    let { data, error } = await adminClient.rpc("admin_list_ai_logs", {
       p_status: statusFilter,
       p_kind: kindFilter,
       p_limit: limit,
+      p_offset: offset,
+      p_query: q,
     });
+    if (error && offset === 0 && !q) {
+      // 兼容尚未执行 5 参数 RPC 升级的过渡期实例
+      const fallback = await adminClient.rpc("admin_list_ai_logs", {
+        p_status: statusFilter,
+        p_kind: kindFilter,
+        p_limit: limit,
+      });
+      data = fallback.data;
+      error = fallback.error;
+    }
     if (error) {
       return adminJson({ error: "读取 AI 审计日志失败" }, 502);
     }

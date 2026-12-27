@@ -1167,6 +1167,20 @@ class _SubjectSpaceViewState extends State<SubjectSpaceView> {
   ) {
     final cs = Theme.of(context).colorScheme;
     final wsColors = WorkspaceColors.of(context);
+    final ws = context.watch<WorkspaceProvider>();
+    final attempts = ws.attemptsForSubject(subject.id);
+    final now = DateTime.now().toUtc();
+    var dueReviewCount = 0;
+    var masteredCount = 0;
+    for (final q in questions) {
+      final a = attempts[q.id];
+      if (a == null) continue;
+      if (a.isDueForReview(now)) {
+        dueReviewCount++;
+      } else if (a.masteryTier(now) == QuizMasteryTier.mastered) {
+        masteredCount++;
+      }
+    }
     final chapters = questions.map((q) => q.chapter).toSet().toList();
 
     return ListView(
@@ -1179,14 +1193,15 @@ class _SubjectSpaceViewState extends State<SubjectSpaceView> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Row(
+                Wrap(
+                  spacing: Gap.xl,
+                  runSpacing: Gap.md,
                   children: [
                     _MetricBox(
                       label: '总题量',
                       value: '${summary.quizCount}',
                       color: cs.primary,
                     ),
-                    const SizedBox(width: Gap.xl),
                     _MetricBox(
                       label: '待攻克错题',
                       value: '${summary.wrongQuizCount}',
@@ -1194,7 +1209,16 @@ class _SubjectSpaceViewState extends State<SubjectSpaceView> {
                           ? wsColors.urgent
                           : wsColors.done,
                     ),
-                    const SizedBox(width: Gap.xl),
+                    _MetricBox(
+                      label: '到期复习',
+                      value: '$dueReviewCount',
+                      color: dueReviewCount > 0 ? wsColors.exam : wsColors.done,
+                    ),
+                    _MetricBox(
+                      label: '已掌握',
+                      value: '$masteredCount',
+                      color: wsColors.done,
+                    ),
                     _MetricBox(
                       label: '章节数',
                       value: '${chapters.length}',
@@ -1219,7 +1243,11 @@ class _SubjectSpaceViewState extends State<SubjectSpaceView> {
                               ),
                             ),
                       icon: const Icon(Icons.play_arrow_rounded, size: 20),
-                      label: const Text('开始刷题'),
+                      label: Text(
+                        dueReviewCount > 0
+                            ? '智能刷题 (待复习 $dueReviewCount)'
+                            : '开始刷题',
+                      ),
                     ),
                     if (summary.wrongQuizCount > 0)
                       FilledButton.tonalIcon(
@@ -1428,6 +1456,59 @@ class _SubjectSpaceViewState extends State<SubjectSpaceView> {
                             color: cs.primary,
                           ),
                         ),
+                      ),
+                      Builder(
+                        builder: (context) {
+                          final attempt = context
+                              .watch<WorkspaceProvider>()
+                              .attemptsForSubject(subject.id)[q.id];
+                          if (attempt == null) return const SizedBox.shrink();
+                          final tier = attempt.masteryTier();
+                          final (label, fg, bg) = switch (tier) {
+                            QuizMasteryTier.wrong => (
+                              '错 ${attempt.wrongCount} 次',
+                              wsColors.urgent,
+                              wsColors.urgentBg,
+                            ),
+                            QuizMasteryTier.due => (
+                              '待复习',
+                              wsColors.exam,
+                              wsColors.examBg,
+                            ),
+                            QuizMasteryTier.learning => (
+                              '巩固中',
+                              cs.primary,
+                              cs.primary.withValues(alpha: 0.10),
+                            ),
+                            QuizMasteryTier.mastered => (
+                              '已掌握',
+                              wsColors.done,
+                              wsColors.doneBg,
+                            ),
+                          };
+                          return Padding(
+                            padding: const EdgeInsets.only(left: 6),
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 6,
+                                vertical: 2,
+                              ),
+                              decoration: BoxDecoration(
+                                color: bg,
+                                borderRadius: BorderRadius.circular(4),
+                              ),
+                              child: Text(
+                                label,
+                                style: TextStyle(
+                                  fontSize: 10.5,
+                                  fontWeight: FontWeight.w600,
+                                  color: fg,
+                                  fontFeatures: tabularFigureFeatures,
+                                ),
+                              ),
+                            ),
+                          );
+                        },
                       ),
                       const SizedBox(width: 6),
                       Expanded(

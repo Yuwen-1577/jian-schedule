@@ -23,6 +23,7 @@ import '../../services/notification_service.dart';
 import '../../services/schedule_backup_file_service.dart';
 import '../../services/schedule_data_validator.dart';
 import '../../services/server_contracts.dart';
+import '../../services/tabular_schedule_import_helper.dart';
 import '../../services/user_file_save_service.dart';
 import '../../services/wakeup_bin_import_helper.dart';
 import '../../theme/app_theme.dart';
@@ -1804,6 +1805,19 @@ class _DataPane extends StatelessWidget {
                 label: const Text('选择文件'),
               ),
             ),
+            _PrefRow(
+              title: '导入 Excel / CSV 课表（离线）',
+              subtitle: '零额度离线解析教务二维矩阵（含合并单元格）或清单式 .xlsx / .csv 课表',
+              trailing: OutlinedButton.icon(
+                onPressed: () => TabularScheduleImportHelper.importFromFile(
+                  context,
+                  provider,
+                  workspaceProvider: context.tryRead<WorkspaceProvider>(),
+                ),
+                icon: const Icon(Icons.table_view_outlined, size: 15),
+                label: const Text('选择表格'),
+              ),
+            ),
             if (onOpenAiAssistant != null)
               _PrefRow(
                 title: '导入 Excel (.xlsx) / PDF / 课表截图',
@@ -1993,6 +2007,15 @@ class _AiAndSyncPaneState extends State<_AiAndSyncPane> {
     if (mounted) AppToast.show(context, '云端服务地址已保存');
   }
 
+  Future<void> _resetToBuiltInServerConfig() async {
+    final s = context.read<SettingsProvider>();
+    await s.resetToBuiltInCloudServerConfig();
+    if (!mounted) return;
+    _supaUrlCtrl.text = s.supabaseUrl;
+    _supaKeyCtrl.text = s.supabaseAnonKey;
+    AppToast.show(context, '已恢复官方默认云服务地址');
+  }
+
   Future<void> _testAiConnection() async {
     final s = context.read<SettingsProvider>();
     if (s.aiRouteMode == AiRouteMode.customApiKey) {
@@ -2004,8 +2027,22 @@ class _AiAndSyncPaneState extends State<_AiAndSyncPane> {
 
     final cloud = context.tryRead<CloudSyncProvider>();
 
-    final config = s.buildAiGatewayConfig(
+    final initialConfig = s.buildAiGatewayConfig(
       userAccessToken: cloud?.session?.accessToken,
+    );
+    if (!initialConfig.isReady &&
+        initialConfig.routeMode == AiRouteMode.serverManaged &&
+        s.hasCloudServerConfig &&
+        !(cloud?.isLoggedIn ?? false)) {
+      final loggedIn = await AccountAuthDialog.show(
+        context,
+        onOpenServerSettings: () => setState(() => _showServerConfig = true),
+      );
+      if (loggedIn != true || !mounted) return;
+    }
+
+    final config = s.buildAiGatewayConfig(
+      userAccessToken: context.tryRead<CloudSyncProvider>()?.session?.accessToken,
     );
     setState(() => _testingAi = true);
     try {
@@ -2020,7 +2057,11 @@ class _AiAndSyncPaneState extends State<_AiAndSyncPane> {
       );
     } catch (e) {
       if (!mounted) return;
-      AppToast.show(context, '连接测试失败：$e', isError: true);
+      AppToast.show(
+        context,
+        '连接测试失败：${UnifiedAiGateway.sanitizeUserErrorMessage(e)}',
+        isError: true,
+      );
     } finally {
       if (mounted) setState(() => _testingAi = false);
     }
@@ -2252,6 +2293,7 @@ class _AiAndSyncPaneState extends State<_AiAndSyncPane> {
                             hintText: 'eyJhbGciOi...',
                             isDense: true,
                             suffixIcon: IconButton(
+                              tooltip: _obscureSupaKey ? '显示密钥' : '隐藏密钥',
                               icon: Icon(
                                 _obscureSupaKey
                                     ? Icons.visibility_outlined
@@ -2265,12 +2307,22 @@ class _AiAndSyncPaneState extends State<_AiAndSyncPane> {
                           ),
                         ),
                         const SizedBox(height: 12),
-                        Align(
-                          alignment: Alignment.centerRight,
-                          child: FilledButton.tonal(
-                            onPressed: _saveServerConfig,
-                            child: const Text('保存服务地址'),
-                          ),
+                        Wrap(
+                          alignment: WrapAlignment.end,
+                          spacing: 8,
+                          runSpacing: 6,
+                          children: [
+                            if (settings.hasBuiltInCloudServerConfig &&
+                                !settings.isUsingBuiltInCloudServerConfig)
+                              OutlinedButton(
+                                onPressed: _resetToBuiltInServerConfig,
+                                child: const Text('恢复官方默认'),
+                              ),
+                            FilledButton.tonal(
+                              onPressed: _saveServerConfig,
+                              child: const Text('保存服务地址'),
+                            ),
+                          ],
                         ),
                       ],
                     ),
@@ -2409,6 +2461,7 @@ class _AiAndSyncPaneState extends State<_AiAndSyncPane> {
                     hintText: 'sk-...',
                     isDense: true,
                     suffixIcon: IconButton(
+                      tooltip: _obscureKey ? '显示密钥' : '隐藏密钥',
                       icon: Icon(
                         _obscureKey
                             ? Icons.visibility_outlined
@@ -2553,7 +2606,7 @@ class _AboutPane extends StatelessWidget {
               trailing: FutureBuilder<PackageInfo>(
                 future: PackageInfo.fromPlatform(),
                 builder: (context, snapshot) => Text(
-                  'v${snapshot.data?.version ?? '3.1.0'}',
+                  'v${snapshot.data?.version ?? '3.3.0'}',
                   style: TextStyle(
                     fontSize: 13,
                     fontWeight: FontWeight.w600,

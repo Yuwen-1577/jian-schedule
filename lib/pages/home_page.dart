@@ -1101,14 +1101,24 @@ class _MobileShellBodyState extends State<_MobileShellBody> {
       cloud = null;
     }
 
-    final hasIssue =
+    final hasErrorIssue =
         cloud != null &&
         cloud.isServerConfigured &&
         (cloud.isSessionExpired || cloud.status == CloudSyncStatus.error);
+    final hasConflictIssue =
+        !hasErrorIssue &&
+        cloud != null &&
+        cloud.isServerConfigured &&
+        cloud.hasConflicts;
+    final hasIssue = hasErrorIssue || hasConflictIssue;
     final isExpired = cloud?.isSessionExpired ?? false;
     final issueKey = !hasIssue
         ? null
-        : (isExpired ? 'expired' : 'error:${cloud.lastError ?? ''}');
+        : isExpired
+        ? 'expired'
+        : hasErrorIssue
+        ? 'error:${cloud.lastError ?? ''}'
+        : 'conflicts:${cloud.conflictCount}';
     if (!hasIssue) {
       _dismissedIssueKey = null;
     }
@@ -1117,6 +1127,7 @@ class _MobileShellBodyState extends State<_MobileShellBody> {
 
     final cs = Theme.of(context).colorScheme;
     final ws = WorkspaceColors.of(context);
+    final bannerAccent = hasConflictIssue ? ws.exam : ws.urgent;
 
     return Column(
       children: [
@@ -1127,13 +1138,13 @@ class _MobileShellBodyState extends State<_MobileShellBody> {
             child: Semantics(
               liveRegion: true,
               child: Material(
-                color: ws.urgent.withValues(alpha: 0.12),
+                color: bannerAccent.withValues(alpha: 0.12),
                 child: Container(
                   padding: const EdgeInsets.fromLTRB(12, 4, 4, 4),
                   decoration: BoxDecoration(
                     border: Border(
                       bottom: BorderSide(
-                        color: ws.urgent.withValues(alpha: 0.3),
+                        color: bannerAccent.withValues(alpha: 0.3),
                         width: 0.75,
                       ),
                     ),
@@ -1141,16 +1152,22 @@ class _MobileShellBodyState extends State<_MobileShellBody> {
                   child: Row(
                     children: [
                       Icon(
-                        isExpired
+                        hasConflictIssue
+                            ? Icons.compare_arrows_rounded
+                            : isExpired
                             ? Icons.lock_clock_outlined
                             : Icons.cloud_off_outlined,
                         size: 16,
-                        color: ws.urgent,
+                        color: bannerAccent,
                       ),
                       const SizedBox(width: 8),
                       Expanded(
                         child: Text(
-                          isExpired ? '云端登录已过期' : '云同步异常',
+                          hasConflictIssue
+                              ? '发现 ${cloud.conflictCount} 条多端同步冲突'
+                              : isExpired
+                              ? '云端登录已过期'
+                              : '云同步异常',
                           style: TextStyle(
                             fontSize: 12.5,
                             fontWeight: FontWeight.w600,
@@ -1164,6 +1181,10 @@ class _MobileShellBodyState extends State<_MobileShellBody> {
                         onPressed: _retrying
                             ? null
                             : () async {
+                                if (hasConflictIssue) {
+                                  await SyncConflictsDialog.show(context);
+                                  return;
+                                }
                                 if (isExpired) {
                                   widget.onRelogin();
                                   return;
@@ -1191,12 +1212,14 @@ class _MobileShellBodyState extends State<_MobileShellBody> {
                                 }
                               },
                         style: TextButton.styleFrom(
-                          foregroundColor: ws.urgent,
+                          foregroundColor: bannerAccent,
                           visualDensity: VisualDensity.compact,
                           padding: const EdgeInsets.symmetric(horizontal: 10),
                         ),
                         child: Text(
-                          isExpired
+                          hasConflictIssue
+                              ? '查看处理'
+                              : isExpired
                               ? '重新登录'
                               : (_retrying ? '重试中…' : '重试'),
                           style: const TextStyle(

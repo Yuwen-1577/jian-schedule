@@ -525,7 +525,10 @@ class _SubjectSummaryCardState extends State<_SubjectSummaryCard> {
                           if (desktop)
                             AnimatedOpacity(
                               opacity: _hovered ? 1.0 : 0.0,
-                              duration: const Duration(milliseconds: 120),
+                              duration: AppMotion.duration(
+                                context,
+                                const Duration(milliseconds: 120),
+                              ),
                               child: IgnorePointer(
                                 ignoring: !_hovered,
                                 child: SizedBox(

@@ -89,6 +89,7 @@ class WorkspaceProvider extends ChangeNotifier {
   final Map<String, List<CourseNote>> _notesCache = {};
   final Map<String, List<QuizQuestion>> _quizCache = {};
   final Map<String, List<QuizQuestion>> _wrongQuizCache = {};
+  final Map<String, Map<String, QuizAttempt>> _attemptsCache = {};
 
   String get semesterId => _semesterId;
   bool get loading => _loading;
@@ -142,6 +143,27 @@ class WorkspaceProvider extends ChangeNotifier {
     (wrongOnly ? _wrongQuizCache[subjectId] : _quizCache[subjectId]) ??
         const [],
   );
+
+  Map<String, QuizAttempt> attemptsForSubject(String subjectId) =>
+      Map.unmodifiable(_attemptsCache[subjectId] ?? const {});
+
+  /// 计算指定课程当前「待复习（含错题 + 间隔重复到期）」的题目数量。
+  int dueReviewCountForSubject(String subjectId, [DateTime? clock]) {
+    final questions = _quizCache[subjectId];
+    if (questions == null || questions.isEmpty) {
+      return (_wrongQuizCache[subjectId] ?? const []).length;
+    }
+    final attempts = _attemptsCache[subjectId] ?? const {};
+    final now = (clock ?? DateTime.now()).toUtc();
+    var count = 0;
+    for (final q in questions) {
+      final a = attempts[q.id];
+      if (a != null && a.isDueForReview(now)) {
+        count++;
+      }
+    }
+    return count;
+  }
 
   List<TaskEvent> tasksForSubject(String subjectId) => _tasks
       .where((t) => t.subjectId == subjectId)
@@ -225,6 +247,7 @@ class WorkspaceProvider extends ChangeNotifier {
         List<CourseNote> notes,
         List<QuizQuestion> quizzes,
         List<QuizQuestion> wrongQuizzes,
+        Map<String, QuizAttempt> attempts,
       })? preloadedDetail;
 
       if (preloadSubjectId != null) {
@@ -273,6 +296,7 @@ class WorkspaceProvider extends ChangeNotifier {
       _notesCache.clear();
       _quizCache.clear();
       _wrongQuizCache.clear();
+      _attemptsCache.clear();
       for (final note in semesterNotes) {
         (_notesCache[note.subjectId] ??= <CourseNote>[]).add(note);
       }
@@ -284,6 +308,7 @@ class WorkspaceProvider extends ChangeNotifier {
         _notesCache[preloadSubjectId] = preloadedDetail.notes;
         _quizCache[preloadSubjectId] = preloadedDetail.quizzes;
         _wrongQuizCache[preloadSubjectId] = preloadedDetail.wrongQuizzes;
+        _attemptsCache[preloadSubjectId] = preloadedDetail.attempts;
       }
 
       // 统一协调当前学期的 DDL / 考试本地提醒（覆盖手动增删改完成、切学期、云合并与导入，修复 P1-12）
@@ -362,6 +387,7 @@ class WorkspaceProvider extends ChangeNotifier {
       List<CourseNote> notes,
       List<QuizQuestion> quizzes,
       List<QuizQuestion> wrongQuizzes,
+      Map<String, QuizAttempt> attempts,
     })
   >
   _fetchSubjectDetailData(String subjectId) async {
@@ -372,11 +398,13 @@ class WorkspaceProvider extends ChangeNotifier {
       subjectId,
       wrongOnly: true,
     );
+    final attempts = await _db.getQuizAttemptsBySubject(subjectId);
     return (
       slots: slots,
       notes: notes,
       quizzes: quizzes,
       wrongQuizzes: wrongQuizzes,
+      attempts: attempts,
     );
   }
 
@@ -401,6 +429,7 @@ class WorkspaceProvider extends ChangeNotifier {
       if ((_quizGenerationBySubject[subjectId] ?? 0) == quizGen) {
         _quizCache[subjectId] = data.quizzes;
         _wrongQuizCache[subjectId] = data.wrongQuizzes;
+        _attemptsCache[subjectId] = data.attempts;
       }
       _loadError = null;
       if (notify) _safeNotify();
@@ -500,18 +529,21 @@ class WorkspaceProvider extends ChangeNotifier {
     try {
       final List<QuizQuestion>? allQuestions;
       final List<QuizQuestion> wrongQuestions;
+      final Map<String, QuizAttempt> attempts;
       if (needAllQuestions) {
         allQuestions = await _db.getQuizQuestionsBySubject(subjectId);
         wrongQuestions = await _db.getQuizQuestionsBySubject(
           subjectId,
           wrongOnly: true,
         );
+        attempts = await _db.getQuizAttemptsBySubject(subjectId);
       } else {
         allQuestions = null;
         wrongQuestions = await _db.getQuizQuestionsBySubject(
           subjectId,
           wrongOnly: true,
         );
+        attempts = await _db.getQuizAttemptsBySubject(subjectId);
       }
 
       if (_disposed ||
@@ -544,6 +576,7 @@ class WorkspaceProvider extends ChangeNotifier {
         }
       }
       _wrongQuizCache[subjectId] = wrongQuestions;
+      _attemptsCache[subjectId] = attempts;
 
       final currentIdx = _subjects.indexWhere((s) => s.subject.id == subjectId);
       if (currentIdx != -1) {

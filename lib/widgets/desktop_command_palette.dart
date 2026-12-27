@@ -17,6 +17,7 @@ import '../providers/workspace_provider.dart';
 import '../services/ics_export_service.dart';
 import '../services/ics_import_helper.dart';
 import '../services/ocr_import_helper.dart';
+import '../services/tabular_schedule_import_helper.dart';
 import '../services/wakeup_bin_import_helper.dart';
 import '../theme/app_theme.dart';
 import '../utils/constants.dart';
@@ -336,6 +337,21 @@ class _DesktopCommandPaletteState extends State<DesktopCommandPalette> {
         onRun: () {
           nav.pop();
           IcsImportHelper.importFromIcs(
+            rootContext,
+            schedule,
+            workspaceProvider: workspace,
+          );
+        },
+      ),
+      _PaletteAction(
+        group: '快捷操作',
+        title: '导入 Excel / CSV 课表（离线）',
+        subtitle: '零额度离线解析教务二维矩阵或清单式 .xlsx / .csv 课表文件',
+        icon: Icons.table_view_outlined,
+        keywords: 'excel xlsx csv tsv table import 离线 表格 教务 导入 课表',
+        onRun: () {
+          nav.pop();
+          TabularScheduleImportHelper.importFromFile(
             rootContext,
             schedule,
             workspaceProvider: workspace,

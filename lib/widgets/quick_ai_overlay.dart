@@ -9,6 +9,7 @@ import '../models/ai/ai_action_plan.dart';
 import '../models/ai/ai_chat_models.dart';
 import '../models/ai/ai_context_snapshot.dart';
 import '../models/workspace/workspace_models.dart';
+import '../pages/workspace/account_auth_dialog.dart';
 import '../providers/ai_chat_provider.dart';
 import '../providers/cloud_sync_provider.dart';
 import '../providers/schedule_provider.dart';
@@ -56,6 +57,7 @@ class QuickAiCommandOverlay extends StatefulWidget {
 class _QuickAiCommandOverlayState extends State<QuickAiCommandOverlay> {
   final TextEditingController _inputCtrl = TextEditingController();
   final FocusNode _inputFocus = FocusNode();
+  FocusNode? _previousFocus;
 
   bool _committing = false;
   bool _undoing = false;
@@ -65,6 +67,12 @@ class _QuickAiCommandOverlayState extends State<QuickAiCommandOverlay> {
   @override
   void initState() {
     super.initState();
+    final primary = FocusManager.instance.primaryFocus;
+    if (primary != null &&
+        primary is! FocusScopeNode &&
+        primary.enclosingScope != null) {
+      _previousFocus = primary;
+    }
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) _inputFocus.requestFocus();
     });
@@ -74,6 +82,22 @@ class _QuickAiCommandOverlayState extends State<QuickAiCommandOverlay> {
   void dispose() {
     _inputCtrl.dispose();
     _inputFocus.dispose();
+    final prev = _previousFocus;
+    _previousFocus = null;
+    if (prev != null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        final ctx = prev.context;
+        final scope = prev.enclosingScope;
+        if (prev.canRequestFocus &&
+            ctx != null &&
+            ctx.mounted &&
+            scope != null &&
+            scope.context != null &&
+            scope.context!.mounted) {
+          prev.requestFocus();
+        }
+      });
+    }
     super.dispose();
   }
 
@@ -424,11 +448,15 @@ class _QuickAiCommandOverlayState extends State<QuickAiCommandOverlay> {
     AiActionPlan plan, {
     int maxItems = 3,
   }) {
-    final items = <({String text, bool hasWarning})>[];
+    final warningItems = <({String text, bool hasWarning})>[];
+    final normalItems = <({String text, bool hasWarning})>[];
 
     void addItem(String text, {bool hasWarning = false}) {
-      if (items.length < maxItems) {
-        items.add((text: text, hasWarning: hasWarning));
+      final entry = (text: text, hasWarning: hasWarning);
+      if (hasWarning) {
+        warningItems.add(entry);
+      } else {
+        normalItems.add(entry);
       }
     }
 
@@ -441,32 +469,35 @@ class _QuickAiCommandOverlayState extends State<QuickAiCommandOverlay> {
       addItem(
         '[$tag] ${slot.subjectName} · $dayLabel 第${slot.startPeriod}-${slot.endPeriod}节'
         '${slot.room.isNotEmpty ? ' · ${slot.room}' : ''}'
-        '${warn != null ? '（需核对）' : ''}',
+        '${warn != null ? '（$warn）' : ''}',
         hasWarning: warn != null,
       );
     }
     for (final task in plan.taskEvents) {
       final kindTag = task.event.kind == TaskEventKind.exam ? '考试' : 'DDL';
       final dueStr = DateFormat('MM-dd HH:mm').format(task.event.dueAt);
-      final warn = task.validationWarning != null || task.isPossibleDuplicate;
+      final warnLabel = task.validationWarning ??
+          (task.isPossibleDuplicate ? '疑似重复' : null);
       final prefix = (task.subjectName?.trim().isNotEmpty ?? false)
           ? '${task.subjectName} · '
           : '';
       addItem(
         '[$kindTag] $prefix${task.event.title}（$dueStr）'
-        '${warn ? '（需核对）' : ''}',
-        hasWarning: warn,
+        '${warnLabel != null ? '（$warnLabel）' : ''}',
+        hasWarning: warnLabel != null,
       );
     }
     for (final note in plan.courseNotes) {
       addItem(
-        '[速记] ${note.subjectName} · ${note.note.title}',
+        '[速记] ${note.subjectName} · ${note.note.title}'
+        '${note.validationWarning != null ? '（${note.validationWarning}）' : ''}',
         hasWarning: note.validationWarning != null,
       );
     }
     for (final quiz in plan.quizQuestions) {
       addItem(
-        '[题目] ${quiz.subjectName} · ${quiz.question.stem}',
+        '[题目] ${quiz.subjectName} · ${quiz.question.stem}'
+        '${quiz.validationWarning != null ? '（${quiz.validationWarning}）' : ''}',
         hasWarning: quiz.validationWarning != null,
       );
     }
@@ -476,7 +507,8 @@ class _QuickAiCommandOverlayState extends State<QuickAiCommandOverlay> {
         hasWarning: subj.validationWarning != null,
       );
     }
-    return items;
+    // 优先展示含冲突/校验警告/疑似重复的条目，避免隐藏冲突被直接提交
+    return [...warningItems, ...normalItems].take(maxItems).toList();
   }
 
   @override
@@ -1117,6 +1149,21 @@ class _QuickAiCommandOverlayState extends State<QuickAiCommandOverlay> {
               ] else if (!committed &&
                   !undone &&
                   !ambiguous &&
+                  plan.scheduleSlots.any(
+                    (s) => s.selected && s.conflictWarning != null,
+                  )) ...[
+                const SizedBox(height: 6),
+                Text(
+                  '提示：包含与现有课表重叠的排课，请先核对冲突或前往完整 AI 调整节次后再写入。',
+                  style: AppTypography.uiStyle(
+                    fontSize: 11.5,
+                    color: wsColors.exam,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ] else if (!committed &&
+                  !undone &&
+                  !ambiguous &&
                   plan.selectedCount == 0) ...[
                 const SizedBox(height: 6),
                 Text(
@@ -1218,6 +1265,18 @@ class _QuickAiCommandOverlayState extends State<QuickAiCommandOverlay> {
       msg,
       statusCode: statusCode,
     );
+    final settings = context.read<SettingsProvider>();
+    CloudSyncProvider? cloud;
+    try {
+      cloud = context.read<CloudSyncProvider>();
+    } on ProviderNotFoundException {
+      cloud = null;
+    }
+    final canQuickLogin =
+        isConfigErr &&
+        settings.aiRouteMode == AiRouteMode.serverManaged &&
+        settings.hasCloudServerConfig &&
+        !(cloud?.isLoggedIn ?? false);
     final canRetry =
         !isStreaming &&
         ((_lastAssistantMessage?.hasError ?? false) ||
@@ -1241,13 +1300,34 @@ class _QuickAiCommandOverlayState extends State<QuickAiCommandOverlay> {
               msg,
               style: AppTypography.uiStyle(fontSize: 12, color: cs.error),
             ),
-            if (canRetry ||
+            if (canQuickLogin ||
+                canRetry ||
                 (isConfigErr && widget.onOpenAiSettings != null)) ...[
               const SizedBox(height: 6),
               Wrap(
                 spacing: 8,
                 runSpacing: 6,
                 children: [
+                  if (canQuickLogin)
+                    FilledButton.tonalIcon(
+                      onPressed: () async {
+                        final chat = context.read<AiChatProvider>();
+                        final ok = await AccountAuthDialog.show(
+                          context,
+                          onOpenServerSettings: widget.onOpenAiSettings == null
+                              ? null
+                              : () {
+                                  widget.onClose();
+                                  widget.onOpenAiSettings!();
+                                },
+                        );
+                        if (ok == true && mounted) {
+                          chat.clearError();
+                        }
+                      },
+                      icon: const Icon(Icons.login_rounded, size: 14),
+                      label: const Text('立即登录 / 注册'),
+                    ),
                   if (canRetry)
                     OutlinedButton.icon(
                       onPressed: _retryLast,

@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
 import '../pages/settings_page.dart';
+import '../pages/workspace/account_auth_dialog.dart';
 import '../providers/cloud_sync_provider.dart';
 import '../providers/schedule_provider.dart';
 import '../providers/settings_provider.dart';
@@ -10,6 +11,7 @@ import '../widgets/ai_consent_dialog.dart';
 import '../widgets/app_toast.dart';
 import 'ai_gateway_service.dart';
 import 'ocr_import_service.dart';
+import 'server_contracts.dart';
 
 class OcrImportHelper {
   static Future<void> importFromOcr(
@@ -28,42 +30,95 @@ class OcrImportHelper {
         cloud = null;
       }
 
-      final gatewayConfig = settings.buildAiGatewayConfig(
+      var gatewayConfig = settings.buildAiGatewayConfig(
         userAccessToken: cloud?.session?.accessToken,
       );
       if (!gatewayConfig.isReady) {
-        final isServerManaged = settings.aiRouteMode.name == 'serverManaged';
-        final goConfig = await showDialog<bool>(
-          context: context,
-          builder: (ctx) => AlertDialog(
-            title: const Text('尚未配置 AI 识图引擎'),
-            content: Text(
-              isServerManaged
-                  ? '当前为官方托管模式，需先配置云端地址并登录账号；你也可以在设置中切换为「自备 API Key」直连 DeepSeek / OpenAI 视觉模型。'
-                  : '使用 AI 识图导入课表前，请先在设置中填写支持视觉识别的 API Key 与模型名称。',
+        final isServerManaged =
+            settings.aiRouteMode == AiRouteMode.serverManaged;
+        final canQuickLogin =
+            isServerManaged &&
+            settings.hasCloudServerConfig &&
+            !(cloud?.isLoggedIn ?? false);
+
+        if (canQuickLogin) {
+          final action = await showDialog<String>(
+            context: context,
+            builder: (ctx) => AlertDialog(
+              title: const Text('登录后启用免费 AI 识图'),
+              content: const Text(
+                '当前已就绪官方云端识图服务，登录后即可使用每日免费多模态额度（支持截图自动识别课程）；也可切换为「自备 API Key」。',
+              ),
+              actions: [
+                TextButton(
+                  onPressed: () => Navigator.pop(ctx, 'cancel'),
+                  child: const Text('稍后再说'),
+                ),
+                TextButton(
+                  onPressed: () => Navigator.pop(ctx, 'settings'),
+                  child: const Text('切换自备 Key'),
+                ),
+                FilledButton(
+                  onPressed: () => Navigator.pop(ctx, 'login'),
+                  child: const Text('立即登录 / 注册'),
+                ),
+              ],
             ),
-            actions: [
-              TextButton(
-                onPressed: () => Navigator.pop(ctx, false),
-                child: const Text('稍后再说'),
-              ),
-              FilledButton(
-                onPressed: () => Navigator.pop(ctx, true),
-                child: const Text('前往配置 AI'),
-              ),
-            ],
-          ),
-        );
-        if (goConfig == true && context.mounted) {
-          if (onOpenAiSettings != null) {
-            onOpenAiSettings();
-          } else {
-            await Navigator.of(context).push(
-              MaterialPageRoute(builder: (_) => const SettingsPage()),
-            );
+          );
+          if (!context.mounted) return;
+          if (action == 'settings') {
+            if (onOpenAiSettings != null) {
+              onOpenAiSettings();
+            } else {
+              await Navigator.of(context).push(
+                MaterialPageRoute(builder: (_) => const SettingsPage()),
+              );
+            }
+            return;
           }
+          if (action != 'login') return;
+          final loggedIn = await AccountAuthDialog.show(
+            context,
+            onOpenServerSettings: onOpenAiSettings,
+          );
+          if (loggedIn != true || !context.mounted) return;
+          gatewayConfig = settings.buildAiGatewayConfig(
+            userAccessToken: cloud?.session?.accessToken,
+          );
+          if (!gatewayConfig.isReady) return;
+        } else {
+          final goConfig = await showDialog<bool>(
+            context: context,
+            builder: (ctx) => AlertDialog(
+              title: const Text('尚未配置 AI 识图引擎'),
+              content: Text(
+                isServerManaged
+                    ? '当前为官方托管模式，需先配置云端地址并登录账号；你也可以在设置中切换为「自备 API Key」直连 DeepSeek / OpenAI 视觉模型。'
+                    : '使用 AI 识图导入课表前，请先在设置中填写支持视觉识别的 API Key 与模型名称。',
+              ),
+              actions: [
+                TextButton(
+                  onPressed: () => Navigator.pop(ctx, false),
+                  child: const Text('稍后再说'),
+                ),
+                FilledButton(
+                  onPressed: () => Navigator.pop(ctx, true),
+                  child: const Text('前往配置 AI'),
+                ),
+              ],
+            ),
+          );
+          if (goConfig == true && context.mounted) {
+            if (onOpenAiSettings != null) {
+              onOpenAiSettings();
+            } else {
+              await Navigator.of(context).push(
+                MaterialPageRoute(builder: (_) => const SettingsPage()),
+              );
+            }
+          }
+          return;
         }
-        return;
       }
 
       final result = await FilePicker.platform.pickFiles(type: FileType.image);

@@ -12,6 +12,7 @@ import '../../services/ics_export_service.dart';
 import '../../services/ics_import_helper.dart';
 import '../../services/schedule_backup_file_service.dart';
 import '../../services/schedule_data_validator.dart';
+import '../../services/tabular_schedule_import_helper.dart';
 import '../../services/user_file_save_service.dart';
 import '../../services/wakeup_bin_import_helper.dart';
 import '../../theme/app_theme.dart';
@@ -393,6 +394,20 @@ class DataSection extends StatelessWidget {
               ),
               const Divider(height: 1),
               ListTile(
+                leading: const Icon(Icons.table_view_outlined),
+                title: const Text('导入 Excel / CSV 课表（离线）'),
+                subtitle: const Text(
+                  '零额度离线解析教务二维矩阵或清单式 .xlsx / .csv 课表文件',
+                ),
+                trailing: const Icon(Icons.chevron_right),
+                onTap: () => TabularScheduleImportHelper.importFromFile(
+                  context,
+                  provider,
+                  workspaceProvider: context.tryRead<WorkspaceProvider>(),
+                ),
+              ),
+              const Divider(height: 1),
+              ListTile(
                 leading: const Icon(Icons.file_download_outlined),
                 title: const Text('导入数据'),
                 subtitle: const Text('从 JSON 备份恢复（覆盖前自动保存本地安全恢复点）'),
@@ -429,7 +444,11 @@ class DataSection extends StatelessWidget {
                     '请帮我解析我上传的课表文件（.xlsx / .pdf / 截图），提取全部排课并生成确认草案。',
                   );
                   Navigator.of(context).push(
-                    MaterialPageRoute(builder: (_) => const AiChatPage()),
+                    MaterialPageRoute(
+                      builder: (aiCtx) => AiChatPage(
+                        onOpenAiSettings: () => Navigator.of(aiCtx).pop(),
+                      ),
+                    ),
                   );
                 },
               ),

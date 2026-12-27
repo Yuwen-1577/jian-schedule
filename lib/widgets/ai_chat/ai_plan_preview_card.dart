@@ -1,11 +1,14 @@
 import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
+import 'package:provider/provider.dart';
 import 'package:uuid/uuid.dart';
 
 import '../../models/ai/ai_action_plan.dart';
 import '../../models/ai/ai_chat_models.dart';
 import '../../models/time_slot.dart';
 import '../../models/workspace/workspace_models.dart';
+import '../../providers/schedule_provider.dart';
+import '../../services/ai_target_resolver.dart';
 import '../../theme/app_theme.dart';
 import '../../utils/constants.dart';
 import 'ai_markdown_body.dart';
@@ -289,15 +292,27 @@ class _AiPlanPreviewCardState extends State<AiPlanPreviewCard> {
             ),
             FilledButton(
               onPressed: () {
+                ScheduleProvider? sched;
+                try {
+                  sched = context.read<ScheduleProvider>();
+                } on ProviderNotFoundException {
+                  sched = null;
+                }
+                final maxPeriods =
+                    (sched != null && sched.timeSlots.isNotEmpty)
+                    ? sched.timeSlots.length
+                    : 16;
                 final start = int.tryParse(startCtrl.text.trim());
                 final duration = int.tryParse(durationCtrl.text.trim());
                 final weeks = _parseWeeksExpression(weeksCtrl.text);
-                if (start == null || start < 1 || start > 16) {
-                  setDialogState(() => errorText = '请填写有效的开始节次（1–16）');
+                if (start == null || start < 1 || start > maxPeriods) {
+                  setDialogState(() => errorText = '请填写有效的开始节次（1–$maxPeriods）');
                   return;
                 }
-                if (duration == null || duration < 1 || start + duration - 1 > 16) {
-                  setDialogState(() => errorText = '请填写有效的持续节数');
+                if (duration == null ||
+                    duration < 1 ||
+                    start + duration - 1 > maxPeriods) {
+                  setDialogState(() => errorText = '请填写有效的持续节数（不超过第 $maxPeriods 节）');
                   return;
                 }
                 if (weeks.isEmpty) {
@@ -334,7 +349,415 @@ class _AiPlanPreviewCardState extends State<AiPlanPreviewCard> {
     slot.room = parsedRoom;
     slot.activeWeeks = parsedWeeks;
     slot.validationWarning = null;
+    slot.conflictWarning = null;
     slot.selected = true;
+    _notifyChanged();
+  }
+
+  static DateTime _clampPickerDate(DateTime dt) {
+    final minDate = DateTime(2020, 1, 1);
+    final maxDate = DateTime(2035, 12, 31);
+    if (dt.isBefore(minDate)) return DateTime.now();
+    if (dt.isAfter(maxDate)) return DateTime.now();
+    return dt;
+  }
+
+  Future<void> _editTaskDialog(StagedTaskEventOp op) async {
+    final task = op.event;
+    final titleCtrl = TextEditingController(text: task.title);
+    final locationCtrl = TextEditingController(text: task.location);
+    var selectedKind = task.kind;
+    var selectedDue = _clampPickerDate(task.dueAt);
+    String? errorText;
+
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) => AlertDialog(
+          title: const Text('编辑待办 / 考试'),
+          content: SizedBox(
+            width: 360,
+            child: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  SegmentedButton<TaskEventKind>(
+                    showSelectedIcon: false,
+                    segments: const [
+                      ButtonSegment(value: TaskEventKind.ddl, label: Text('DDL 作业')),
+                      ButtonSegment(value: TaskEventKind.exam, label: Text('考试')),
+                    ],
+                    selected: {selectedKind},
+                    onSelectionChanged: (v) =>
+                        setDialogState(() => selectedKind = v.first),
+                  ),
+                  const SizedBox(height: 10),
+                  TextField(
+                    controller: titleCtrl,
+                    decoration: const InputDecoration(
+                      labelText: '标题',
+                      isDense: true,
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: OutlinedButton.icon(
+                          onPressed: () async {
+                            final picked = await showDatePicker(
+                              context: ctx,
+                              initialDate: _clampPickerDate(selectedDue),
+                              firstDate: DateTime(2020),
+                              lastDate: DateTime(2035),
+                            );
+                            if (picked != null) {
+                              setDialogState(() {
+                                selectedDue = DateTime(
+                                  picked.year,
+                                  picked.month,
+                                  picked.day,
+                                  selectedDue.hour,
+                                  selectedDue.minute,
+                                );
+                              });
+                            }
+                          },
+                          icon: const Icon(Icons.calendar_today_outlined, size: 15),
+                          label: Text(DateFormat('yyyy-MM-dd').format(selectedDue)),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      OutlinedButton.icon(
+                        onPressed: () async {
+                          final picked = await showTimePicker(
+                            context: ctx,
+                            initialTime: TimeOfDay.fromDateTime(selectedDue),
+                          );
+                          if (picked != null) {
+                            setDialogState(() {
+                              selectedDue = DateTime(
+                                selectedDue.year,
+                                selectedDue.month,
+                                selectedDue.day,
+                                picked.hour,
+                                picked.minute,
+                              );
+                            });
+                          }
+                        },
+                        icon: const Icon(Icons.access_time, size: 15),
+                        label: Text(DateFormat('HH:mm').format(selectedDue)),
+                      ),
+                    ],
+                  ),
+                  if (selectedKind == TaskEventKind.exam) ...[
+                    const SizedBox(height: 10),
+                    TextField(
+                      controller: locationCtrl,
+                      decoration: const InputDecoration(
+                        labelText: '考场 / 地点（选填）',
+                        isDense: true,
+                      ),
+                    ),
+                  ],
+                  if (errorText != null) ...[
+                    const SizedBox(height: 8),
+                    Text(
+                      errorText!,
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: Theme.of(ctx).colorScheme.error,
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(ctx).pop(false),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              onPressed: () {
+                if (titleCtrl.text.trim().isEmpty) {
+                  setDialogState(() => errorText = '请填写任务或考试标题');
+                  return;
+                }
+                Navigator.of(ctx).pop(true);
+              },
+              child: const Text('保存修正'),
+            ),
+          ],
+        ),
+      ),
+    );
+
+    final nextTitle = titleCtrl.text.trim();
+    final nextLocation = selectedKind == TaskEventKind.exam
+        ? locationCtrl.text.trim()
+        : '';
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      titleCtrl.dispose();
+      locationCtrl.dispose();
+    });
+
+    if (confirmed != true || !mounted || nextTitle.isEmpty) return;
+    op.event = task.copyWith(
+      kind: selectedKind,
+      title: nextTitle,
+      dueAt: selectedDue,
+      location: nextLocation,
+    );
+    op.validationWarning = null;
+    op.selected = true;
+    _notifyChanged();
+  }
+
+  Future<void> _editNoteDialog(StagedCourseNoteOp op) async {
+    final note = op.note;
+    final titleCtrl = TextEditingController(text: note.title);
+    final mdCtrl = TextEditingController(text: note.markdown);
+    String? errorText;
+
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) => AlertDialog(
+          title: const Text('编辑课程速记'),
+          content: SizedBox(
+            width: 420,
+            child: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  TextField(
+                    controller: titleCtrl,
+                    decoration: const InputDecoration(
+                      labelText: '速记标题',
+                      isDense: true,
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  TextField(
+                    controller: mdCtrl,
+                    minLines: 4,
+                    maxLines: 10,
+                    decoration: const InputDecoration(
+                      labelText: 'Markdown 正文',
+                      alignLabelWithHint: true,
+                    ),
+                  ),
+                  if (errorText != null) ...[
+                    const SizedBox(height: 8),
+                    Text(
+                      errorText!,
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: Theme.of(ctx).colorScheme.error,
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(ctx).pop(false),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              onPressed: () {
+                if (titleCtrl.text.trim().isEmpty) {
+                  setDialogState(() => errorText = '速记标题不能为空');
+                  return;
+                }
+                if (mdCtrl.text.trim().isEmpty) {
+                  setDialogState(() => errorText = '速记正文不能为空');
+                  return;
+                }
+                Navigator.of(ctx).pop(true);
+              },
+              child: const Text('保存修正'),
+            ),
+          ],
+        ),
+      ),
+    );
+
+    final nextTitle = titleCtrl.text.trim();
+    final nextMd = mdCtrl.text.trim();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      titleCtrl.dispose();
+      mdCtrl.dispose();
+    });
+
+    if (confirmed != true || !mounted || nextTitle.isEmpty || nextMd.isEmpty) {
+      return;
+    }
+    op.note = note.copyWith(title: nextTitle, markdown: nextMd);
+    op.validationWarning = null;
+    op.selected = true;
+    _notifyChanged();
+  }
+
+  Future<void> _editQuizDialog(StagedQuizQuestionOp op) async {
+    final q = op.question;
+    final stemCtrl = TextEditingController(text: q.stem);
+    final chapterCtrl = TextEditingController(text: q.chapter);
+    final answerCtrl = TextEditingController(text: q.answer);
+    final explanationCtrl = TextEditingController(text: q.explanation);
+    final optionCtrls = <String, TextEditingController>{
+      for (final e in q.options.entries) e.key: TextEditingController(text: e.value),
+    };
+    if ((q.kind == QuizQuestionKind.single || q.kind == QuizQuestionKind.multi) &&
+        optionCtrls.isEmpty) {
+      for (final k in const ['A', 'B', 'C', 'D']) {
+        optionCtrls[k] = TextEditingController();
+      }
+    }
+    String? errorText;
+
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) => AlertDialog(
+          title: const Text('编辑待入库题目'),
+          content: SizedBox(
+            width: 420,
+            child: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  TextField(
+                    controller: chapterCtrl,
+                    decoration: const InputDecoration(
+                      labelText: '章节（选填）',
+                      isDense: true,
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  TextField(
+                    controller: stemCtrl,
+                    minLines: 2,
+                    maxLines: 5,
+                    decoration: const InputDecoration(
+                      labelText: '题干',
+                      alignLabelWithHint: true,
+                    ),
+                  ),
+                  if (q.kind == QuizQuestionKind.single ||
+                      q.kind == QuizQuestionKind.multi) ...[
+                    const SizedBox(height: 10),
+                    for (final entry in optionCtrls.entries) ...[
+                      TextField(
+                        controller: entry.value,
+                        decoration: InputDecoration(
+                          labelText: '选项 ${entry.key}',
+                          isDense: true,
+                        ),
+                      ),
+                      const SizedBox(height: 6),
+                    ],
+                  ],
+                  const SizedBox(height: 8),
+                  TextField(
+                    controller: answerCtrl,
+                    decoration: InputDecoration(
+                      labelText: q.kind == QuizQuestionKind.judge
+                          ? '答案（填 T 或 F）'
+                          : q.kind == QuizQuestionKind.flashcard
+                          ? '参考答案'
+                          : '标准答案（如 A 或 AB）',
+                      isDense: true,
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  TextField(
+                    controller: explanationCtrl,
+                    minLines: 2,
+                    maxLines: 4,
+                    decoration: const InputDecoration(
+                      labelText: '解析（选填）',
+                      alignLabelWithHint: true,
+                    ),
+                  ),
+                  if (errorText != null) ...[
+                    const SizedBox(height: 8),
+                    Text(
+                      errorText!,
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: Theme.of(ctx).colorScheme.error,
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(ctx).pop(false),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              onPressed: () {
+                final nextOpts = <String, String>{};
+                if (q.kind == QuizQuestionKind.judge) {
+                  nextOpts.addAll(const {'T': '正确', 'F': '错误'});
+                } else if (q.kind == QuizQuestionKind.single ||
+                    q.kind == QuizQuestionKind.multi) {
+                  for (final e in optionCtrls.entries) {
+                    final v = e.value.text.trim();
+                    if (v.isNotEmpty) nextOpts[e.key] = v;
+                  }
+                }
+                final candidate = q.copyWith(
+                  chapter: chapterCtrl.text.trim().isEmpty
+                      ? '未分章'
+                      : chapterCtrl.text.trim(),
+                  stem: stemCtrl.text.trim(),
+                  options: nextOpts,
+                  answer: q.kind == QuizQuestionKind.flashcard
+                      ? answerCtrl.text.trim()
+                      : answerCtrl.text.trim().toUpperCase(),
+                  explanation: explanationCtrl.text.trim(),
+                );
+                final issue = AiTargetResolver.validateQuizQuestion(candidate);
+                if (issue != null) {
+                  setDialogState(() => errorText = issue);
+                  return;
+                }
+                op.question = candidate;
+                Navigator.of(ctx).pop(true);
+              },
+              child: const Text('保存修正'),
+            ),
+          ],
+        ),
+      ),
+    );
+
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      stemCtrl.dispose();
+      chapterCtrl.dispose();
+      answerCtrl.dispose();
+      explanationCtrl.dispose();
+      for (final c in optionCtrls.values) {
+        c.dispose();
+      }
+    });
+
+    if (confirmed != true || !mounted) return;
+    op.validationWarning = null;
+    op.selected = true;
     _notifyChanged();
   }
 
@@ -1033,7 +1456,14 @@ class _AiPlanPreviewCardState extends State<AiPlanPreviewCard> {
                   ),
                 ),
               ),
-              if (!_isLocked)
+              if (!_isLocked) ...[
+                IconButton(
+                  tooltip: '编辑待办 / 考试',
+                  visualDensity: VisualDensity.compact,
+                  iconSize: 16,
+                  icon: const Icon(Icons.edit_outlined),
+                  onPressed: () => _editTaskDialog(op),
+                ),
                 IconButton(
                   tooltip: '调整截止日期',
                   visualDensity: VisualDensity.compact,
@@ -1042,7 +1472,7 @@ class _AiPlanPreviewCardState extends State<AiPlanPreviewCard> {
                   onPressed: () async {
                     final picked = await showDatePicker(
                       context: context,
-                      initialDate: task.dueAt,
+                      initialDate: _clampPickerDate(task.dueAt),
                       firstDate: DateTime(2020),
                       lastDate: DateTime(2035),
                     );
@@ -1068,6 +1498,7 @@ class _AiPlanPreviewCardState extends State<AiPlanPreviewCard> {
                     }
                   },
                 ),
+              ],
             ],
           ),
           const SizedBox(height: 2),
@@ -1145,7 +1576,14 @@ class _AiPlanPreviewCardState extends State<AiPlanPreviewCard> {
                   ],
                 ),
               ),
-              if (!_isLocked)
+              if (!_isLocked) ...[
+                IconButton(
+                  tooltip: '编辑速记内容',
+                  visualDensity: VisualDensity.compact,
+                  iconSize: 16,
+                  icon: const Icon(Icons.edit_outlined),
+                  onPressed: () => _editNoteDialog(op),
+                ),
                 IconButton(
                   tooltip: note.isPinned ? '取消置顶' : '设为置顶',
                   visualDensity: VisualDensity.compact,
@@ -1159,6 +1597,7 @@ class _AiPlanPreviewCardState extends State<AiPlanPreviewCard> {
                     _notifyChanged();
                   },
                 ),
+              ],
               IconButton(
                 tooltip: expanded ? '收起正文' : '展开正文预览',
                 visualDensity: VisualDensity.compact,
@@ -1229,16 +1668,34 @@ class _AiPlanPreviewCardState extends State<AiPlanPreviewCard> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Wrap(
-            spacing: 6,
-            runSpacing: 4,
-            crossAxisAlignment: WrapCrossAlignment.center,
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              _PlanTag(label: kindLabel, color: cs.primary),
-              _PlanTag(label: q.chapter, color: cs.onSurfaceVariant),
-              _PlanTag(label: op.subjectName, color: cs.onSurfaceVariant),
-              if (op.validationWarning != null)
-                _PlanTag(label: '需修正：${op.validationWarning}', color: cs.error),
+              Expanded(
+                child: Wrap(
+                  spacing: 6,
+                  runSpacing: 4,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    _PlanTag(label: kindLabel, color: cs.primary),
+                    _PlanTag(label: q.chapter, color: cs.onSurfaceVariant),
+                    _PlanTag(label: op.subjectName, color: cs.onSurfaceVariant),
+                    if (op.validationWarning != null)
+                      _PlanTag(
+                        label: '需修正：${op.validationWarning}',
+                        color: cs.error,
+                      ),
+                  ],
+                ),
+              ),
+              if (!_isLocked)
+                IconButton(
+                  tooltip: '编辑题目',
+                  visualDensity: VisualDensity.compact,
+                  iconSize: 16,
+                  icon: const Icon(Icons.edit_outlined),
+                  onPressed: () => _editQuizDialog(op),
+                ),
             ],
           ),
           const SizedBox(height: 5),

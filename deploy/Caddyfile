@@ -10,6 +10,7 @@
 		Strict-Transport-Security "max-age=31536000; includeSubDomains"
 		X-Content-Type-Options "nosniff"
 		X-Frame-Options "DENY"
+		Permissions-Policy "camera=(), microphone=(), geolocation=(), payment=(), usb=()"
 		-Server
 	}
 
@@ -17,6 +18,16 @@
 	handle /health {
 		header Content-Type "application/json; charset=utf-8"
 		respond `{"ok":true,"service":"simple-schedule-gateway"}` 200
+	}
+
+	# 品牌矢量站点图标（/favicon.svg 与 /favicon.ico 统一零 404 响应）
+	@favicon path /favicon.svg /favicon.ico
+	handle @favicon {
+		root * /srv/public
+		rewrite * /favicon.svg
+		header Content-Type "image/svg+xml; charset=utf-8"
+		header Cache-Control "public, max-age=86400"
+		file_server
 	}
 
 	# GoTrue 账号认证（/auth/v1/*）
@@ -33,6 +44,7 @@
 	handle /functions/v1/ai-proxy* {
 		reverse_proxy ai-proxy:8000 {
 			flush_interval -1
+			header_up X-Real-IP {remote_host}
 		}
 	}
 
@@ -41,7 +53,7 @@
 	handle @landing {
 		root * /srv/public
 		rewrite * /index.html
-		header Content-Security-Policy "default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self' https://api.github.com; frame-ancestors 'none'"
+		header Content-Security-Policy "default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self' https://api.github.com; base-uri 'self'; form-action 'self'; object-src 'none'; frame-ancestors 'none'"
 		header Referrer-Policy "strict-origin-when-cross-origin"
 		header Cache-Control "public, max-age=300"
 		file_server
@@ -49,7 +61,9 @@
 
 	# 私有运维后台 API（默认 Fail-Closed；需强口令登录后签发 HttpOnly Cookie）
 	handle /admin/api/* {
-		reverse_proxy ai-proxy:8000
+		reverse_proxy ai-proxy:8000 {
+			header_up X-Real-IP {remote_host}
+		}
 	}
 
 	# 私有运维后台页面（静态壳不含任何数据，全部数据经 /admin/api/* 鉴权获取）
@@ -57,7 +71,7 @@
 	handle @admin {
 		root * /srv/public
 		rewrite * /admin.html
-		header Content-Security-Policy "default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'"
+		header Content-Security-Policy "default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; base-uri 'self'; form-action 'self'; object-src 'none'; frame-ancestors 'none'"
 		header Referrer-Policy "no-referrer"
 		header X-Robots-Tag "noindex, nofollow"
 		header Cache-Control "no-store"
@@ -65,11 +79,13 @@
 	}
 
 	# 密码重置静态落地页（承接 GoTrue /auth/v1/recover 邮件回调）
-	handle /reset-password {
+	@reset path /reset-password /reset-password/
+	handle @reset {
 		root * /srv/public
 		rewrite * /reset-password.html
-		header Content-Security-Policy "default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'"
+		header Content-Security-Policy "default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; base-uri 'self'; form-action 'self'; object-src 'none'; frame-ancestors 'none'"
 		header Referrer-Policy "no-referrer"
+		header X-Robots-Tag "noindex, nofollow"
 		header Cache-Control "no-store"
 		file_server
 	}

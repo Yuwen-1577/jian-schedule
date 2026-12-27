@@ -7,18 +7,23 @@ import 'package:provider/provider.dart';
 import '../../models/course.dart';
 import '../../models/time_slot.dart';
 import '../../models/workspace/workspace_models.dart';
+import '../../providers/cloud_sync_provider.dart';
 import '../../providers/schedule_provider.dart';
+import '../../providers/settings_provider.dart';
 import '../../providers/workspace_provider.dart';
 import '../../theme/app_theme.dart';
 import '../../theme/responsive.dart';
 import '../../utils/constants.dart';
+import '../../utils/provider_extensions.dart';
 import '../../utils/time_utils.dart';
 import '../../widgets/app_toast.dart';
 import '../../widgets/desktop_command_palette.dart';
 import '../../widgets/desktop_window_bar.dart';
 import '../../widgets/motion_widgets.dart';
+import '../../widgets/sync_conflicts_dialog.dart';
 import '../course_detail_sheet.dart';
 import '../settings_page.dart';
+import 'account_auth_dialog.dart';
 import 'note_editor_page.dart';
 import 'quiz_session_page.dart';
 import 'subject_space_view.dart';
@@ -970,6 +975,13 @@ class _TodayWorkspacePageState extends State<TodayWorkspacePage>
                   today: today,
                   onSelect: schedule.setSelectedDate,
                 ),
+                const SizedBox(height: Gap.md),
+                _MobileCloudSyncStrip(
+                  onDataMerged: () {
+                    schedule.loadData();
+                    ws.refresh();
+                  },
+                ),
                 const SizedBox(height: Gap.lg),
                 _DayScheduleList(
                   courses: dayCourses,
@@ -996,8 +1008,233 @@ class _TodayWorkspacePageState extends State<TodayWorkspacePage>
                   onDelete: (t) => deleteTaskEventWithUndo(context, ws, t),
                   onCreate: () => _createTask(context),
                 ),
+                if (ws.subjects.any((s) => s.wrongQuizCount > 0)) ...[
+                  const SizedBox(height: Gap.xl),
+                  _MobileWrongQuizFocusCard(
+                    subjects: ws.subjects
+                        .where((s) => s.wrongQuizCount > 0)
+                        .toList(),
+                    onReviewSubject: (summary) async {
+                      await Navigator.of(context).push(
+                        MaterialPageRoute(
+                          builder: (_) => QuizSessionPage(
+                            subjectId: summary.subject.id,
+                            subjectName: summary.subject.name,
+                            wrongOnly: true,
+                          ),
+                        ),
+                      );
+                    },
+                  ),
+                ],
               ],
             ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _MobileCloudSyncStrip extends StatefulWidget {
+  const _MobileCloudSyncStrip({required this.onDataMerged});
+
+  final VoidCallback onDataMerged;
+
+  @override
+  State<_MobileCloudSyncStrip> createState() => _MobileCloudSyncStripState();
+}
+
+class _MobileCloudSyncStripState extends State<_MobileCloudSyncStrip> {
+  bool _syncing = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final cloud = context.tryWatch<CloudSyncProvider>();
+    final settings = context.tryWatch<SettingsProvider>();
+    if (cloud == null) return const SizedBox.shrink();
+    if (!cloud.isServerConfigured && !(settings?.hasCloudServerConfig ?? false)) {
+      return const SizedBox.shrink();
+    }
+
+    final cs = Theme.of(context).colorScheme;
+    final ws = WorkspaceColors.of(context);
+    final isLoggedIn = cloud.isLoggedIn;
+    final isBusy = _syncing || cloud.status == CloudSyncStatus.syncing;
+
+    final Color dotColor;
+    final String label;
+    final String actionLabel;
+
+    if (!isLoggedIn) {
+      dotColor = cs.primary;
+      label = '本地离线模式 · 登录开启双端云同步与免费 AI';
+      actionLabel = '登录';
+    } else if (cloud.isSessionExpired) {
+      dotColor = ws.urgent;
+      label = '云端登录已过期，请重新登录';
+      actionLabel = '重登';
+    } else if (cloud.hasConflicts) {
+      dotColor = ws.exam;
+      label = '发现 ${cloud.conflictCount} 条同步冲突待查看';
+      actionLabel = '处理';
+    } else if (cloud.status == CloudSyncStatus.error) {
+      dotColor = ws.urgent;
+      label = '云同步异常，点击立即重试';
+      actionLabel = '重试';
+    } else if (isBusy) {
+      dotColor = cs.primary;
+      label = '正在双向同步课表与学习数据…';
+      actionLabel = '同步中';
+    } else if (cloud.pendingDirtyCount > 0) {
+      dotColor = ws.exam;
+      label = '有 ${cloud.pendingDirtyCount} 项本地变更待同步';
+      actionLabel = '同步';
+    } else {
+      dotColor = ws.done;
+      final timeLabel = cloud.lastSyncedAt == null
+          ? '已连接云同步'
+          : '已同步 · ${DateFormat('HH:mm').format(cloud.lastSyncedAt!)}';
+      label = timeLabel;
+      actionLabel = '同步';
+    }
+
+    Future<void> handleAction() async {
+      if (!isLoggedIn || cloud.isSessionExpired) {
+        await AccountAuthDialog.show(context);
+        return;
+      }
+      if (cloud.hasConflicts) {
+        await SyncConflictsDialog.show(context);
+        return;
+      }
+      if (isBusy) return;
+      setState(() => _syncing = true);
+      try {
+        final summary = await cloud.syncNow(onDataMerged: widget.onDataMerged);
+        if (context.mounted) {
+          AppToast.show(
+            context,
+            '云同步完成（上传 ${summary.pushedCount} 条，拉取 ${summary.pulledCount} 条）',
+          );
+        }
+      } catch (e) {
+        if (context.mounted) {
+          AppToast.show(context, '同步失败：$e', isError: true);
+        }
+      } finally {
+        if (mounted) setState(() => _syncing = false);
+      }
+    }
+
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+      decoration: BoxDecoration(
+        color: ws.cardBg,
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: ws.subtleBorder, width: 0.75),
+      ),
+      child: Row(
+        children: [
+          Container(
+            width: 8,
+            height: 8,
+            decoration: BoxDecoration(color: dotColor, shape: BoxShape.circle),
+          ),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              label,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant),
+            ),
+          ),
+          const SizedBox(width: 6),
+          TextButton(
+            onPressed: isBusy ? null : handleAction,
+            style: TextButton.styleFrom(
+              visualDensity: VisualDensity.compact,
+              padding: const EdgeInsets.symmetric(horizontal: 10),
+              minimumSize: const Size(44, 34),
+            ),
+            child: Text(
+              actionLabel,
+              style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _MobileWrongQuizFocusCard extends StatelessWidget {
+  const _MobileWrongQuizFocusCard({
+    required this.subjects,
+    required this.onReviewSubject,
+  });
+
+  final List<SubjectSummary> subjects;
+  final Future<void> Function(SubjectSummary summary) onReviewSubject;
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    final ws = WorkspaceColors.of(context);
+    final totalWrong = subjects.fold<int>(0, (sum, s) => sum + s.wrongQuizCount);
+    final top = subjects.reduce(
+      (a, b) => a.wrongQuizCount >= b.wrongQuizCount ? a : b,
+    );
+
+    return Container(
+      padding: const EdgeInsets.all(Gap.md),
+      decoration: BoxDecoration(
+        color: ws.cardBg,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: ws.subtleBorder, width: 0.75),
+      ),
+      child: Row(
+        children: [
+          Container(
+            width: 36,
+            height: 36,
+            decoration: BoxDecoration(
+              color: ws.urgentBg,
+              borderRadius: BorderRadius.circular(9),
+            ),
+            child: Icon(Icons.replay_rounded, size: 18, color: ws.urgent),
+          ),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  '待复刷错题 · 共 $totalWrong 道',
+                  style: const TextStyle(
+                    fontSize: 13.5,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+                const SizedBox(height: 2),
+                Text(
+                  '「${top.subject.name}」有 ${top.wrongQuizCount} 道错题可立即巩固',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(width: 8),
+          FilledButton.tonal(
+            onPressed: () => onReviewSubject(top),
+            style: FilledButton.styleFrom(
+              visualDensity: VisualDensity.compact,
+              padding: const EdgeInsets.symmetric(horizontal: 12),
+            ),
+            child: const Text('去复刷', style: TextStyle(fontSize: 12.5)),
           ),
         ],
       ),

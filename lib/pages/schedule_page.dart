@@ -11,6 +11,7 @@ import '../providers/workspace_provider.dart';
 import '../services/ics_export_service.dart';
 import '../services/ics_import_helper.dart';
 import '../services/ocr_import_helper.dart';
+import '../services/tabular_schedule_import_helper.dart';
 import '../services/wakeup_bin_import_helper.dart';
 import '../theme/app_theme.dart';
 import '../theme/responsive.dart';
@@ -647,6 +648,10 @@ class _SchedulePageState extends State<SchedulePage> {
                         child: Text('导入系统日历 (.ics)'),
                       ),
                       const PopupMenuItem(
+                        value: 'import_tabular',
+                        child: Text('导入 Excel / CSV 课表'),
+                      ),
+                      const PopupMenuItem(
                         value: 'import_wakeup_bin',
                         child: Text('导入 WakeUp (.bin)'),
                       ),
@@ -861,6 +866,14 @@ class _SchedulePageState extends State<SchedulePage> {
                   contentPadding: EdgeInsets.zero,
                   leading: Icon(Icons.event_note_outlined),
                   title: Text('导入系统日历 (.ics)'),
+                ),
+              ),
+              const PopupMenuItem(
+                value: 'import_tabular',
+                child: ListTile(
+                  contentPadding: EdgeInsets.zero,
+                  leading: Icon(Icons.table_view_outlined),
+                  title: Text('导入 Excel / CSV 课表'),
                 ),
               ),
               const PopupMenuItem(
@@ -1226,6 +1239,12 @@ class _SchedulePageState extends State<SchedulePage> {
           provider,
           workspaceProvider: context.tryRead<WorkspaceProvider>(),
         );
+      case 'import_tabular':
+        await TabularScheduleImportHelper.importFromFile(
+          context,
+          provider,
+          workspaceProvider: context.tryRead<WorkspaceProvider>(),
+        );
       case 'import_wakeup_bin':
         await WakeupBinImportHelper.importFromWakeupBin(context, provider);
       case 'import_ocr':
@@ -1291,6 +1310,13 @@ class _SchedulePageState extends State<SchedulePage> {
           workspaceProvider: context.tryRead<WorkspaceProvider>(),
         );
         return;
+      case 'import_tabular':
+        await TabularScheduleImportHelper.importFromFile(
+          context,
+          provider,
+          workspaceProvider: context.tryRead<WorkspaceProvider>(),
+        );
+        return;
       case 'import_wakeup_bin':
         await WakeupBinImportHelper.importFromWakeupBin(context, provider);
         return;
@@ -1338,7 +1364,10 @@ class _SchedulePageState extends State<SchedulePage> {
       } else {
         _pageController.animateToPage(
           targetWeek - 1,
-          duration: const Duration(milliseconds: 220),
+          duration: AppMotion.duration(
+            context,
+            const Duration(milliseconds: 220),
+          ),
           curve: Curves.easeOutCubic,
         );
       }
@@ -1358,7 +1387,10 @@ class _SchedulePageState extends State<SchedulePage> {
     } else {
       _weekScrollController.animateTo(
         target,
-        duration: const Duration(milliseconds: 180),
+        duration: AppMotion.duration(
+          context,
+          const Duration(milliseconds: 180),
+        ),
         curve: Curves.easeOutCubic,
       );
     }
