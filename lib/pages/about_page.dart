@@ -4,14 +4,18 @@ import 'package:package_info_plus/package_info_plus.dart';
 class AboutPage extends StatelessWidget {
   const AboutPage({super.key});
 
+  // UI-16：复用单例 PackageInfo Future，避免每次 build() 重复走平台通道查询
+  static final Future<PackageInfo> _packageInfoFuture =
+      PackageInfo.fromPlatform();
+
   @override
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(title: const Text('关于')),
       body: FutureBuilder<PackageInfo>(
-        future: PackageInfo.fromPlatform(),
+        future: _packageInfoFuture,
         builder: (context, snapshot) {
-          final version = snapshot.data?.version ?? '...';
+          final version = snapshot.data?.version ?? '3.4.0';
           final buildNumber = snapshot.data?.buildNumber ?? '';
 
           return ListView(

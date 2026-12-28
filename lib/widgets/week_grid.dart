@@ -922,13 +922,13 @@ class _GridBodyState extends State<_GridBody> {
                         activeWeeks: List.from(course.activeWeeks),
                       );
 
-                      final dayCourses = widget.provider
-                          .getCoursesForDay(widget.week, d)
-                          .where((c) => c.id != course.id)
-                          .toList();
-                      final hasConflict = dayCourses.any(
-                        (c) => overlaps(c, newCourse),
-                      );
+                      // UI-10：遍历拖拽课程的全部 activeWeeks 检测冲突，而非仅校验当前浏览周
+                      final movedWeeks = newCourse.activeWeeks.toSet();
+                      final hasConflict = widget.provider.courses.any((c) {
+                        if (c.id == course.id || c.day != d) return false;
+                        if (!overlaps(c, newCourse)) return false;
+                        return c.activeWeeks.any(movedWeeks.contains);
+                      });
 
                       if (hasConflict) {
                         final allow = await showDialog<bool>(
@@ -1319,13 +1319,16 @@ class _GridBodyState extends State<_GridBody> {
       final groups = _groupPlacements(placements);
 
       for (final group in groups) {
+        final groupIds = group.map((p) => p.course.id).toList()..sort();
         widgets.add(
           Positioned(
+            key: ValueKey('stack_d${d}_${groupIds.join("_")}'),
             left: (d - 1) * colWidth + 2.0,
             top: 0,
             bottom: 0,
             width: slotWidth,
             child: _StackedCourseGroup(
+              key: ValueKey('stack_group_d${d}_${groupIds.join("_")}'),
               group: group,
               colWidth: colWidth,
               periodHeight: widget.periodHeight,
@@ -1385,6 +1388,7 @@ class _StackedCourseGroup extends StatefulWidget {
   onSecondaryTapCourse;
 
   const _StackedCourseGroup({
+    super.key,
     required this.group,
     required this.colWidth,
     required this.periodHeight,
@@ -1483,7 +1487,12 @@ class _StackedCourseGroupState extends State<_StackedCourseGroup> {
         ],
       ),
     );
-    if (pickedIdx == null || !mounted) return;
+    if (pickedIdx == null ||
+        !mounted ||
+        pickedIdx < 0 ||
+        pickedIdx >= widget.group.length) {
+      return;
+    }
     setState(() => _topIndex = pickedIdx);
     final chosen = widget.group[pickedIdx].course;
     if (widget.onSelectCourse != null) {

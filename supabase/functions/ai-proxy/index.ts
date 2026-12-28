@@ -2,7 +2,7 @@
 // 客户端契约保持兼容；服务端负责 JWT 鉴权、原子配额、输入/上游资源限制和脱敏错误。
 
 import { createClient } from "@supabase/supabase-js";
-import { handleAdminRequest } from "./admin.ts";
+import { clientIpFromRequest, handleAdminRequest } from "./admin.ts";
 
 const corsHeaders: Record<string, string> = {
   "Access-Control-Allow-Origin": "*",
@@ -21,11 +21,18 @@ export const MAX_AGENT_MESSAGES = 80;
 export const MAX_AGENT_SYSTEM_CHARS = 16000;
 export const MAX_AGENT_TEXT_CHARS = 160000;
 export const MAX_AGENT_TOOLS = 16;
+export const MAX_AGENT_TOOLS_CHARS = 32_000;
+export const MIN_AGENT_MAX_TOKENS = 64;
 export const MAX_AGENT_MAX_TOKENS = 16384;
 export const MAX_IMAGES = 3;
 export const MAX_IMAGE_BASE64_BYTES = 8 * 1024 * 1024;
 export const UPSTREAM_TIMEOUT_MS = 55_000;
 export const UPSTREAM_STREAM_TIMEOUT_MS = 120_000;
+export const AI_IP_BURST_WINDOW_MS = 60_000;
+export const AI_IP_BURST_MAX_REQUESTS = 30;
+export const AI_IP_BURST_MAX_KEYS = 2048;
+
+const aiIpBurstMap = new Map<string, number[]>();
 
 const INLINE_IMAGE_DATA_URL_REGEX =
   /^data:(image\/(?:jpeg|png|webp|gif));base64,([A-Za-z0-9+/=]+)$/i;
@@ -123,7 +130,11 @@ export interface UpstreamConfig {
 }
 
 export class ProxyError extends Error {
-  constructor(message: string, public readonly status = 400) {
+  constructor(
+    message: string,
+    public readonly status = 400,
+    public readonly consumeQuota = false,
+  ) {
     super(message);
     this.name = "ProxyError";
   }
@@ -303,10 +314,13 @@ function validateOptionalResponseFormat(
 function validateOptionalMaxTokens(raw: unknown): number | undefined {
   if (raw === undefined || raw === null) return undefined;
   if (
-    typeof raw !== "number" || !Number.isInteger(raw) || raw < 1 ||
+    typeof raw !== "number" || !Number.isInteger(raw) ||
+    raw < MIN_AGENT_MAX_TOKENS ||
     raw > MAX_AGENT_MAX_TOKENS
   ) {
-    throw new ProxyError(`maxTokens 必须是 1..${MAX_AGENT_MAX_TOKENS} 的整数`);
+    throw new ProxyError(
+      `maxTokens 必须是 ${MIN_AGENT_MAX_TOKENS}..${MAX_AGENT_MAX_TOKENS} 的整数`,
+    );
   }
   return raw;
 }
@@ -595,6 +609,16 @@ export function validateProxyRequestBody(
       }
     }
 
+  if (tools && tools.length > 0) {
+      const toolsChars = JSON.stringify(tools).length;
+      if (toolsChars > MAX_AGENT_TOOLS_CHARS) {
+        throw new ProxyError(
+          `tools 定义总长度过长（最多 ${MAX_AGENT_TOOLS_CHARS} 字符）`,
+        );
+      }
+      totalTextChars += toolsChars;
+    }
+
     if (totalTextChars > MAX_AGENT_TEXT_CHARS) {
       throw new ProxyError(
         `对话文本总长度过长（最多 ${MAX_AGENT_TEXT_CHARS} 字符）`,
@@ -679,17 +703,16 @@ export function resolveUpstreamConfig(
   hasImage: boolean,
   env: Record<string, string | undefined>,
 ): UpstreamConfig {
-  const textUrl = parseHttpsUrl(
-    env.DEEPSEEK_API_URL ?? "https://api.deepseek.com/chat/completions",
-    "文本上游地址",
-  );
-  const textKey = env.DEEPSEEK_API_KEY ?? "";
-  const visionUrlRaw = env.DEEPSEEK_VISION_API_URL;
-  const visionKey = env.DEEPSEEK_VISION_API_KEY ?? "";
+  const rawTextUrl = (env.DEEPSEEK_API_URL ?? "").trim() ||
+    "https://api.deepseek.com/chat/completions";
+  const textUrl = parseHttpsUrl(rawTextUrl, "文本上游地址");
+  const textKey = (env.DEEPSEEK_API_KEY ?? "").trim();
+  const visionUrlRaw = (env.DEEPSEEK_VISION_API_URL ?? "").trim();
+  const visionKey = (env.DEEPSEEK_VISION_API_KEY ?? "").trim();
 
   let url = textUrl;
   let key = textKey;
-  let model = env.DEEPSEEK_MODEL ?? "deepseek-flash";
+  let model = (env.DEEPSEEK_MODEL ?? "").trim() || "deepseek-flash";
 
   if (hasImage && visionUrlRaw) {
     const visionUrl = parseHttpsUrl(visionUrlRaw, "视觉上游地址");
@@ -701,7 +724,8 @@ export function resolveUpstreamConfig(
     }
     url = visionUrl;
     key = visionKey || textKey;
-    model = env.DEEPSEEK_VISION_MODEL ?? model;
+    const visionModel = (env.DEEPSEEK_VISION_MODEL ?? "").trim();
+    model = visionModel || model;
   }
 
   if (!key) {
@@ -820,9 +844,11 @@ export function extractOpenAiResponse(value: unknown): ExtractedOpenAiResponse {
 
   if (!content && toolCalls.length === 0) {
     if (finishReason === "length" || reasoningContent.length > 0) {
+      // 上游模型已实际消耗思考 Token，按 BE-01 计入本次配额以防恶意传低 maxTokens 零成本刷干上游余额。
       throw new ProxyError(
-        "模型思考过程超出单次输出上限，未生成最终回答（本次未扣减免费额度，请精简问题或拆分步骤后重试）",
+        "模型思考过程超出单次输出上限，未生成最终回答，请精简问题或拆分步骤后重试",
         502,
+        true,
       );
     }
     throw new ProxyError("上游模型返回了空内容", 502);
@@ -956,6 +982,11 @@ export interface AdminClient {
   ): PromiseLike<{ data?: unknown; error: unknown }>;
 }
 
+export interface AuthUserResult {
+  id: string;
+  emailConfirmed?: boolean;
+}
+
 export interface HandleRequestDeps {
   getEnv?: (key: string) => string | undefined;
   envObject?: () => Record<string, string | undefined>;
@@ -963,12 +994,44 @@ export interface HandleRequestDeps {
     authHeader: string,
     supabaseUrl: string,
     supabaseAnonKey: string,
-  ) => Promise<{ id: string } | null>;
+  ) => Promise<AuthUserResult | null>;
   createAdminClient?: (
     supabaseUrl: string,
     serviceRoleKey: string,
   ) => AdminClient;
   fetchFn?: typeof fetch;
+  aiBurstMap?: Map<string, number[]>;
+  nowMs?: () => number;
+}
+
+function checkAndRecordAiIpBurst(
+  map: Map<string, number[]>,
+  ip: string,
+  nowMs: number,
+): boolean {
+  if (!ip || ip === "unknown") return true;
+  const cutoff = nowMs - AI_IP_BURST_WINDOW_MS;
+  if (map.size >= AI_IP_BURST_MAX_KEYS) {
+    for (const [k, list] of map.entries()) {
+      const recent = list.filter((t) => t > cutoff);
+      if (recent.length > 0) map.set(k, recent);
+      else map.delete(k);
+    }
+    while (map.size >= AI_IP_BURST_MAX_KEYS) {
+      const oldest = map.keys().next().value;
+      if (!oldest) break;
+      map.delete(oldest);
+    }
+  }
+  const recent = (map.get(ip) ?? []).filter((t) => t > cutoff);
+  if (recent.length >= AI_IP_BURST_MAX_REQUESTS) {
+    map.set(ip, recent);
+    return false;
+  }
+  recent.push(nowMs);
+  map.delete(ip);
+  map.set(ip, recent);
+  return true;
 }
 
 export function firstQuotaRow(data: unknown): QuotaReservation | null {
@@ -1132,11 +1195,11 @@ export function pipeUpstreamSseStream(options: {
 
   const resolveSettlement = (): "succeeded" | "refunded" => {
     if (totalBytes <= 0 || !hasDataFrame) return "refunded";
-    if (sawErrorPayload && !hasAnswerOrToolDelta) return "refunded";
-    const reasoningExhaustedOnly = sawChoiceEntry &&
-      !hasAnswerOrToolDelta &&
-      (hasReasoningDelta || lastFinishReason === "length");
-    if (reasoningExhaustedOnly) return "refunded";
+    // BE-01：一旦上游已产出任何正文、工具调用或思考推理 Token，均视为已产生上游计费消耗，
+    // 禁止因客户端提前断开或思考超长而免费退还配额。
+    if (hasAnswerOrToolDelta || hasReasoningDelta) return "succeeded";
+    if (sawErrorPayload) return "refunded";
+    if (sawChoiceEntry && lastFinishReason === "length") return "succeeded";
     return "succeeded";
   };
 
@@ -1236,7 +1299,7 @@ export async function handleRequestWithDeps(
       header: string,
       sbUrl: string,
       sbAnonKey: string,
-    ): Promise<{ id: string } | null> => {
+    ): Promise<AuthUserResult | null> => {
       const userClient = createClient(sbUrl, sbAnonKey, {
         global: { headers: { Authorization: header } },
         auth: { persistSession: false },
@@ -1246,7 +1309,10 @@ export async function handleRequestWithDeps(
         error: authError,
       } = await userClient.auth.getUser();
       if (authError || !user) return null;
-      return { id: user.id };
+      return {
+        id: user.id,
+        emailConfirmed: Boolean(user.email_confirmed_at),
+      };
     });
   const createAdminClient = deps.createAdminClient ??
     ((sbUrl: string, key: string): AdminClient =>
@@ -1254,6 +1320,8 @@ export async function handleRequestWithDeps(
         auth: { persistSession: false },
       }));
   const fetchFn = deps.fetchFn ?? fetch;
+  const burstMap = deps.aiBurstMap ?? aiIpBurstMap;
+  const nowMs = deps.nowMs ?? (() => Date.now());
 
   let adminClient: AdminClient | null = null;
   let reservationLogId: string | null = null;
@@ -1268,6 +1336,17 @@ export async function handleRequestWithDeps(
       throw new ProxyError("服务端 Supabase 环境变量未配置完整", 503);
     }
 
+    const clientIp = clientIpFromRequest(req);
+    if (!checkAndRecordAiIpBurst(burstMap, clientIp, nowMs())) {
+      return jsonResponse(
+        {
+          error: "请求过于频繁，请稍候 1 分钟后再试",
+          code: "RATE_LIMIT_EXCEEDED",
+        },
+        429,
+      );
+    }
+
     const authHeader = req.headers.get("Authorization") ?? "";
     if (!authHeader.startsWith("Bearer ")) {
       throw new ProxyError("缺少登录凭证", 401);
@@ -1276,6 +1355,18 @@ export async function handleRequestWithDeps(
     const user = await getAuthUser(authHeader, supabaseUrl, supabaseAnonKey);
     if (!user) {
       throw new ProxyError("登录凭证无效或已过期", 401);
+    }
+
+    const requireEmailConfirmed =
+      (getEnv("MAILER_AUTOCONFIRM") ?? "true").trim().toLowerCase() === "false";
+    if (requireEmailConfirmed && user.emailConfirmed === false) {
+      return jsonResponse(
+        {
+          error: "请先前往注册邮箱点击验证链接激活账号后，再使用官方免费 AI 服务",
+          code: "EMAIL_NOT_CONFIRMED",
+        },
+        403,
+      );
     }
 
     const rawBody = await readRequestBodyLimited(req);
@@ -1443,7 +1534,13 @@ export async function handleRequestWithDeps(
       body.stream &&
       (upstreamResponse.status === 400 || upstreamResponse.status === 422)
     ) {
-      const errPreview = await readResponseTextLimited(upstreamResponse, 16384);
+      let errPreview = "";
+      try {
+        errPreview = await readResponseTextLimited(upstreamResponse, 16384);
+      } catch {
+        // BE-08：上游返回超过 16KB 的错误体应按 502 处理，不得把内部截断当成 413 返回给客户端。
+        errPreview = "";
+      }
       if (/stream_options|include_usage/i.test(errPreview)) {
         upstreamResponse = await callUpstream(false);
       } else {
@@ -1537,11 +1634,14 @@ export async function handleRequestWithDeps(
     );
   } catch (error) {
     if (reservationLogId && !quotaFinalized && adminClient) {
+      const settlement = (error instanceof ProxyError && error.consumeQuota)
+        ? "succeeded"
+        : "refunded";
       try {
-        await finalizeQuota(adminClient, reservationLogId, "refunded");
+        await finalizeQuota(adminClient, reservationLogId, settlement);
         quotaFinalized = true;
       } catch {
-        // 退款失败时保留 reserved，仍计入当日用量，避免超发。
+        // 结算失败时保留 reserved，仍计入当日用量，避免超发。
       }
     }
 

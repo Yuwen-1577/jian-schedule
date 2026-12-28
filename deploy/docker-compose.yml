@@ -63,14 +63,16 @@ services:
       GOTRUE_JWT_EXP: ${JWT_EXP:-3600}
       GOTRUE_JWT_SECRET: ${JWT_SECRET}
       GOTRUE_EXTERNAL_EMAIL_ENABLED: "true"
-      GOTRUE_MAILER_AUTOCONFIRM: ${MAILER_AUTOCONFIRM:-true}
+      GOTRUE_MAILER_AUTOCONFIRM: ${MAILER_AUTOCONFIRM:-false}
       GOTRUE_SMTP_HOST: ${SMTP_HOST:-}
       GOTRUE_SMTP_PORT: ${SMTP_PORT:-465}
       GOTRUE_SMTP_USER: ${SMTP_USER:-}
       GOTRUE_SMTP_PASS: ${SMTP_PASS:-}
       GOTRUE_SMTP_ADMIN_EMAIL: ${SMTP_ADMIN_EMAIL:-noreply@example.com}
       GOTRUE_SMTP_SENDER_NAME: ${SMTP_SENDER_NAME:-简课表}
-      GOTRUE_RATE_LIMIT_EMAIL_SENT: 20
+      GOTRUE_RATE_LIMIT_EMAIL_SENT: 10
+      GOTRUE_RATE_LIMIT_TOKEN_REFRESH: 30
+      GOTRUE_RATE_LIMIT_VERIFY: 10
       GOTRUE_PASSWORD_MIN_LENGTH: 6
     healthcheck:
       test: ["CMD-SHELL", "wget --no-verbose --tries=1 --spider http://127.0.0.1:9999/health || exit 1"]
@@ -118,7 +120,7 @@ services:
       - /app/deno.json
       - --allow-net
       - --allow-env
-      - --allow-read=/backups
+      - --allow-read=/backup-meta
       - /app/index.ts
     environment:
       PORT: "8000"
@@ -135,16 +137,16 @@ services:
       DAILY_AI_QUOTA: ${DAILY_AI_QUOTA:-20}
       GLOBAL_DAILY_AI_QUOTA: ${GLOBAL_DAILY_AI_QUOTA:-300}
       UPSTREAM_MAX_TOKENS: ${UPSTREAM_MAX_TOKENS:-8192}
-      MAILER_AUTOCONFIRM: ${MAILER_AUTOCONFIRM:-true}
+      MAILER_AUTOCONFIRM: ${MAILER_AUTOCONFIRM:-false}
       SMTP_HOST: ${SMTP_HOST:-}
       DISABLE_SIGNUP: ${DISABLE_SIGNUP:-false}
       ADMIN_USERNAME: ${ADMIN_USERNAME:-admin}
       ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
       ADMIN_SESSION_SECRET: ${ADMIN_SESSION_SECRET:-}
-      BACKUPS_DIR: /backups
+      BACKUPS_DIR: /backup-meta
     volumes:
       - ../supabase/functions/ai-proxy:/app:ro
-      - ./backups:/backups:ro
+      - ./backup-meta:/backup-meta:ro
       - deno_cache:/deno-dir
     healthcheck:
       test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8000/functions/v1/ai-proxy/health | grep -q ok || exit 1"]

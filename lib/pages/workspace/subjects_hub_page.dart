@@ -442,6 +442,7 @@ class _SubjectSummaryCard extends StatefulWidget {
 
 class _SubjectSummaryCardState extends State<_SubjectSummaryCard> {
   bool _hovered = false;
+  bool _focused = false;
 
   @override
   Widget build(BuildContext context) {
@@ -463,12 +464,19 @@ class _SubjectSummaryCardState extends State<_SubjectSummaryCard> {
         ? cs.primary
         : (_hovered ? accent.withValues(alpha: 0.65) : ws.subtleBorder);
 
+    final showMenu =
+        !DesktopWindowService.isWindowsDesktop || _hovered || _focused;
     return Semantics(
       button: true,
       selected: widget.selected,
       child: SpringTapScale(
         pressedScale: 0.985,
-      child: MouseRegion(
+      child: Focus(
+        canRequestFocus: false,
+        onFocusChange: (f) {
+          if (mounted && _focused != f) setState(() => _focused = f);
+        },
+        child: MouseRegion(
         onEnter: (_) => setState(() => _hovered = true),
         onExit: (_) => setState(() => _hovered = false),
         child: AnimatedContainer(
@@ -523,18 +531,17 @@ class _SubjectSummaryCardState extends State<_SubjectSummaryCard> {
                             ),
                           ),
                           if (desktop)
+                            // UI-11：触屏安卓平板与键盘焦点用户均可触达操作菜单，不再用 IgnorePointer 拦截
                             AnimatedOpacity(
-                              opacity: _hovered ? 1.0 : 0.0,
+                              opacity: showMenu ? 1.0 : 0.0,
                               duration: AppMotion.duration(
                                 context,
                                 const Duration(milliseconds: 120),
                               ),
-                              child: IgnorePointer(
-                                ignoring: !_hovered,
-                                child: SizedBox(
-                                  width: 24,
-                                  height: 24,
-                                  child: PopupMenuButton<String>(
+                              child: SizedBox(
+                                width: 28,
+                                height: 24,
+                                child: PopupMenuButton<String>(
                                     tooltip: '课程操作',
                                     padding: EdgeInsets.zero,
                                     icon: Icon(
@@ -581,7 +588,6 @@ class _SubjectSummaryCardState extends State<_SubjectSummaryCard> {
                                   ),
                                 ),
                               ),
-                            ),
                         ],
                       ),
                       const SizedBox(height: 5),
@@ -658,6 +664,7 @@ class _SubjectSummaryCardState extends State<_SubjectSummaryCard> {
             ),
           ),
         ),
+      ),
       ),
       ),
       ),

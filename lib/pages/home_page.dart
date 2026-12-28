@@ -74,7 +74,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   ScheduleProvider? _boundSchedule;
   WorkspaceProvider? _boundWorkspace;
   CloudSyncProvider? _boundCloud;
-  bool _suppressAutoSyncHook = false;
+  int _suppressAutoSyncDepth = 0;
   bool? _lastAppliedDarkMode;
   bool _onboardingPromptScheduled = false;
 
@@ -90,19 +90,28 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     }
   }
 
-  void _reloadAfterCloudMerge() {
+  // UI-02：等待异步 SQLite 重载全部完成后再释放防重入计数器，杜绝合并回刷触发 4 秒同步风暴
+  Future<void> _reloadAfterCloudMergeAsync() async {
     if (!mounted) return;
-    _suppressAutoSyncHook = true;
+    _suppressAutoSyncDepth++;
     try {
-      _boundSchedule?.loadData();
-      _boundWorkspace?.refresh();
+      await Future.wait([
+        if (_boundSchedule != null) _boundSchedule!.loadData(),
+        if (_boundWorkspace != null) _boundWorkspace!.refresh(),
+      ]);
     } finally {
-      Future<void>.microtask(() => _suppressAutoSyncHook = false);
+      if (_suppressAutoSyncDepth > 0) {
+        _suppressAutoSyncDepth--;
+      }
     }
   }
 
+  void _reloadAfterCloudMerge() {
+    unawaited(_reloadAfterCloudMergeAsync());
+  }
+
   void _onLocalProviderChanged() {
-    if (!mounted || _suppressAutoSyncHook) return;
+    if (!mounted || _suppressAutoSyncDepth > 0) return;
     final cloud = _boundCloud;
     if (cloud == null || !cloud.isLoggedIn || !cloud.isServerConfigured) return;
     unawaited(
@@ -364,13 +373,39 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   }
 
   void _openCommandPalette() {
+    // UI-01：按当前实时视口区分桌面/移动端路由回调，修复窄屏/手机命令面板跳设置/课程/AI 失效问题
+    final wide = isDesktopSize(MediaQuery.sizeOf(context));
     DesktopCommandPalette.show(
       context,
-      onSelectTab: _selectDesktopTab,
-      onSelectSubject: (id) => _openSubjectFromAnywhere(id, isDesktop: true),
-      onOpenSettingsTab: _openDesktopSettings,
+      onSelectTab: (idx) {
+        if (wide) {
+          _selectDesktopTab(idx);
+          return;
+        }
+        if (idx == 4) {
+          Navigator.of(context).push(
+            MaterialPageRoute(builder: (_) => const SettingsPage()),
+          );
+          return;
+        }
+        setState(() {
+          _showQuickAiOverlay = false;
+          _lastWorkspaceIndex = idx.clamp(0, 3);
+          _currentIndex = idx.clamp(0, 3);
+        });
+      },
+      onSelectSubject: (id) => _openSubjectFromAnywhere(id, isDesktop: wide),
+      onOpenSettingsTab: (tab) {
+        if (wide) {
+          _openDesktopSettings(tab);
+        } else {
+          Navigator.of(context).push(
+            MaterialPageRoute(builder: (_) => SettingsPage(initialTab: tab)),
+          );
+        }
+      },
       onOpenAiAssistant: (prompt) => _openAiAssistant(
-        isDesktop: true,
+        isDesktop: wide,
         initialPrompt: prompt,
       ),
     );
@@ -709,6 +744,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                                 onOpenSettings: () => _openDesktopSettings(),
                                 onOpenSettingsTab: (tab) =>
                                     _openDesktopSettings(tab),
+                                onDataMerged: _reloadAfterCloudMerge,
                               ),
                               VerticalDivider(
                                 width: 1,
@@ -728,6 +764,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                                           _selectDesktopTab(1),
                                       onOpenAiAssistant: () =>
                                           _openAiAssistant(isDesktop: true),
+                                      onOpenCommandPalette: _openCommandPalette,
                                     ),
                                     SchedulePage(
                                       onOpenSubject: (id) =>
@@ -926,6 +963,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                             }),
                             onOpenAiAssistant: () =>
                                 _openAiAssistant(isDesktop: false),
+                            onOpenCommandPalette: _openCommandPalette,
                           ),
                           SchedulePage(
                             onOpenSubject: (id) => _openSubjectFromAnywhere(
@@ -1342,6 +1380,7 @@ class _DesktopSidebar extends StatelessWidget {
     required this.onOpenCommandPalette,
     required this.onOpenSettings,
     required this.onOpenSettingsTab,
+    required this.onDataMerged,
   });
 
   final int currentIndex;
@@ -1352,6 +1391,7 @@ class _DesktopSidebar extends StatelessWidget {
   final VoidCallback onOpenCommandPalette;
   final VoidCallback onOpenSettings;
   final ValueChanged<DesktopSettingsTab> onOpenSettingsTab;
+  final VoidCallback onDataMerged;
 
   @override
   Widget build(BuildContext context) {
@@ -1839,10 +1879,7 @@ class _DesktopSidebar extends StatelessWidget {
                     if (cloud == null) return;
                     try {
                       final summary = await cloud.syncNow(
-                        onDataMerged: () {
-                          schedule.loadData();
-                          workspace.refresh();
-                        },
+                        onDataMerged: onDataMerged,
                       );
                       if (context.mounted) {
                         AppToast.show(

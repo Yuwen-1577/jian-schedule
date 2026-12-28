@@ -4,6 +4,8 @@ import 'package:provider/provider.dart';
 import '../../providers/cloud_sync_provider.dart';
 import '../../providers/schedule_provider.dart';
 import '../../providers/workspace_provider.dart';
+import '../../services/ai_gateway_service.dart';
+import '../../services/supabase_cloud_service.dart';
 import '../../theme/app_theme.dart';
 import '../../theme/responsive.dart';
 import '../../utils/provider_extensions.dart';
@@ -21,7 +23,8 @@ class AccountAuthDialog extends StatefulWidget {
     BuildContext context, {
     VoidCallback? onOpenServerSettings,
   }) {
-    final wide = isDesktopLayout(MediaQuery.sizeOf(context).width);
+    // UI-07：按宽高双维度判断桌面布局，避免横屏手机误弹大 Dialog 导致底部裁剪
+    final wide = isDesktopSize(MediaQuery.sizeOf(context));
     final child = AccountAuthDialog(
       onOpenServerSettings: onOpenServerSettings,
     );
@@ -32,7 +35,7 @@ class AccountAuthDialog extends StatefulWidget {
           clipBehavior: Clip.antiAlias,
           child: ConstrainedBox(
             constraints: const BoxConstraints(maxWidth: 440),
-            child: child,
+            child: SingleChildScrollView(child: child),
           ),
         ),
       );
@@ -74,6 +77,8 @@ class _AccountAuthDialogState extends State<AccountAuthDialog> {
   }
 
   Future<void> _submit() async {
+    // UI-08：防止回车键或双击触发并发重复提交
+    if (_submitting || _sendingReset) return;
     final cloud = context.tryRead<CloudSyncProvider>();
     if (cloud == null) {
       setState(() => _error = '当前环境未挂载云同步服务');
@@ -106,6 +111,7 @@ class _AccountAuthDialogState extends State<AccountAuthDialog> {
 
     final schedule = context.read<ScheduleProvider>();
     final workspace = context.read<WorkspaceProvider>();
+    final rootOverlay = Overlay.maybeOf(context, rootOverlay: true);
 
     setState(() {
       _submitting = true;
@@ -132,21 +138,51 @@ class _AccountAuthDialogState extends State<AccountAuthDialog> {
             );
 
       if (!mounted) return;
+      final toastText =
+          '${_isSignUp ? '注册' : '登录'}成功 · 已同步（上传 ${summary.pushedCount} 条，拉取 ${summary.pulledCount} 条）';
+      // UI-15：使用 pop 前捕获的 rootOverlay 展示 Toast，避免在已退栈 context 上查找 Overlay
       Navigator.of(context).pop(true);
-      AppToast.show(
-        context,
-        '${_isSignUp ? '注册' : '登录'}成功 · 已同步（上传 ${summary.pushedCount} 条，拉取 ${summary.pulledCount} 条）',
-      );
-    } catch (e) {
+      if (rootOverlay != null && rootOverlay.mounted) {
+        AppToast.show(context, toastText, overlay: rootOverlay);
+      }
+    } on CloudServerException catch (e) {
       if (!mounted) return;
+      final msg = e.message.trim();
+      // INFRA-02 / MAILER_AUTOCONFIRM=false：注册成功等待邮箱确认时展示友好引导并切回登录页
+      if (_isSignUp &&
+          (msg.contains('确认链接') || msg.contains('前往邮箱') || msg.contains('验证邮件'))) {
+        setState(() {
+          _submitting = false;
+          _isSignUp = false;
+          _error = null;
+          _infoMessage = msg;
+        });
+        return;
+      }
       setState(() {
         _submitting = false;
-        _error = e.toString();
+        _error = msg.isNotEmpty
+            ? msg
+            : UnifiedAiGateway.sanitizeUserErrorMessage(
+                e,
+                fallback: '操作失败，请检查账号或网络后重试',
+              );
+      });
+    } catch (e) {
+      if (!mounted) return;
+      // UI-14：过滤原始 Dart 异常堆栈，仅展示友好错误提示
+      setState(() {
+        _submitting = false;
+        _error = UnifiedAiGateway.sanitizeUserErrorMessage(
+          e,
+          fallback: '操作失败，请检查网络或账号后重试',
+        );
       });
     }
   }
 
   Future<void> _sendPasswordReset() async {
+    if (_submitting || _sendingReset) return;
     final cloud = context.tryRead<CloudSyncProvider>();
     if (cloud == null) {
       setState(() => _error = '当前环境未挂载云同步服务');
@@ -182,11 +218,22 @@ class _AccountAuthDialogState extends State<AccountAuthDialog> {
         _sendingReset = false;
         _infoMessage = '已向 $email 发送密码重置邮件，请查收收件箱（及垃圾箱）完成重置。';
       });
+    } on CloudServerException catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _sendingReset = false;
+        _error = e.message.trim().isNotEmpty
+            ? e.message.trim()
+            : '发送密码重置邮件失败，请稍后重试';
+      });
     } catch (e) {
       if (!mounted) return;
       setState(() {
         _sendingReset = false;
-        _error = e.toString();
+        _error = UnifiedAiGateway.sanitizeUserErrorMessage(
+          e,
+          fallback: '发送密码重置邮件失败，请检查网络后重试',
+        );
       });
     }
   }

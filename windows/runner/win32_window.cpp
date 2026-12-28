@@ -196,9 +196,26 @@ bool Win32Window::Show() {
 
 void Win32Window::SaveWindowPlacement() {
   if (!window_handle_) return;
+  // WIN-02: Skip overwriting saved placement while hidden in system tray so
+  // Maximized=1 is preserved across tray exits.
+  if (!::IsWindowVisible(window_handle_)) return;
   WINDOWPLACEMENT wp{};
   wp.length = sizeof(WINDOWPLACEMENT);
   if (!GetWindowPlacement(window_handle_, &wp)) return;
+
+  // WIN-02: Convert GetWindowPlacement workspace coords to screen coords so
+  // top/left taskbars do not shift window position on every restart.
+  LONG offset_x = 0;
+  LONG offset_y = 0;
+  HMONITOR monitor = MonitorFromWindow(window_handle_, MONITOR_DEFAULTTONEAREST);
+  if (monitor) {
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (GetMonitorInfo(monitor, &mi)) {
+      offset_x = mi.rcWork.left - mi.rcMonitor.left;
+      offset_y = mi.rcWork.top - mi.rcMonitor.top;
+    }
+  }
 
   HKEY key = nullptr;
   if (RegCreateKeyExW(HKEY_CURRENT_USER, kWindowPlacementRegKey, 0, nullptr, 0,
@@ -206,8 +223,8 @@ void Win32Window::SaveWindowPlacement() {
     return;
   }
 
-  const DWORD left = static_cast<DWORD>(wp.rcNormalPosition.left);
-  const DWORD top = static_cast<DWORD>(wp.rcNormalPosition.top);
+  const DWORD left = static_cast<DWORD>(wp.rcNormalPosition.left + offset_x);
+  const DWORD top = static_cast<DWORD>(wp.rcNormalPosition.top + offset_y);
   const DWORD width =
       static_cast<DWORD>(wp.rcNormalPosition.right - wp.rcNormalPosition.left);
   const DWORD height =

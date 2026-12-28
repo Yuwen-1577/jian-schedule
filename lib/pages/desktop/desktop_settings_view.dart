@@ -73,6 +73,7 @@ class DesktopSettingsView extends StatefulWidget {
 class _DesktopSettingsViewState extends State<DesktopSettingsView> {
   late DesktopSettingsTab _tab;
   int _previousTabIndex = 0;
+  bool _timetableDirty = false;
 
   @override
   void initState() {
@@ -90,12 +91,44 @@ class _DesktopSettingsViewState extends State<DesktopSettingsView> {
     }
   }
 
-  void _selectTab(DesktopSettingsTab next) {
+  Future<bool> _confirmLeaveDirtyTimetable() async {
+    if (_tab != DesktopSettingsTab.timetable || !_timetableDirty) return true;
+    final leave = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('有未保存的时间表修改'),
+        content: const Text('离开当前页面将丢弃尚未保存的作息时间修改，是否继续？'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('继续编辑'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('放弃修改'),
+          ),
+        ],
+      ),
+    );
+    if (leave == true && mounted) {
+      setState(() => _timetableDirty = false);
+      return true;
+    }
+    return false;
+  }
+
+  Future<void> _selectTab(DesktopSettingsTab next) async {
     if (next == _tab) return;
+    if (!await _confirmLeaveDirtyTimetable() || !mounted) return;
     setState(() {
       _previousTabIndex = _tab.index;
       _tab = next;
     });
+  }
+
+  Future<void> _handleClose() async {
+    if (!await _confirmLeaveDirtyTimetable() || !mounted) return;
+    widget.onClose?.call();
   }
 
   @override
@@ -121,7 +154,7 @@ class _DesktopSettingsViewState extends State<DesktopSettingsView> {
           trailing: [
             if (widget.onClose != null)
               TextButton.icon(
-                onPressed: widget.onClose,
+                onPressed: _handleClose,
                 icon: const Icon(Icons.arrow_back, size: 15),
                 label: const Text('返回工作台'),
               ),
@@ -145,9 +178,11 @@ class _DesktopSettingsViewState extends State<DesktopSettingsView> {
                     right: BorderSide(color: ws.subtleBorder, width: 0.75),
                   ),
                 ),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
+                // UI-07：短窗口或放大字体下左侧导航支持垂直滚动，杜绝溢出
+                child: SingleChildScrollView(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
                     for (final item in DesktopSettingsTab.values)
                       Padding(
                         padding: const EdgeInsets.only(bottom: 2),
@@ -211,6 +246,7 @@ class _DesktopSettingsViewState extends State<DesktopSettingsView> {
                         ),
                       ),
                   ],
+                  ),
                 ),
               ),
 
@@ -228,8 +264,13 @@ class _DesktopSettingsViewState extends State<DesktopSettingsView> {
                           DesktopSettingsTab.general => const _GeneralPane(),
                           DesktopSettingsTab.appearance =>
                             const _AppearancePane(),
-                          DesktopSettingsTab.timetable =>
-                            const _TimetablePane(),
+                          DesktopSettingsTab.timetable => _TimetablePane(
+                            onDirtyChanged: (dirty) {
+                              if (mounted && _timetableDirty != dirty) {
+                                setState(() => _timetableDirty = dirty);
+                              }
+                            },
+                          ),
                           DesktopSettingsTab.semesters =>
                             const _SemestersPane(),
                           DesktopSettingsTab.data => _DataPane(
@@ -1141,7 +1182,9 @@ class _ThemePreviewTile extends StatelessWidget {
 // ── 3. 上课时间表（桌面内联编辑表，不再推整页） ────────────────
 
 class _TimetablePane extends StatefulWidget {
-  const _TimetablePane();
+  const _TimetablePane({this.onDirtyChanged});
+
+  final ValueChanged<bool>? onDirtyChanged;
 
   @override
   State<_TimetablePane> createState() => _TimetablePaneState();
@@ -1152,6 +1195,11 @@ class _TimetablePaneState extends State<_TimetablePane> {
   String _boundSetId = '';
   bool _dirty = false;
   bool _saving = false;
+
+  void _setDirty(bool value) {
+    _dirty = value;
+    widget.onDirtyChanged?.call(value);
+  }
 
   @override
   void initState() {
@@ -1170,7 +1218,41 @@ class _TimetablePaneState extends State<_TimetablePane> {
           ),
         )
         .toList();
-    _dirty = false;
+    _setDirty(false);
+  }
+
+  Future<void> _resetToDefaults() async {
+    if (_saving) return;
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('恢复默认作息时间'),
+        content: const Text('将当前学期的作息时间重置为默认 12 节模板，点击「保存更改」后生效。'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('恢复默认'),
+          ),
+        ],
+      ),
+    );
+    if (ok != true || !mounted) return;
+    setState(() {
+      _slots = defaultTimeSlots
+          .map(
+            (s) => TimeSlot(
+              period: s.period,
+              startTime: s.startTime,
+              endTime: s.endTime,
+            ),
+          )
+          .toList();
+      _setDirty(true);
+    });
   }
 
   Future<void> _pickTime(int index, bool isStart) async {
@@ -1193,7 +1275,7 @@ class _TimetablePaneState extends State<_TimetablePane> {
       } else {
         _slots[index].endTime = formatted;
       }
-      _dirty = true;
+      _setDirty(true);
     });
   }
 
@@ -1219,7 +1301,7 @@ class _TimetablePaneState extends State<_TimetablePane> {
     }
     setState(() {
       _slots.add(TimeSlot(period: nextPeriod, startTime: start, endTime: end));
-      _dirty = true;
+      _setDirty(true);
     });
   }
 
@@ -1230,7 +1312,7 @@ class _TimetablePaneState extends State<_TimetablePane> {
       for (int i = 0; i < _slots.length; i++) {
         _slots[i].period = i + 1;
       }
-      _dirty = true;
+      _setDirty(true);
     });
   }
 
@@ -1256,7 +1338,7 @@ class _TimetablePaneState extends State<_TimetablePane> {
         semesterId: _boundSetId,
       );
       if (!mounted) return;
-      setState(() => _dirty = false);
+      setState(() => _setDirty(false));
       AppToast.show(context, '上课时间表已保存');
     } on ScheduleDataValidationException catch (e) {
       if (mounted) AppToast.show(context, e.message, isError: true);
@@ -1289,6 +1371,11 @@ class _TimetablePaneState extends State<_TimetablePane> {
                 subtitle: '配置每节课的起止时间，周课表与实时进度横幅会自动同步。',
               ),
             ),
+            TextButton(
+              onPressed: _saving ? null : _resetToDefaults,
+              child: const Text('恢复默认'),
+            ),
+            const SizedBox(width: 6),
             OutlinedButton.icon(
               onPressed: _addSlot,
               icon: const Icon(Icons.add, size: 15),
@@ -1398,36 +1485,102 @@ class _SemestersPane extends StatelessWidget {
     final ctrl = TextEditingController(
       text: '新学期 ${provider.scheduleSets.length + 1}',
     );
-    final ok = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('新建学期课表'),
-        content: SizedBox(
-          width: 340,
-          child: TextField(
-            controller: ctrl,
-            autofocus: true,
-            decoration: const InputDecoration(labelText: '学期名称'),
+    var selectedStart = normalizeSemesterStart(DateTime.now());
+    var selectedMaxWeeks = provider.maxWeeks.clamp(1, maxAllowedSemesterWeeks);
+    // UI-03 + UI-05：Hosted controller + 支持新建时配置开学日期与总周数
+    final res =
+        await showDialog<({String name, DateTime start, int maxWeeks})>(
+          context: context,
+          builder: (ctx) => OwnedControllersScope(
+            controllers: [ctrl],
+            builder: (ctx) => StatefulBuilder(
+              builder: (ctx, setDialogState) => AlertDialog(
+                title: const Text('新建学期课表'),
+                content: SizedBox(
+                  width: 360,
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      TextField(
+                        controller: ctrl,
+                        autofocus: true,
+                        decoration: const InputDecoration(labelText: '学期名称'),
+                      ),
+                      const SizedBox(height: 12),
+                      Row(
+                        children: [
+                          const Text('开学日期', style: TextStyle(fontSize: 13)),
+                          const Spacer(),
+                          OutlinedButton(
+                            onPressed: () async {
+                              final picked = await showDatePicker(
+                                context: ctx,
+                                initialDate: selectedStart,
+                                firstDate: DateTime(2020, 1, 1),
+                                lastDate: DateTime(2035, 12, 31),
+                              );
+                              if (picked != null) {
+                                setDialogState(
+                                  () => selectedStart =
+                                      normalizeSemesterStart(picked),
+                                );
+                              }
+                            },
+                            child: Text(
+                              DateFormat('yyyy-MM-dd').format(selectedStart),
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 10),
+                      Row(
+                        children: [
+                          const Text('学期总周数', style: TextStyle(fontSize: 13)),
+                          const Spacer(),
+                          DropdownButton<int>(
+                            value: selectedMaxWeeks,
+                            items: [
+                              for (var w = 1; w <= maxAllowedSemesterWeeks; w++)
+                                DropdownMenuItem(value: w, child: Text('$w 周')),
+                            ],
+                            onChanged: (v) {
+                              if (v != null) {
+                                setDialogState(() => selectedMaxWeeks = v);
+                              }
+                            },
+                          ),
+                        ],
+                      ),
+                    ],
+                  ),
+                ),
+                actions: [
+                  TextButton(
+                    onPressed: () => Navigator.pop(ctx, null),
+                    child: const Text('取消'),
+                  ),
+                  FilledButton(
+                    onPressed: () => Navigator.pop(ctx, (
+                      name: ctrl.text.trim(),
+                      start: selectedStart,
+                      maxWeeks: selectedMaxWeeks,
+                    )),
+                    child: const Text('创建'),
+                  ),
+                ],
+              ),
+            ),
           ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(ctx, true),
-            child: const Text('创建'),
-          ),
-        ],
-      ),
-    );
-    final name = ctrl.text.trim();
-    ctrl.dispose();
-    if (ok == true && name.isNotEmpty) {
-      final created = await provider.createSet(name);
+        );
+    if (res != null && res.name.isNotEmpty) {
+      final created = await provider.createSet(
+        res.name,
+        semesterStart: res.start,
+        maxWeeks: res.maxWeeks,
+      );
       await provider.switchSet(created.id);
-      if (context.mounted) AppToast.show(context, '已创建并切换到「$name」');
+      if (context.mounted) AppToast.show(context, '已创建并切换到「${res.name}」');
     }
   }
 
@@ -1437,35 +1590,111 @@ class _SemestersPane extends StatelessWidget {
     ScheduleSet set,
   ) async {
     final ctrl = TextEditingController(text: set.name);
-    final ok = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('重命名学期'),
-        content: SizedBox(
-          width: 340,
-          child: TextField(
-            controller: ctrl,
-            autofocus: true,
-            decoration: const InputDecoration(labelText: '学期名称'),
+    var selectedStart = normalizeSemesterStart(set.semesterStart);
+    var selectedMaxWeeks = set.maxWeeks.clamp(1, maxAllowedSemesterWeeks);
+    final res =
+        await showDialog<({String name, DateTime start, int maxWeeks})>(
+          context: context,
+          builder: (ctx) => OwnedControllersScope(
+            controllers: [ctrl],
+            builder: (ctx) => StatefulBuilder(
+              builder: (ctx, setDialogState) => AlertDialog(
+                title: const Text('编辑学期信息'),
+                content: SizedBox(
+                  width: 360,
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      TextField(
+                        controller: ctrl,
+                        autofocus: true,
+                        decoration: const InputDecoration(labelText: '学期名称'),
+                      ),
+                      const SizedBox(height: 12),
+                      Row(
+                        children: [
+                          const Text('开学日期', style: TextStyle(fontSize: 13)),
+                          const Spacer(),
+                          OutlinedButton(
+                            onPressed: () async {
+                              final picked = await showDatePicker(
+                                context: ctx,
+                                initialDate: selectedStart,
+                                firstDate: DateTime(2020, 1, 1),
+                                lastDate: DateTime(2035, 12, 31),
+                              );
+                              if (picked != null) {
+                                setDialogState(
+                                  () => selectedStart =
+                                      normalizeSemesterStart(picked),
+                                );
+                              }
+                            },
+                            child: Text(
+                              DateFormat('yyyy-MM-dd').format(selectedStart),
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 10),
+                      Row(
+                        children: [
+                          const Text('学期总周数', style: TextStyle(fontSize: 13)),
+                          const Spacer(),
+                          DropdownButton<int>(
+                            value: selectedMaxWeeks,
+                            items: [
+                              for (var w = 1; w <= maxAllowedSemesterWeeks; w++)
+                                DropdownMenuItem(value: w, child: Text('$w 周')),
+                            ],
+                            onChanged: (v) {
+                              if (v != null) {
+                                setDialogState(() => selectedMaxWeeks = v);
+                              }
+                            },
+                          ),
+                        ],
+                      ),
+                    ],
+                  ),
+                ),
+                actions: [
+                  TextButton(
+                    onPressed: () => Navigator.pop(ctx, null),
+                    child: const Text('取消'),
+                  ),
+                  FilledButton(
+                    onPressed: () => Navigator.pop(ctx, (
+                      name: ctrl.text.trim(),
+                      start: selectedStart,
+                      maxWeeks: selectedMaxWeeks,
+                    )),
+                    child: const Text('保存'),
+                  ),
+                ],
+              ),
+            ),
           ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(ctx, true),
-            child: const Text('保存'),
-          ),
-        ],
-      ),
-    );
-    final name = ctrl.text.trim();
-    ctrl.dispose();
-    if (ok == true && name.isNotEmpty) {
-      await provider.renameSet(set.id, name);
-      if (context.mounted) AppToast.show(context, '已重命名为「$name」');
+        );
+    if (res != null && res.name.isNotEmpty) {
+      if (res.name != set.name) {
+        await provider.renameSet(set.id, res.name);
+      }
+      if (set.id == provider.activeSetId) {
+        if (res.start != normalizeSemesterStart(set.semesterStart)) {
+          await provider.setSemesterStart(res.start);
+        }
+        if (res.maxWeeks != set.maxWeeks) {
+          await provider.setMaxWeeks(res.maxWeeks);
+        }
+      } else if (res.start != normalizeSemesterStart(set.semesterStart) ||
+          res.maxWeeks != set.maxWeeks) {
+        await provider.updateScheduleSetMeta(
+          set.copyWith(semesterStart: res.start, maxWeeks: res.maxWeeks),
+        );
+      }
+      if (context.mounted) AppToast.show(context, '已更新学期「${res.name}」');
     }
   }
 
@@ -1531,7 +1760,7 @@ class _SemestersPane extends StatelessWidget {
               _PrefRow(
                 title: set.name,
                 subtitle:
-                    '${set.semesterStart.year}年${set.semesterStart.month}月${set.semesterStart.day}日开始',
+                    '${set.semesterStart.year}年${set.semesterStart.month}月${set.semesterStart.day}日开始 · 共 ${set.maxWeeks} 周',
                 trailing: Row(
                   mainAxisSize: MainAxisSize.min,
                   children: [
@@ -1556,15 +1785,17 @@ class _SemestersPane extends StatelessWidget {
                       )
                     else
                       OutlinedButton(
-                        onPressed: () {
-                          provider.switchSet(set.id);
-                          AppToast.show(context, '已切换到「${set.name}」');
+                        onPressed: () async {
+                          await provider.switchSet(set.id);
+                          if (context.mounted) {
+                            AppToast.show(context, '已切换到「${set.name}」');
+                          }
                         },
                         child: const Text('切换'),
                       ),
                     const SizedBox(width: 6),
                     IconButton(
-                      tooltip: '重命名',
+                      tooltip: '编辑学期',
                       visualDensity: VisualDensity.compact,
                       iconSize: 16,
                       icon: const Icon(Icons.edit_outlined),
@@ -1992,10 +2223,24 @@ class _AiAndSyncPaneState extends State<_AiAndSyncPane> {
 
   Future<void> _saveAiConfig() async {
     final s = context.read<SettingsProvider>();
-    await s.setOcrApiUrl(_urlCtrl.text.trim());
-    await s.setOcrApiKey(_keyCtrl.text.trim());
-    await s.setOcrModelName(_modelCtrl.text.trim());
-    if (mounted) AppToast.show(context, 'AI 接口配置已保存');
+    // VER-APP-03：捕获安全凭证存储（DPAPI/Keystore）异常，防止保存自备 API Key 时崩溃
+    try {
+      await s.setOcrApiUrl(_urlCtrl.text.trim());
+      await s.setOcrApiKey(_keyCtrl.text.trim());
+      await s.setOcrModelName(_modelCtrl.text.trim());
+      if (mounted) AppToast.show(context, 'AI 接口配置已保存');
+    } catch (e) {
+      if (mounted) {
+        AppToast.show(
+          context,
+          UnifiedAiGateway.sanitizeUserErrorMessage(
+            e,
+            fallback: '保存 AI 配置失败，请检查系统凭证存储权限后重试',
+          ),
+          isError: true,
+        );
+      }
+    }
   }
 
   Future<void> _saveServerConfig() async {
@@ -2019,9 +2264,23 @@ class _AiAndSyncPaneState extends State<_AiAndSyncPane> {
   Future<void> _testAiConnection() async {
     final s = context.read<SettingsProvider>();
     if (s.aiRouteMode == AiRouteMode.customApiKey) {
-      await s.setOcrApiUrl(_urlCtrl.text.trim());
-      await s.setOcrApiKey(_keyCtrl.text.trim());
-      await s.setOcrModelName(_modelCtrl.text.trim());
+      try {
+        await s.setOcrApiUrl(_urlCtrl.text.trim());
+        await s.setOcrApiKey(_keyCtrl.text.trim());
+        await s.setOcrModelName(_modelCtrl.text.trim());
+      } catch (e) {
+        if (mounted) {
+          AppToast.show(
+            context,
+            UnifiedAiGateway.sanitizeUserErrorMessage(
+              e,
+              fallback: '保存 API Key 失败，无法测试连接',
+            ),
+            isError: true,
+          );
+        }
+        return;
+      }
     }
     if (!mounted) return;
 
@@ -2588,6 +2847,10 @@ class _AiAndSyncPaneState extends State<_AiAndSyncPane> {
 class _AboutPane extends StatelessWidget {
   const _AboutPane();
 
+  // UI-16：复用单例 PackageInfo Future，避免每次 build() 重复查询，并对齐兜底版本号
+  static final Future<PackageInfo> _packageInfoFuture =
+      PackageInfo.fromPlatform();
+
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
@@ -2604,9 +2867,9 @@ class _AboutPane extends StatelessWidget {
               title: '应用版本',
               subtitle: '离线优先 · 本地数据库存储',
               trailing: FutureBuilder<PackageInfo>(
-                future: PackageInfo.fromPlatform(),
+                future: _packageInfoFuture,
                 builder: (context, snapshot) => Text(
-                  'v${snapshot.data?.version ?? '3.3.0'}',
+                  'v${snapshot.data?.version ?? '3.4.0'}',
                   style: TextStyle(
                     fontSize: 13,
                     fontWeight: FontWeight.w600,

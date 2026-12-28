@@ -111,6 +111,7 @@ $truncatedMaterial
           rawOutput: firstResult.content,
           subjectId: subjectId,
           fallbackChapter: fallbackChapter,
+          allowedKinds: kinds,
         );
       } on AiGatewayException {
         // 进入一次严格 JSON 修复重试
@@ -152,6 +153,7 @@ ${firstResult.content.trim().length > 2500 ? firstResult.content.trim().substrin
         rawOutput: repairedResult.content,
         subjectId: subjectId,
         fallbackChapter: fallbackChapter,
+        allowedKinds: kinds,
       );
     } on AiGatewayException catch (e) {
       if (firstResult.finishReason == 'length') {
@@ -206,11 +208,12 @@ ${firstResult.content.trim().length > 2500 ? firstResult.content.trim().substrin
     return out.isEmpty ? null : out;
   }
 
-  /// 解析并严格清洗模型输出的题目 JSON，过滤掉缺题干/缺答案/格式异常的脏题。
+  /// 解析并严格清洗模型输出的题目 JSON，过滤掉缺题干/缺答案/格式异常及不在 [allowedKinds] 内的脏题（AI-04）。
   static List<QuizQuestion> parseGeneratedQuestions({
     required String rawOutput,
     required String subjectId,
     String fallbackChapter = 'AI 智能出题',
+    Set<QuizQuestionKind>? allowedKinds,
   }) {
     final jsonText = UnifiedAiGateway.extractJsonPayload(rawOutput);
     dynamic decoded;
@@ -304,6 +307,12 @@ ${firstResult.content.trim().length > 2500 ? firstResult.content.trim().substrin
           answer = letters.join();
           if (letters.length > 1) kind = QuizQuestionKind.multi;
         }
+      }
+
+      if (allowedKinds != null &&
+          allowedKinds.isNotEmpty &&
+          !allowedKinds.contains(kind)) {
+        continue;
       }
 
       questions.add(

@@ -205,11 +205,14 @@ class DocumentExtractService {
     }
 
     if (supportedImageExts.contains(ext)) {
-      final limit = routeMode == AiRouteMode.serverManaged
-          ? maxImageBytesServerManaged
-          : maxImageBytesCustomKey;
-      if (size > limit) {
-        final limitMb = (limit / (1024 * 1024)).toStringAsFixed(1);
+      // IO-05：磁盘图片统一走 extractFromBytes 管道，确保磁盘 .bmp 也能无损转码 PNG 并受托管 5.5 MB 上限约束
+      final preReadLimit = ext == '.bmp'
+          ? 32 * 1024 * 1024
+          : (routeMode == AiRouteMode.serverManaged
+              ? maxImageBytesServerManaged
+              : maxImageBytesCustomKey);
+      if (size > preReadLimit) {
+        final limitMb = (preReadLimit / (1024 * 1024)).toStringAsFixed(1);
         return AiAttachment(
           id: _uuid.v4(),
           name: name,
@@ -217,46 +220,19 @@ class DocumentExtractService {
           kind: AiAttachmentKind.image,
           mimeType: mimeTypeForExtension(ext),
           sizeBytes: size,
-          errorMessage: routeMode == AiRouteMode.serverManaged
+          errorMessage: routeMode == AiRouteMode.serverManaged && ext != '.bmp'
               ? '官方托管模式单张图片上限为 $limitMb MB，当前图片过大，请裁剪压缩或切换自备 API Key'
               : '图片过大（超过 $limitMb MB 上限），请压缩后重试',
         );
       }
       final bytes = await file.readAsBytes();
-      final inspected = inspectImageBytes(bytes);
-      if (inspected == null) {
-        return AiAttachment(
-          id: _uuid.v4(),
-          name: name,
-          path: filePath,
-          kind: AiAttachmentKind.image,
-          mimeType: mimeTypeForExtension(ext),
-          sizeBytes: size,
-          errorMessage: '「$name」不是有效的图片文件（文件头或尺寸异常，可能已损坏或被改写扩展名）',
-        );
-      }
-      if (inspected.width > maxImageDimension ||
-          inspected.height > maxImageDimension ||
-          inspected.width * inspected.height > maxImagePixels) {
-        return AiAttachment(
-          id: _uuid.v4(),
-          name: name,
-          path: filePath,
-          kind: AiAttachmentKind.image,
-          mimeType: inspected.mimeType,
-          sizeBytes: size,
-          errorMessage:
-              '图片分辨率过大（${inspected.width}×${inspected.height}），请缩放后重试',
-        );
-      }
-      return AiAttachment(
-        id: _uuid.v4(),
-        name: name,
-        path: filePath,
-        kind: AiAttachmentKind.image,
-        mimeType: inspected.mimeType,
-        sizeBytes: size,
-        imageBytes: bytes,
+      return extractFromBytes(
+        bytes: bytes,
+        fileName: name,
+        filePath: filePath,
+        routeMode: routeMode,
+        textBudgetChars: textBudgetChars,
+        pdfPageRenderer: pdfPageRenderer,
       );
     }
 
@@ -852,10 +828,18 @@ class DocumentExtractService {
     );
   }
 
-  /// 在零解压分配下预先校验 ZIP 中央目录（防条目泛滥、超大规模解压与高压缩比 ZIP 炸弹，修复 P1-18）。
-  static Archive _decodeArchiveSafely(Uint8List bytes) {
-    if (bytes.length > maxDocumentFileBytes) {
-      throw const FormatException('压缩文档超过 25 MB 上限');
+  /// 在零解压分配下预先校验 ZIP 中央目录（防条目泛滥、超大规模解压与高压缩比 ZIP 炸弹），
+  /// 配合 [readArchiveEntryBounded] 的流式字节上限解压，彻底防御伪造中央目录头的 ZIP 炸弹（IO-01 / IO-02）。
+  static Archive decodeZipSafely(
+    Uint8List bytes, {
+    int maxArchiveBytes = maxDocumentFileBytes,
+    int maxEntries = maxZipEntries,
+    int maxDeclaredTotalUncompressed = maxTotalZipUncompressedBytes,
+  }) {
+    if (bytes.length > maxArchiveBytes) {
+      throw FormatException(
+        '压缩文档超过 ${(maxArchiveBytes / (1024 * 1024)).toStringAsFixed(0)} MB 上限',
+      );
     }
     final zipDir = ZipDirectory();
     try {
@@ -868,8 +852,8 @@ class DocumentExtractService {
     if (headers.isEmpty) {
       throw const FormatException('压缩文档为空');
     }
-    if (headers.length > maxZipEntries) {
-      throw FormatException('压缩文档包含过多条目（${headers.length} > $maxZipEntries），已拒绝解析');
+    if (headers.length > maxEntries) {
+      throw FormatException('压缩文档包含过多条目（${headers.length} > $maxEntries），已拒绝解析');
     }
 
     var totalUncompressed = 0;
@@ -880,8 +864,8 @@ class DocumentExtractService {
         throw const FormatException('压缩文档条目大小异常');
       }
       totalUncompressed += uncomp;
-      if (totalUncompressed > maxTotalZipUncompressedBytes) {
-        throw const FormatException('压缩文档解压总大小超过 32 MB 安全上限，已停止解析');
+      if (totalUncompressed > maxDeclaredTotalUncompressed) {
+        throw const FormatException('压缩文档解压总大小超过安全上限，已停止解析');
       }
       if (uncomp > 512 * 1024 &&
           comp > 0 &&
@@ -893,14 +877,28 @@ class DocumentExtractService {
     return ZipDecoder().decodeBytes(bytes);
   }
 
+  /// 对单个 ZIP 条目执行真实流式字节上限解压（绝不信任伪造的 `entry.size` 声明，在 inflate 过程中越界即刻中止，IO-01 / IO-02）。
+  static Uint8List readArchiveEntryBounded(
+    ArchiveFile entry, {
+    required int maxBytes,
+    String limitErrorMessage = '文档内单个条目解压后超过安全上限（疑似 ZIP 炸弹），已中止解析',
+  }) {
+    final bounded = _BoundedZipOutputStream(
+      maxBytes: maxBytes,
+      errorMessage: limitErrorMessage,
+    );
+    entry.writeContent(bounded, freeMemory: true);
+    return bounded.getBytes();
+  }
+
+  static Archive _decodeArchiveSafely(Uint8List bytes) => decodeZipSafely(bytes);
+
   static String _readBoundedXmlEntry(ArchiveFile entry) {
-    if (entry.size > maxSingleXmlEntryBytes) {
-      throw const FormatException('文档内单个 XML 部件超过 4 MB 上限');
-    }
-    final raw = entry.content as List<int>;
-    if (raw.length > maxSingleXmlEntryBytes) {
-      throw const FormatException('文档内单个 XML 解压后超过 4 MB 上限');
-    }
+    final raw = readArchiveEntryBounded(
+      entry,
+      maxBytes: maxSingleXmlEntryBytes,
+      limitErrorMessage: '文档内单个 XML 解压后超过 4 MB 上限（疑似 ZIP 炸弹）',
+    );
     final text = utf8.decode(raw, allowMalformed: true);
     final headerProbe = text.length > 2048 ? text.substring(0, 2048) : text;
     if (_dtdEntityRx.hasMatch(headerProbe)) {
@@ -1436,6 +1434,8 @@ class DocumentExtractService {
   }
 
   /// 纯 Dart 扫描提取 PDF 内嵌的 JPEG 页面流（兼容扫描仪生成的图像 PDF）。
+  /// IO-05：按 JPEG 标记段长度步进跳过 APP1/EXIF 等元数据段（避免误命中 EXIF 缩略图内的 `FF D9` 截断图像），
+  /// 进入 SOS 熵编码流后再准确查找顶层 `FF D9`（跳过 `FF 00` 字节填充与 `FF D0..D7` 复位标记）。
   static List<Uint8List> extractEmbeddedJpegsFromPdf(
     Uint8List pdfBytes, {
     int maxImages = 3,
@@ -1450,16 +1450,11 @@ class DocumentExtractService {
       if (pdfBytes[i] == 0xFF &&
           pdfBytes[i + 1] == 0xD8 &&
           pdfBytes[i + 2] == 0xFF) {
-        var j = i + 3;
-        var foundEnd = -1;
-        final searchLimit = (i + maxSingleBytes).clamp(0, n - 1);
-        while (j + 1 <= searchLimit) {
-          if (pdfBytes[j] == 0xFF && pdfBytes[j + 1] == 0xD9) {
-            foundEnd = j + 2;
-            break;
-          }
-          j++;
-        }
+        final foundEnd = _findJpegEoiOffset(
+          pdfBytes,
+          i,
+          maxEnd: (i + maxSingleBytes).clamp(0, n),
+        );
         if (foundEnd != -1) {
           final len = foundEnd - i;
           if (len >= minImageBytes && len <= maxSingleBytes) {
@@ -1472,6 +1467,66 @@ class DocumentExtractService {
       i++;
     }
     return images;
+  }
+
+  static int _findJpegEoiOffset(
+    Uint8List bytes,
+    int soiOffset, {
+    required int maxEnd,
+  }) {
+    var pos = soiOffset + 2;
+    var inEntropyScan = false;
+    while (pos + 1 < maxEnd) {
+      if (!inEntropyScan) {
+        if (bytes[pos] != 0xFF) {
+          return -1;
+        }
+        while (pos < maxEnd && bytes[pos] == 0xFF) {
+          pos++;
+        }
+        if (pos >= maxEnd) return -1;
+        final marker = bytes[pos++];
+        if (marker == 0xD9) {
+          return pos;
+        }
+        if (marker == 0x00 ||
+            marker == 0x01 ||
+            (marker >= 0xD0 && marker <= 0xD8)) {
+          continue;
+        }
+        if (pos + 2 > maxEnd) return -1;
+        final segLen = (bytes[pos] << 8) | bytes[pos + 1];
+        if (segLen < 2 || pos + segLen > maxEnd) return -1;
+        pos += segLen;
+        if (marker == 0xDA) {
+          // SOS（Start of Scan）：后续进入熵编码压缩图像数据
+          inEntropyScan = true;
+        }
+      } else {
+        if (bytes[pos] != 0xFF) {
+          pos++;
+          continue;
+        }
+        var nextPos = pos + 1;
+        while (nextPos < maxEnd && bytes[nextPos] == 0xFF) {
+          nextPos++;
+        }
+        if (nextPos >= maxEnd) return -1;
+        final marker = bytes[nextPos];
+        if (marker == 0x00 || (marker >= 0xD0 && marker <= 0xD7)) {
+          // 字节填充 FF 00 或 RSTn 复位标记：仍在当前扫描流内
+          pos = nextPos + 1;
+          continue;
+        }
+        if (marker == 0xD9) {
+          return nextPos + 1;
+        }
+        // 遇到其他非扫描标记（如渐进式 JPEG 的下一段 DHT/SOS）：切回标记段解析模式
+        pos = nextPos - 1;
+        inEntropyScan = false;
+      }
+    }
+    return -1;
   }
 
   /// 智能文档预算裁剪：
@@ -1633,5 +1688,62 @@ class DocumentExtractService {
       '.json' => 'application/json',
       _ => 'text/plain',
     };
+  }
+}
+
+/// 真实流式字节上限 ZIP 输出流（IO-01 / IO-02）：
+/// 无论 ZIP 中央目录头如何伪造 `uncompressedSize`，在 inflate 解压过程中一旦输出总量超过 [maxBytes]
+/// （含 LZ77 `writeBackReference` 与 `reserve` 预分配），立即抛出 `FormatException` 中止解压，彻底杜绝 ZIP 炸弹 OOM。
+class _BoundedZipOutputStream extends OutputMemoryStream {
+  _BoundedZipOutputStream({
+    required this.maxBytes,
+    required this.errorMessage,
+  });
+
+  final int maxBytes;
+  final String errorMessage;
+
+  void _ensureCapacityForAdditional(int additionalBytes) {
+    if (additionalBytes < 0 || length + additionalBytes > maxBytes) {
+      throw FormatException(errorMessage);
+    }
+  }
+
+  @override
+  void reserve(int total) {
+    if (total <= 0) return;
+    final capped = total > maxBytes ? maxBytes : total;
+    super.reserve(capped);
+  }
+
+  @override
+  void writeByte(int value) {
+    _ensureCapacityForAdditional(1);
+    super.writeByte(value);
+  }
+
+  @override
+  void writeBytes(List<int> bytes, {int? length}) {
+    final len = length ?? bytes.length;
+    _ensureCapacityForAdditional(len);
+    super.writeBytes(bytes, length: length);
+  }
+
+  @override
+  void writeRange(Uint8List bytes, int start, int end) {
+    _ensureCapacityForAdditional(end - start);
+    super.writeRange(bytes, start, end);
+  }
+
+  @override
+  void writeStream(InputStream stream) {
+    _ensureCapacityForAdditional(stream.length);
+    super.writeStream(stream);
+  }
+
+  @override
+  void writeBackReference(int distance, int count) {
+    _ensureCapacityForAdditional(count);
+    super.writeBackReference(distance, count);
   }
 }

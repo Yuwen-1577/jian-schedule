@@ -23,12 +23,9 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
     HWND existing = ::FindWindowW(L"FLUTTER_RUNNER_WIN32_WINDOW",
                                   L"\u7B80\u8BFE\u8868");
     if (existing != nullptr) {
-      if (!::IsWindowVisible(existing)) {
-        ::ShowWindow(existing, SW_SHOW);
-      }
-      if (::IsIconic(existing)) {
-        ::ShowWindow(existing, SW_RESTORE);
-      }
+      // WIN-02: Route wakeup through FlutterWindow::RestoreFromTray so
+      // maximized state is restored and temporary tray icons are cleaned up.
+      ::PostMessageW(existing, FlutterWindow::kWmRestoreFromTray, 0, 0);
       ::SetForegroundWindow(existing);
     }
     ::CloseHandle(single_instance_mutex);

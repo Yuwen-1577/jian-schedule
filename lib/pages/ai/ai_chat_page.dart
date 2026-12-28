@@ -30,6 +30,7 @@ import '../../widgets/ai_chat/ai_plan_preview_card.dart';
 import '../../widgets/ai_consent_dialog.dart';
 import '../../widgets/app_toast.dart';
 import '../../widgets/desktop_window_bar.dart';
+import '../../widgets/motion_widgets.dart';
 import '../workspace/account_auth_dialog.dart';
 
 /// 简课表 V3 一级 AI 对话主屏幕（DeepSeek 风格极简对话 + 跨模块预览落库）：
@@ -487,15 +488,15 @@ class _AiChatPageState extends State<AiChatPage> {
   }
 
   Future<void> _pasteClipboardImageOnCtrlV() async {
+    // UI-08：防止并发 Ctrl+V 重入，并捕获剪贴板图片提取异常
     if (_extractingFiles || !mounted) return;
     final chat = context.read<AiChatProvider>();
     if (chat.isStreaming) return;
     final settings = context.read<SettingsProvider>();
-    final imgPayload = await _readClipboardImage();
-    if (!mounted || imgPayload == null) return;
-
     setState(() => _extractingFiles = true);
     try {
+      final imgPayload = await _readClipboardImage();
+      if (!mounted || imgPayload == null) return;
       if (imgPayload.hasFilePath) {
         final att = await DocumentExtractService.extractFromFile(
           imgPayload.filePath!,
@@ -513,6 +514,17 @@ class _AiChatPageState extends State<AiChatPage> {
         if (!mounted) return;
         chat.addDraftAttachments([att]);
       }
+    } catch (e) {
+      if (mounted) {
+        AppToast.show(
+          context,
+          UnifiedAiGateway.sanitizeUserErrorMessage(
+            e,
+            fallback: '粘贴剪贴板图片失败，请重试',
+          ),
+          isError: true,
+        );
+      }
     } finally {
       if (mounted) {
         setState(() => _extractingFiles = false);
@@ -521,31 +533,51 @@ class _AiChatPageState extends State<AiChatPage> {
   }
 
   Future<void> _pasteFromClipboard() async {
+    if (_extractingFiles || !mounted) return;
     final chat = context.read<AiChatProvider>();
     final settings = context.read<SettingsProvider>();
-    final imgPayload = await _readClipboardImage();
-    if (!mounted) return;
+    setState(() => _extractingFiles = true);
+    try {
+      final imgPayload = await _readClipboardImage();
+      if (!mounted) return;
 
-    if (imgPayload != null) {
-      if (imgPayload.hasFilePath) {
-        final att = await DocumentExtractService.extractFromFile(
-          imgPayload.filePath!,
-          routeMode: settings.aiRouteMode,
-        );
-        if (!mounted) return;
-        chat.addDraftAttachments([att]);
-        return;
+      if (imgPayload != null) {
+        if (imgPayload.hasFilePath) {
+          final att = await DocumentExtractService.extractFromFile(
+            imgPayload.filePath!,
+            routeMode: settings.aiRouteMode,
+          );
+          if (!mounted) return;
+          chat.addDraftAttachments([att]);
+          return;
+        }
+        if (imgPayload.hasBytes) {
+          final att = await DocumentExtractService.extractFromBytes(
+            bytes: imgPayload.bytes!,
+            fileName: imgPayload.name ?? 'clipboard.bmp',
+            mimeTypeOverride: imgPayload.mimeType ?? 'image/bmp',
+            routeMode: settings.aiRouteMode,
+          );
+          if (!mounted) return;
+          chat.addDraftAttachments([att]);
+          return;
+        }
       }
-      if (imgPayload.hasBytes) {
-        final att = await DocumentExtractService.extractFromBytes(
-          bytes: imgPayload.bytes!,
-          fileName: imgPayload.name ?? 'clipboard.bmp',
-          mimeTypeOverride: imgPayload.mimeType ?? 'image/bmp',
-          routeMode: settings.aiRouteMode,
+    } catch (e) {
+      if (mounted) {
+        AppToast.show(
+          context,
+          UnifiedAiGateway.sanitizeUserErrorMessage(
+            e,
+            fallback: '读取剪贴板图片失败，请重试',
+          ),
+          isError: true,
         );
-        if (!mounted) return;
-        chat.addDraftAttachments([att]);
-        return;
+      }
+      return;
+    } finally {
+      if (mounted) {
+        setState(() => _extractingFiles = false);
       }
     }
 
@@ -721,65 +753,66 @@ class _AiChatPageState extends State<AiChatPage> {
         : firstLine;
     final titleCtrl = TextEditingController(text: defaultTitle);
 
-    final confirmed = await showDialog<bool>(
+    // UI-03：由 OwnedControllersScope 随退场动画完成释放 titleCtrl
+    final submittedTitle = await showDialog<String>(
       context: context,
-      builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setDialogState) => AlertDialog(
-          title: const Text('存为课程速记'),
-          content: SizedBox(
-            width: 420,
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                DropdownButtonFormField<String>(
-                  initialValue: selectedSubjectId,
-                  decoration: const InputDecoration(
-                    labelText: '归属课程空间',
-                    isDense: true,
+      builder: (ctx) => OwnedControllersScope(
+        controllers: [titleCtrl],
+        builder: (ctx) => StatefulBuilder(
+          builder: (ctx, setDialogState) => AlertDialog(
+            title: const Text('存为课程速记'),
+            content: SizedBox(
+              width: 420,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  DropdownButtonFormField<String>(
+                    initialValue: selectedSubjectId,
+                    decoration: const InputDecoration(
+                      labelText: '归属课程空间',
+                      isDense: true,
+                    ),
+                    items: [
+                      for (final s in subjects)
+                        DropdownMenuItem(
+                          value: s.id,
+                          child: Text(s.name, overflow: TextOverflow.ellipsis),
+                        ),
+                    ],
+                    onChanged: (v) {
+                      if (v != null) {
+                        setDialogState(() => selectedSubjectId = v);
+                      }
+                    },
                   ),
-                  items: [
-                    for (final s in subjects)
-                      DropdownMenuItem(
-                        value: s.id,
-                        child: Text(s.name, overflow: TextOverflow.ellipsis),
-                      ),
-                  ],
-                  onChanged: (v) {
-                    if (v != null) {
-                      setDialogState(() => selectedSubjectId = v);
-                    }
-                  },
-                ),
-                const SizedBox(height: 12),
-                TextField(
-                  controller: titleCtrl,
-                  decoration: const InputDecoration(
-                    labelText: '速记标题',
-                    isDense: true,
+                  const SizedBox(height: 12),
+                  TextField(
+                    controller: titleCtrl,
+                    decoration: const InputDecoration(
+                      labelText: '速记标题',
+                      isDense: true,
+                    ),
                   ),
-                ),
-              ],
+                ],
+              ),
             ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.of(ctx).pop(null),
+                child: const Text('取消'),
+              ),
+              FilledButton(
+                onPressed: () => Navigator.of(ctx).pop(titleCtrl.text.trim()),
+                child: const Text('保存速记'),
+              ),
+            ],
           ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.of(ctx).pop(false),
-              child: const Text('取消'),
-            ),
-            FilledButton(
-              onPressed: () => Navigator.of(ctx).pop(true),
-              child: const Text('保存速记'),
-            ),
-          ],
         ),
       ),
     );
-    final finalTitle = titleCtrl.text.trim().isEmpty
-        ? 'AI 课堂速记'
-        : titleCtrl.text.trim();
-    WidgetsBinding.instance.addPostFrameCallback((_) => titleCtrl.dispose());
-    if (confirmed != true || !mounted) return;
+    if (submittedTitle == null || !mounted) return;
+    final finalTitle = submittedTitle.isEmpty ? 'AI 课堂速记' : submittedTitle;
 
     try {
       await ws.saveNote(
@@ -816,31 +849,33 @@ class _AiChatPageState extends State<AiChatPage> {
 
   Future<void> _renameConversationDialog(AiChatConversation conv) async {
     final ctrl = TextEditingController(text: conv.title);
-    final confirmed = await showDialog<bool>(
+    // UI-03：由 OwnedControllersScope 随退场动画完成释放 ctrl
+    final nextTitle = await showDialog<String>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('重命名对话'),
-        content: TextField(
-          controller: ctrl,
-          autofocus: true,
-          decoration: const InputDecoration(labelText: '对话标题'),
-          onSubmitted: (_) => Navigator.of(ctx).pop(true),
+      builder: (ctx) => OwnedControllersScope(
+        controllers: [ctrl],
+        builder: (ctx) => AlertDialog(
+          title: const Text('重命名对话'),
+          content: TextField(
+            controller: ctrl,
+            autofocus: true,
+            decoration: const InputDecoration(labelText: '对话标题'),
+            onSubmitted: (_) => Navigator.of(ctx).pop(ctrl.text.trim()),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(ctx).pop(null),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.of(ctx).pop(ctrl.text.trim()),
+              child: const Text('保存'),
+            ),
+          ],
         ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(ctx).pop(false),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.of(ctx).pop(true),
-            child: const Text('保存'),
-          ),
-        ],
       ),
     );
-    final nextTitle = ctrl.text.trim();
-    ctrl.dispose();
-    if (confirmed == true && nextTitle.isNotEmpty && mounted) {
+    if (nextTitle != null && nextTitle.isNotEmpty && mounted) {
       await context.read<AiChatProvider>().renameConversation(
         conv.id,
         nextTitle,

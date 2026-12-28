@@ -1,0 +1,6 @@
+# Enforce LF line endings for Linux container scripts, SQL migrations, and gateway configs (INFRA-03)
+*.sh text eol=lf
+*.sql text eol=lf
+Caddyfile text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf

@@ -15,6 +15,7 @@ import '../theme/responsive.dart';
 import '../utils/constants.dart';
 import '../widgets/app_toast.dart';
 import '../widgets/color_picker.dart';
+import '../widgets/motion_widgets.dart';
 
 /// Android 保存带提醒的课程或任务后，若系统通知权限尚未开启，主动说明并引导开启。
 Future<void> promptAndroidReminderPermissionIfNeeded(
@@ -23,7 +24,7 @@ Future<void> promptAndroidReminderPermissionIfNeeded(
 }) async {
   if (kIsWeb ||
       !Platform.isAndroid ||
-      Platform.environment.containsKey('FLUTTER_TEST')) {
+      (!kReleaseMode && Platform.environment.containsKey('FLUTTER_TEST'))) {
     return;
   }
   final enabled = await NotificationService().areNotificationsEnabled();
@@ -586,9 +587,11 @@ class _CourseEditBottomSheetState extends State<CourseEditBottomSheet> {
     final weeksOdd = weeksAll.where((w) => w % 2 == 1).toList();
     final weeksEven = weeksAll.where((w) => w % 2 == 0).toList();
 
-    try {
-      final saved = await showDialog<bool>(
-        context: context,
+    // UI-03：由 OwnedControllersScope 随退场动画结束释放 roomCtrl，杜绝关闭动画期 UAF
+    final savedRoom = await showDialog<String>(
+      context: context,
+      builder: (ctx) => OwnedControllersScope(
+        controllers: [roomCtrl],
         builder: (ctx) => StatefulBuilder(
           builder: (ctx, setDialogState) {
             final cs = Theme.of(ctx).colorScheme;
@@ -840,40 +843,38 @@ class _CourseEditBottomSheetState extends State<CourseEditBottomSheet> {
               ),
               actions: [
                 TextButton(
-                  onPressed: () => Navigator.pop(ctx, false),
+                  onPressed: () => Navigator.pop(ctx, null),
                   child: const Text('取消'),
                 ),
                 FilledButton(
                   onPressed: tempWeeks.isEmpty
                       ? null
-                      : () => Navigator.pop(ctx, true),
+                      : () => Navigator.pop(ctx, roomCtrl.text.trim()),
                   child: const Text('确定'),
                 ),
               ],
             );
           },
         ),
-      );
+      ),
+    );
 
-      if (saved == true && mounted) {
-        final maxDur = (maxPeriods - tempStart + 1).clamp(1, maxPeriods);
-        final slot = _ExtraCourseSlot(
-          day: tempDay.clamp(1, 7),
-          startPeriod: tempStart,
-          duration: tempDuration.clamp(1, maxDur),
-          room: roomCtrl.text.trim(),
-          activeWeeks: tempWeeks,
-        );
-        setState(() {
-          if (editIndex != null) {
-            _extraSlots[editIndex] = slot;
-          } else {
-            _extraSlots.add(slot);
-          }
-        });
-      }
-    } finally {
-      roomCtrl.dispose();
+    if (savedRoom != null && mounted) {
+      final maxDur = (maxPeriods - tempStart + 1).clamp(1, maxPeriods);
+      final slot = _ExtraCourseSlot(
+        day: tempDay.clamp(1, 7),
+        startPeriod: tempStart,
+        duration: tempDuration.clamp(1, maxDur),
+        room: savedRoom,
+        activeWeeks: tempWeeks,
+      );
+      setState(() {
+        if (editIndex != null) {
+          _extraSlots[editIndex] = slot;
+        } else {
+          _extraSlots.add(slot);
+        }
+      });
     }
   }
 

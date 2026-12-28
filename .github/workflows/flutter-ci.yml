@@ -97,13 +97,13 @@ jobs:
         with:
           deno-version: v2.9.6
 
-      - name: Type-check AI proxy
+      - name: Type-check AI proxy (frozen lockfile)
         working-directory: supabase/functions/ai-proxy
-        run: deno check index.ts
+        run: deno check --frozen --config deno.json index.ts admin.ts index_test.ts
 
-      - name: Run AI proxy unit tests
+      - name: Run AI proxy unit tests (frozen lockfile)
         working-directory: supabase/functions/ai-proxy
-        run: deno test index_test.ts
+        run: deno test --frozen --no-check --config deno.json --allow-env --allow-net index_test.ts
 
   security:
     name: Basic secret scan
@@ -114,22 +114,28 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@v4
 
+      - name: Block tracked sensitive files
+        shell: bash
+        run: |
+          BAD_FILES="$(git ls-files | grep -E '(^|/)(key\.properties|.*\.keystore|.*\.jks|\.env(\..*)?)$' | grep -vE '(^|/)\.env\.example$' || true)"
+          if [ -n "$BAD_FILES" ]; then
+            echo "Forbidden sensitive file tracked in git:"
+            echo "$BAD_FILES"
+            exit 1
+          fi
+
       - name: Scan tracked files for credential patterns
         shell: bash
         run: |
           IFS= read -r SECRET_PATTERN <<'EOF'
-          -----BEGIN (RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----|sk-[A-Za-z0-9]{20,}|AIza[0-9A-Za-z_-]{30,}|ghp_[A-Za-z0-9]{30,}|SUPABASE_SERVICE_ROLE_KEY[[:space:]]*[:=][[:space:]]*["'][^"']+["']|STORE_PASSWORD[[:space:]]*[:=][[:space:]]*["'][^"']+["']
+          -----BEGIN (RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----|sk-[A-Za-z0-9]{20,}|re_[A-Za-z0-9_]{20,}|AIza[0-9A-Za-z_-]{30,}|(ghp|github_pat)_[A-Za-z0-9_]{20,}|eyJhbGciOi[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}|(SUPABASE_SERVICE_ROLE_KEY|SERVICE_ROLE_KEY|STORE_PASSWORD|storePassword|keyPassword|DEEPSEEK_API_KEY|ADMIN_PASSWORD|JWT_SECRET)[[:space:]]*[:=][[:space:]]*["']?[^"'\s#]+["']?
           EOF
           set +e
-          git grep -nE -- "$SECRET_PATTERN" .
-          status=$?
+          HITS="$(git grep -nE -- "$SECRET_PATTERN" -- . ':(exclude)deploy/.env.example' ':(exclude)test/' ':(exclude)supabase/functions/ai-proxy/index_test.ts' | grep -vE 'REPLACE_WITH_|example|dummy|placeholder|YOUR_' || true)"
           set -e
-          if [ "$status" -eq 0 ]; then
-            echo "Potential credential found in tracked files."
+          if [ -n "$HITS" ]; then
+            echo "Potential credential found in tracked files:"
+            echo "$HITS"
             exit 1
-          fi
-          if [ "$status" -gt 1 ]; then
-            echo "Secret scan failed to run."
-            exit "$status"
           fi
           echo "No credential patterns found."

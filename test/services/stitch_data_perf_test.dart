@@ -172,7 +172,7 @@ void main() {
         (versionRows.first.values.first as num?)?.toInt(),
         WorkspaceDatabaseSchema.version,
       );
-      expect(WorkspaceDatabaseSchema.version, 7);
+      expect(WorkspaceDatabaseSchema.version, 8);
 
       final indexRows = await db.rawQuery(
         "SELECT name FROM sqlite_master WHERE type = 'index'",
@@ -574,8 +574,9 @@ void main() {
       addTearDown(cloud.dispose);
 
       await cloud.init(supabaseUrl: '', supabaseAnonKey: '');
+      // DATA-01：全新安装未修改的默认种子不标脏（初始待同步数为 0）
       final initialDirty = cloud.pendingDirtyCount;
-      expect(initialDirty, greaterThan(0));
+      expect(initialDirty, equals(0));
       expect(countingDb.countDirtyCalls, greaterThanOrEqualTo(1));
       expect(countingDb.collectDirtyCalls, equals(0));
 
@@ -729,7 +730,7 @@ void main() {
         semesterStart: DateTime(2026, 9, 7),
         maxWeeks: 99,
       );
-      expect(clampedHigh.maxWeeks, maxWeekCount);
+      expect(clampedHigh.maxWeeks, maxAllowedSemesterWeeks);
 
       final roundTripped = ScheduleSet.fromJson(
         legacySet.copyWith(maxWeeks: 16).toJson(),

@@ -18,6 +18,17 @@ class CloudServerException implements Exception {
   String toString() => message;
 }
 
+/// 批量推送中途失败时携带前面已成功落库批次的 ACK，防止重推产生假冲突（DATA-10）。
+class PartialSyncPushException extends CloudServerException {
+  const PartialSyncPushException(
+    super.message, {
+    super.statusCode,
+    required this.partialResult,
+  });
+
+  final RemoteSyncPushResult partialResult;
+}
+
 /// 纯 `package:http` 实现的 Supabase GoTrue 账号认证网关（零重型 SDK 依赖，全平台通用）。
 class SupabaseAuthGateway implements AuthGateway {
   SupabaseAuthGateway({
@@ -286,18 +297,39 @@ class SupabaseSyncGateway implements RemoteSyncGateway {
 
     final ownsClient = _client == null;
     final client = _client ?? http.Client();
+    CloudServerException wrapPartial(CloudServerException err) {
+      if (acksByTable.isNotEmpty || conflictIdsByTable.isNotEmpty) {
+        return PartialSyncPushException(
+          err.message,
+          statusCode: err.statusCode,
+          partialResult: RemoteSyncPushResult(
+            acksByTable: Map<String, List<SyncRowAck>>.from(acksByTable),
+            conflictIdsByTable: Map<String, List<String>>.from(
+              conflictIdsByTable,
+            ),
+          ),
+        );
+      }
+      return err;
+    }
+
     try {
       for (final table in WorkspaceDatabaseSchema.syncableTables) {
         final rows = changeSet.tables[table];
         if (rows == null || rows.isEmpty) continue;
 
         final localUpdatedById = <String, String>{};
+        final baseServerUpdatedById = <String, String>{};
         final pgRows = <Map<String, dynamic>>[];
         for (final row in rows) {
           final id = row['id']?.toString() ?? '';
           if (id.isEmpty) continue;
           final localUpdated = row['updated_at']?.toString() ?? '';
+          final serverBase = row['server_updated_at']?.toString() ?? '';
           localUpdatedById[id] = localUpdated;
+          if (serverBase.isNotEmpty) {
+            baseServerUpdatedById[id] = serverBase;
+          }
           pgRows.add(toPostgresRow(table, row, ownerId: session.userId));
         }
         if (pgRows.isEmpty) continue;
@@ -317,15 +349,15 @@ class SupabaseSyncGateway implements RemoteSyncGateway {
               '$_baseUrl/rest/v1/rpc/sync_push_batch',
               label: '云端同步地址',
             );
-            final rpcRows = chunk
-                .map(
-                  (r) => {
-                    ...r,
-                    if ((r['updated_at']?.toString() ?? '').isNotEmpty)
-                      'base_updated_at': r['updated_at'],
-                  },
-                )
-                .toList();
+            final rpcRows = chunk.map((r) {
+              final id = r['id']?.toString() ?? '';
+              // BE-03：仅使用服务端确认过的 server_updated_at 作为 base_updated_at，严禁用本地时钟充当乐观锁版本
+              final baseTs = baseServerUpdatedById[id] ?? '';
+              return {
+                ...r,
+                if (baseTs.isNotEmpty) 'base_updated_at': baseTs,
+              };
+            }).toList();
             final rpcRes = await client
                 .post(
                   rpcUri,
@@ -340,7 +372,13 @@ class SupabaseSyncGateway implements RemoteSyncGateway {
                 .timeout(timeout);
 
             if (rpcRes.statusCode == 401) {
-              throw const CloudServerException('登录凭证已过期，请重新登录', statusCode: 401);
+              if (tableAcks.isNotEmpty) acksByTable[table] = tableAcks;
+              if (tableConflicts.isNotEmpty) {
+                conflictIdsByTable[table] = tableConflicts;
+              }
+              throw wrapPartial(
+                const CloudServerException('登录凭证已过期，请重新登录', statusCode: 401),
+              );
             }
             if (rpcRes.statusCode >= 200 && rpcRes.statusCode < 300) {
               rpcHandled = true;
@@ -369,9 +407,15 @@ class SupabaseSyncGateway implements RemoteSyncGateway {
             } else if (rpcRes.statusCode == 404) {
               rpcAvailable = false;
             } else {
-              throw CloudServerException(
-                '推送表 $table 失败（HTTP ${rpcRes.statusCode}）：${_shortBody(rpcRes)}',
-                statusCode: rpcRes.statusCode,
+              if (tableAcks.isNotEmpty) acksByTable[table] = tableAcks;
+              if (tableConflicts.isNotEmpty) {
+                conflictIdsByTable[table] = tableConflicts;
+              }
+              throw wrapPartial(
+                CloudServerException(
+                  '推送表 $table 失败（HTTP ${rpcRes.statusCode}）：${_shortBody(rpcRes)}',
+                  statusCode: rpcRes.statusCode,
+                ),
               );
             }
           }
@@ -397,12 +441,24 @@ class SupabaseSyncGateway implements RemoteSyncGateway {
                 .timeout(timeout);
 
             if (res.statusCode == 401) {
-              throw const CloudServerException('登录凭证已过期，请重新登录', statusCode: 401);
+              if (tableAcks.isNotEmpty) acksByTable[table] = tableAcks;
+              if (tableConflicts.isNotEmpty) {
+                conflictIdsByTable[table] = tableConflicts;
+              }
+              throw wrapPartial(
+                const CloudServerException('登录凭证已过期，请重新登录', statusCode: 401),
+              );
             }
             if (res.statusCode < 200 || res.statusCode >= 300) {
-              throw CloudServerException(
-                '推送表 $table 失败（HTTP ${res.statusCode}）：${_shortBody(res)}',
-                statusCode: res.statusCode,
+              if (tableAcks.isNotEmpty) acksByTable[table] = tableAcks;
+              if (tableConflicts.isNotEmpty) {
+                conflictIdsByTable[table] = tableConflicts;
+              }
+              throw wrapPartial(
+                CloudServerException(
+                  '推送表 $table 失败（HTTP ${res.statusCode}）：${_shortBody(res)}',
+                  statusCode: res.statusCode,
+                ),
               );
             }
 
@@ -447,9 +503,9 @@ class SupabaseSyncGateway implements RemoteSyncGateway {
         conflictIdsByTable: conflictIdsByTable,
       );
     } on TimeoutException {
-      throw const CloudServerException('推送云端同步数据超时');
+      throw wrapPartial(const CloudServerException('推送云端同步数据超时'));
     } on http.ClientException catch (e) {
-      throw CloudServerException('同步网络连接失败：${e.message}');
+      throw wrapPartial(CloudServerException('同步网络连接失败：${e.message}'));
     } finally {
       if (ownsClient) client.close();
     }
@@ -463,6 +519,9 @@ class SupabaseSyncGateway implements RemoteSyncGateway {
   }) async {
     final ownsClient = _client == null;
     final client = _client ?? http.Client();
+    // DATA-05：当已启用按表独立游标时，空表绝不回退到其他表推进的全局 since 水位，防止永久跳过并发写入记录。
+    final fallbackSince =
+        (tableCursors == null || tableCursors.isEmpty) ? since : null;
     try {
       // 8 张同步表并发键集拉取（不携带 Prefer: count=exact，避免每次分页触发额外 COUNT(*) 全表扫描）。
       final outcomes = await Future.wait<_TablePullOutcome>([
@@ -471,7 +530,7 @@ class SupabaseSyncGateway implements RemoteSyncGateway {
             client: client,
             table: table,
             session: session,
-            since: since,
+            since: fallbackSince,
             existingCursor: tableCursors?[table],
           ),
       ]);
@@ -690,7 +749,91 @@ class SupabaseSyncGateway implements RemoteSyncGateway {
     return end + 1 < total;
   }
 
-  /// 将 SQLite v5 行转换为 Postgres / Supabase JSON 载荷（bool、jsonb、owner_id）。
+  /// 按表和主键 ID 定向拉取服务端当前行（不依赖已推进增量游标，彻底消除 DATA-04 / VER-STACK-01 冲突死循环与并发 Pull 父表补拉）。
+  Future<RemoteSyncPullResult> pullRowsByIds({
+    required AuthSession session,
+    required Map<String, List<String>> idsByTable,
+  }) async {
+    if (idsByTable.isEmpty) {
+      return const RemoteSyncPullResult(tables: {});
+    }
+    final ownsClient = _client == null;
+    final client = _client ?? http.Client();
+    const idChunkSize = 100;
+    try {
+      final pulledTables = <String, List<Map<String, dynamic>>>{};
+      for (final table in WorkspaceDatabaseSchema.syncableTables) {
+        final rawIds = idsByTable[table];
+        if (rawIds == null || rawIds.isEmpty) continue;
+        final uniqueIds = rawIds
+            .map((e) => e.trim())
+            .where((e) => e.isNotEmpty)
+            .toSet()
+            .toList();
+        if (uniqueIds.isEmpty) continue;
+
+        final baseUri = UnifiedAiGateway.validateSecureUri(
+          '$_baseUrl/rest/v1/$table',
+          label: '云端定向拉取地址',
+        );
+        final rows = <Map<String, dynamic>>[];
+        for (var i = 0; i < uniqueIds.length; i += idChunkSize) {
+          final end = (i + idChunkSize).clamp(0, uniqueIds.length);
+          final chunk = uniqueIds.sublist(i, end);
+          final inExpr =
+              'in.(${chunk.map(_quotePostgrestFilter).join(',')})';
+          final uri = baseUri.replace(
+            queryParameters: {
+              'select': '*',
+              'owner_id': 'eq.${session.userId}',
+              'id': inExpr,
+            },
+          );
+          final res = await client
+              .get(
+                uri,
+                headers: {
+                  'apikey': _anonKey,
+                  'Authorization': 'Bearer ${session.accessToken}',
+                  'Accept': 'application/json',
+                },
+              )
+              .timeout(timeout);
+          if (res.statusCode == 401) {
+            throw const CloudServerException('登录凭证已过期，请重新登录', statusCode: 401);
+          }
+          if (res.statusCode < 200 || res.statusCode >= 300) {
+            throw CloudServerException(
+              '定向拉取表 $table 失败（HTTP ${res.statusCode}）：${_shortBody(res)}',
+              statusCode: res.statusCode,
+            );
+          }
+          final decoded = jsonDecode(utf8.decode(res.bodyBytes));
+          if (decoded is List) {
+            for (final item in decoded) {
+              if (item is Map) {
+                rows.add(
+                  fromPostgresRow(table, Map<String, dynamic>.from(item)),
+                );
+              }
+            }
+          }
+        }
+        if (rows.isNotEmpty) {
+          pulledTables[table] = rows;
+        }
+      }
+      return RemoteSyncPullResult(tables: pulledTables);
+    } on TimeoutException {
+      throw const CloudServerException('定向拉取云端冲突记录超时');
+    } on http.ClientException catch (e) {
+      throw CloudServerException('同步网络连接失败：${e.message}');
+    } finally {
+      if (ownsClient) client.close();
+    }
+  }
+
+  /// 将 SQLite v8 行转换为 Postgres / Supabase JSON 载荷（bool、jsonb、owner_id，剔除仅本地同步列）。
   static Map<String, dynamic> toPostgresRow(
     String table,
     Map<String, dynamic> sqliteRow, {
@@ -698,6 +841,7 @@ class SupabaseSyncGateway implements RemoteSyncGateway {
   }) {
     final map = Map<String, dynamic>.from(sqliteRow)
       ..remove('sync_status')
+      ..remove('server_updated_at')
       ..['owner_id'] = ownerId;
 
     if (table == 'schedule_slots' && map['active_weeks'] is String) {

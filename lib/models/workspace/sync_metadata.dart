@@ -20,6 +20,7 @@ class SyncMetadata {
     this.ownerId,
     required this.createdAt,
     required this.updatedAt,
+    this.serverUpdatedAt,
     this.deletedAt,
     this.syncStatus = SyncStatus.dirty,
   });
@@ -27,6 +28,8 @@ class SyncMetadata {
   final String? ownerId;
   final DateTime createdAt;
   final DateTime updatedAt;
+  /// 服务端最近一次权威确认的 `updated_at`（Schema v8 新增，用于条件 LWW `base_updated_at`，BE-03）。
+  final DateTime? serverUpdatedAt;
   final DateTime? deletedAt;
   final SyncStatus syncStatus;
 
@@ -36,6 +39,7 @@ class SyncMetadata {
   factory SyncMetadata.now({
     String? ownerId,
     DateTime? clock,
+    DateTime? serverUpdatedAt,
     SyncStatus syncStatus = SyncStatus.dirty,
   }) {
     final ts = (clock ?? DateTime.now()).toUtc();
@@ -43,6 +47,7 @@ class SyncMetadata {
       ownerId: ownerId,
       createdAt: ts,
       updatedAt: ts,
+      serverUpdatedAt: serverUpdatedAt?.toUtc(),
       syncStatus: syncStatus,
     );
   }
@@ -55,6 +60,7 @@ class SyncMetadata {
       ownerId: map['owner_id'] as String?,
       createdAt: created,
       updatedAt: updated,
+      serverUpdatedAt: _parseUtc(map['server_updated_at']),
       deletedAt: _parseUtc(map['deleted_at']),
       syncStatus: SyncStatus.fromCode(map['sync_status'] as int?),
     );
@@ -65,12 +71,13 @@ class SyncMetadata {
       'owner_id': ownerId,
       'created_at': createdAt.toUtc().toIso8601String(),
       'updated_at': updatedAt.toUtc().toIso8601String(),
+      'server_updated_at': serverUpdatedAt?.toUtc().toIso8601String(),
       'deleted_at': deletedAt?.toUtc().toIso8601String(),
       'sync_status': syncStatus.code,
     };
   }
 
-  /// 面向远端服务端 API（Supabase / 自建后端）的 JSON 序列化，不含本地 sync_status。
+  /// 面向远端服务端 API（Supabase / 自建后端）的 JSON 序列化，不含本地 sync_status / server_updated_at。
   Map<String, dynamic> toRemoteColumns() {
     return {
       'owner_id': ownerId,
@@ -80,40 +87,66 @@ class SyncMetadata {
     };
   }
 
-  SyncMetadata markDirty({String? ownerId, DateTime? clock}) {
+  SyncMetadata markDirty({
+    String? ownerId,
+    DateTime? clock,
+    bool enforceMonotonic = true,
+  }) {
     final now = (clock ?? DateTime.now()).toUtc();
-    // 未显式注入时钟时保证单调不回退，避免慢时钟设备编辑已同步记录后被服务端误判 conflict_stale
-    final nextUpdated = clock == null && !now.isAfter(updatedAt)
-        ? updatedAt.add(const Duration(milliseconds: 1))
-        : now;
+    var nextUpdated = now;
+    if (enforceMonotonic) {
+      // 始终保证单调不回退（DATA-06），避免慢时钟设备编辑已同步记录后被服务端或 LWW 误判旧版本
+      final floor =
+          (serverUpdatedAt != null && serverUpdatedAt!.isAfter(updatedAt))
+          ? serverUpdatedAt!
+          : updatedAt;
+      if (!nextUpdated.isAfter(floor)) {
+        nextUpdated = floor.add(const Duration(milliseconds: 1));
+      }
+    }
     return SyncMetadata(
       ownerId: ownerId ?? this.ownerId,
       createdAt: createdAt,
       updatedAt: nextUpdated,
+      serverUpdatedAt: serverUpdatedAt,
       deletedAt: deletedAt,
       syncStatus: SyncStatus.dirty,
     );
   }
 
-  SyncMetadata markDeleted({DateTime? clock}) {
+  SyncMetadata markDeleted({
+    DateTime? clock,
+    bool enforceMonotonic = true,
+  }) {
     final now = (clock ?? DateTime.now()).toUtc();
-    final nextUpdated = clock == null && !now.isAfter(updatedAt)
-        ? updatedAt.add(const Duration(milliseconds: 1))
-        : now;
+    var nextUpdated = now;
+    if (enforceMonotonic) {
+      final floor =
+          (serverUpdatedAt != null && serverUpdatedAt!.isAfter(updatedAt))
+          ? serverUpdatedAt!
+          : updatedAt;
+      if (!nextUpdated.isAfter(floor)) {
+        nextUpdated = floor.add(const Duration(milliseconds: 1));
+      }
+    }
     return SyncMetadata(
       ownerId: ownerId,
       createdAt: createdAt,
       updatedAt: nextUpdated,
+      serverUpdatedAt: serverUpdatedAt,
       deletedAt: nextUpdated,
       syncStatus: SyncStatus.dirty,
     );
   }
 
-  SyncMetadata markSynced({String? ownerId}) {
+  SyncMetadata markSynced({String? ownerId, DateTime? serverUpdatedAt}) {
+    final resolvedServerTs = (serverUpdatedAt ?? this.serverUpdatedAt ?? updatedAt)
+        .toUtc();
     return SyncMetadata(
       ownerId: ownerId ?? this.ownerId,
       createdAt: createdAt,
-      updatedAt: updatedAt,
+      updatedAt: serverUpdatedAt?.toUtc() ?? updatedAt,
+      serverUpdatedAt: resolvedServerTs,
       deletedAt: deletedAt,
       syncStatus: SyncStatus.synced,
     );

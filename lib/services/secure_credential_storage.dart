@@ -40,7 +40,8 @@ class SecureCredentialStorage {
     if (_allowInsecurePlaintextFallback != null) {
       return _allowInsecurePlaintextFallback;
     }
-    return !kIsWeb &&
+    return !kReleaseMode &&
+        !kIsWeb &&
         Platform.environment.containsKey('FLUTTER_TEST') &&
         _protect == null;
   }

@@ -163,9 +163,11 @@ List<CourseReminderPlan> buildCourseReminderPlans({
     }
 
     for (final week in course.activeWeeks.toSet()) {
-      if (week < 1 || week > maxWeekCount) continue;
-      final courseDate = semesterDate.add(
-        Duration(days: (week - 1) * 7 + course.day - 1),
+      if (week < 1 || week > maxAllowedSemesterWeeks) continue;
+      // IO-03：纯日历加天，免疫夏令时 23/25 小时日偏移
+      final courseDate = addCalendarDays(
+        semesterDate,
+        (week - 1) * 7 + course.day - 1,
       );
       final classTime = DateTime(
         courseDate.year,
@@ -265,6 +267,10 @@ class NotificationService {
   bool _desktopRemindersEnabled = true;
   bool _initialLaunchPayloadConsumed = false;
   Future<bool>? _initFuture;
+  Future<void>? _courseScheduleQueue;
+  int _courseScheduleGen = 0;
+  Future<void>? _taskScheduleQueue;
+  int _taskScheduleGen = 0;
   String? _lastScheduleError;
 
   static const String _androidSmallIcon = '@drawable/ic_stat_schedule';
@@ -488,13 +494,52 @@ class NotificationService {
   }
 
   /// Schedules the nearest future reminders across the remaining semester.
+  /// SYS-01：串行队列 + 世代令牌，确保并发调用不会在取消旧提醒与循环排程之间交错遗留过期提醒。
   Future<void> scheduleFutureReminders({
     required List<Course> courses,
     required List<TimeSlot> timeSlots,
     required DateTime semesterStart,
     required int maxPendingNotifications,
+  }) {
+    final gen = ++_courseScheduleGen;
+    final snapshotCourses = List<Course>.from(courses);
+    final snapshotSlots = List<TimeSlot>.from(timeSlots);
+    final prev = _courseScheduleQueue;
+    final current = () async {
+      if (prev != null) {
+        try {
+          await prev;
+        } catch (_) {}
+      }
+      try {
+        if (gen != _courseScheduleGen) return;
+        await _scheduleFutureRemindersInternal(
+          gen: gen,
+          courses: snapshotCourses,
+          timeSlots: snapshotSlots,
+          semesterStart: semesterStart,
+          maxPendingNotifications: maxPendingNotifications,
+        );
+      } finally {
+        if (_courseScheduleGen == gen) {
+          _courseScheduleQueue = null;
+        }
+      }
+    }();
+    if (_courseScheduleGen == gen) {
+      _courseScheduleQueue = current;
+    }
+    return current;
+  }
+
+  Future<void> _scheduleFutureRemindersInternal({
+    required int gen,
+    required List<Course> courses,
+    required List<TimeSlot> timeSlots,
+    required DateTime semesterStart,
+    required int maxPendingNotifications,
   }) async {
-    if (!_initialized) return;
+    if (!_initialized || gen != _courseScheduleGen) return;
 
     final now = DateTime.now();
     final plans = buildCourseReminderPlans(
@@ -538,6 +583,7 @@ class NotificationService {
     String? firstError;
     int scheduledCount = 0;
     for (final plan in plans) {
+      if (gen != _courseScheduleGen) return;
       final course = plan.course;
       final body = course.room.isNotEmpty
           ? '${course.room}${course.teacher.isNotEmpty ? " · ${course.teacher}" : ""}'
@@ -593,12 +639,45 @@ class NotificationService {
     );
   }
 
-  /// 为当前学期的未完成 DDL 与考试安排本地提醒（使用独立频道与 payload 前缀，不冲掉课程提醒）。
+  /// 为当前学期的未完成 DDL 与考试安排本地提醒（独立频道 + 串行队列 + 世代校验，SYS-01）。
   Future<void> scheduleTaskReminders({
     required List<TaskEvent> tasks,
     int maxPendingNotifications = 64,
+  }) {
+    final gen = ++_taskScheduleGen;
+    final snapshotTasks = List<TaskEvent>.from(tasks);
+    final prev = _taskScheduleQueue;
+    final current = () async {
+      if (prev != null) {
+        try {
+          await prev;
+        } catch (_) {}
+      }
+      try {
+        if (gen != _taskScheduleGen) return;
+        await _scheduleTaskRemindersInternal(
+          gen: gen,
+          tasks: snapshotTasks,
+          maxPendingNotifications: maxPendingNotifications,
+        );
+      } finally {
+        if (_taskScheduleGen == gen) {
+          _taskScheduleQueue = null;
+        }
+      }
+    }();
+    if (_taskScheduleGen == gen) {
+      _taskScheduleQueue = current;
+    }
+    return current;
+  }
+
+  Future<void> _scheduleTaskRemindersInternal({
+    required int gen,
+    required List<TaskEvent> tasks,
+    required int maxPendingNotifications,
   }) async {
-    if (!_initialized) return;
+    if (!_initialized || gen != _taskScheduleGen) return;
 
     final plans = buildTaskReminderPlans(
       tasks: tasks,
@@ -644,6 +723,7 @@ class NotificationService {
     String? firstError;
     int scheduledCount = 0;
     for (final plan in plans) {
+      if (gen != _taskScheduleGen) return;
       final task = plan.task;
       final prefix = task.kind == TaskEventKind.exam ? '考试提醒' : 'DDL 提醒';
       final leadLabel = task.reminderMinutesBefore >= 60

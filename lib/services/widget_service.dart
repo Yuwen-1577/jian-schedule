@@ -10,7 +10,6 @@ import '../utils/constants.dart';
 class WidgetService {
   static const String _allCoursesKey = 'allCourses';
   static const String _todayCoursesKey = 'todayCourses';
-  static const String _timeSlotsKey = 'timeSlots';
 
   @visibleForTesting
   static List<Map<String, dynamic>> serializeCoursesForWidget(
@@ -54,11 +53,12 @@ class WidgetService {
   }
 
   /// 同步学期开始日期到桌面小部件
-  /// Kotlin 端用此日期计算当前教学周
+  /// Kotlin 端用此日期计算当前教学周（SYS-02：强制归一化为所在周周一）
   static Future<void> syncSemesterStart(DateTime semesterStart) async {
+    final normalized = normalizeSemesterStart(semesterStart);
     // 格式: yyyy-MM-dd，与 Kotlin SimpleDateFormat 匹配
     final isoDate =
-        '${semesterStart.year}-${semesterStart.month.toString().padLeft(2, '0')}-${semesterStart.day.toString().padLeft(2, '0')}';
+        '${normalized.year}-${normalized.month.toString().padLeft(2, '0')}-${normalized.day.toString().padLeft(2, '0')}';
     await HomeWidget.saveWidgetData<String>('semesterStartDate', isoDate);
   }
 
@@ -71,10 +71,6 @@ class WidgetService {
       _allCoursesKey,
       jsonEncode(serializeCoursesForWidget(courses, timeSlots)),
     );
-    await HomeWidget.saveWidgetData<String>(
-      _timeSlotsKey,
-      jsonEncode(serializeTimeSlotsForWidget(timeSlots)),
-    );
   }
 
   /// 同步今日课程到桌面小部件
@@ -85,12 +81,6 @@ class WidgetService {
     await HomeWidget.saveWidgetData<String>(
       _todayCoursesKey,
       jsonEncode(serializeCoursesForWidget(courses, timeSlots)),
-    );
-
-    // 同步时间槽数据到小部件，用于计算进度条等
-    await HomeWidget.saveWidgetData<String>(
-      _timeSlotsKey,
-      jsonEncode(serializeTimeSlotsForWidget(timeSlots)),
     );
   }
 

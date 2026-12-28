@@ -37,7 +37,8 @@ android {
 
     signingConfigs {
         create("release") {
-            storeFile = file("release.keystore")
+            val storePath = (keystoreProperties["storeFile"] as? String)?.takeIf { it.isNotBlank() } ?: "release.keystore"
+            storeFile = file(storePath)
             storePassword = (keystoreProperties["storePassword"] as? String) ?: System.getenv("STORE_PASSWORD") ?: ""
             keyAlias = (keystoreProperties["keyAlias"] as? String) ?: System.getenv("KEY_ALIAS") ?: "release"
             keyPassword = (keystoreProperties["keyPassword"] as? String) ?: System.getenv("KEY_PASSWORD") ?: ""
@@ -72,7 +73,12 @@ android {
         outputs.all {
             val outputImpl = this as? com.android.build.gradle.internal.api.BaseVariantOutputImpl
             if (outputImpl != null) {
-                outputImpl.outputFileName = "JianSchedule_v${variantVersion}.apk"
+                val abiFilter = outputImpl.getFilter(com.android.build.OutputFile.ABI)
+                outputImpl.outputFileName = if (!abiFilter.isNullOrBlank()) {
+                    "JianSchedule_v${variantVersion}-${abiFilter}.apk"
+                } else {
+                    "JianSchedule_v${variantVersion}.apk"
+                }
             }
         }
     }

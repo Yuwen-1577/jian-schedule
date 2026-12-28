@@ -4,7 +4,7 @@
 ; 或直接运行 `pwsh -File tools/package_windows.ps1`
 
 #ifndef AppVersion
-  #define AppVersion "3.0.0"
+  #define AppVersion "3.4.0"
 #endif
 
 #ifndef BuildDir
@@ -92,6 +92,10 @@ UninstalledAll=已成功卸载 %1。
 Name: "desktopicon"; Description: "创建桌面快捷方式"; GroupDescription: "附加选项："
 Name: "autostart"; Description: "开机自动启动以保持桌面课前提醒"; GroupDescription: "附加选项："; Flags: unchecked
 
+[InstallDelete]
+; WIN-05: 升级安装前清理旧版 flutter_assets，防止遗留废弃资源文件
+Type: filesandordirs; Name: "{app}\data\flutter_assets"
+
 [Files]
 Source: "{#BuildDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
@@ -102,6 +106,8 @@ Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExeName}"; Tasks: deskto
 
 [Registry]
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "SimpleSchedule"; ValueData: """{app}\{#AppExeName}"""; Flags: uninsdeletevalue; Tasks: autostart
+; WIN-05: 卸载时清理窗口位置记忆注册表键
+Root: HKCU; Subkey: "Software\SimpleSchedule"; Flags: uninsdeletekey
 
 [Run]
 Filename: "{app}\{#AppExeName}"; Description: "启动 {#AppName}"; Flags: nowait postinstall skipifsilent

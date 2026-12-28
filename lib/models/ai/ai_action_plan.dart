@@ -762,16 +762,34 @@ class AiUndoHistory {
   AiUndoHistory._();
 
   static final AiUndoHistory instance = AiUndoHistory._();
+  static const int _maxTrackedCommits = 16;
 
   final ValueNotifier<AiUndoSnapshot?> lastSnapshot = ValueNotifier(null);
+
+  /// 映射 `committedAtIso -> { 'table::id': serverUpdatedAt }`，
+  /// 保证 4 秒自动云同步将本地 `updated_at` 改写为服务端 `server_updated_at` 后，
+  /// 一键撤销依然准确识别未改记录并跳过用户手动修改（DATA-11 / VER-AI-01）。
+  final Map<String, Map<String, String>> _syncedVersionsByCommit = {};
 
   void record(AiUndoSnapshot snapshot) {
     if (snapshot.isEmpty) return;
     lastSnapshot.value = snapshot;
+    if (snapshot.committedAtIso.isNotEmpty) {
+      _syncedVersionsByCommit.putIfAbsent(
+        snapshot.committedAtIso,
+        () => <String, String>{},
+      );
+      while (_syncedVersionsByCommit.length > _maxTrackedCommits) {
+        _syncedVersionsByCommit.remove(_syncedVersionsByCommit.keys.first);
+      }
+    }
   }
 
   void clearIfMatches(AiUndoSnapshot snapshot) {
     final current = lastSnapshot.value;
+    if (snapshot.committedAtIso.isNotEmpty) {
+      _syncedVersionsByCommit.remove(snapshot.committedAtIso);
+    }
     if (current == null) return;
     if (identical(current, snapshot) ||
         (current.committedAtIso.isNotEmpty &&
@@ -781,8 +799,47 @@ class AiUndoHistory {
     }
   }
 
+  void recordSyncedRow({
+    required String table,
+    required String id,
+    required String expectedLocalUpdatedAt,
+    required String serverUpdatedAt,
+  }) {
+    if (expectedLocalUpdatedAt.isEmpty || serverUpdatedAt.isEmpty) return;
+    final rowKey = '$table::$id';
+    // 同时登记到 expectedLocalUpdatedAt 对应的 commit 桶（即使 snapshot 未经 AiUndoHistory.record 直接调用）
+    final directMap = _syncedVersionsByCommit.putIfAbsent(
+      expectedLocalUpdatedAt,
+      () => <String, String>{},
+    );
+    directMap[rowKey] = serverUpdatedAt;
+    for (final entry in _syncedVersionsByCommit.entries) {
+      if (entry.key == expectedLocalUpdatedAt ||
+          entry.value[rowKey] == expectedLocalUpdatedAt) {
+        entry.value[rowKey] = serverUpdatedAt;
+      }
+    }
+    while (_syncedVersionsByCommit.length > _maxTrackedCommits) {
+      _syncedVersionsByCommit.remove(_syncedVersionsByCommit.keys.first);
+    }
+  }
+
+  bool matchesRowVersion(
+    AiUndoSnapshot snapshot,
+    String table,
+    String id,
+    String? currentUpdatedAt,
+  ) {
+    if (snapshot.committedAtIso.isEmpty) return true;
+    if (currentUpdatedAt == snapshot.committedAtIso) return true;
+    final tracked =
+        _syncedVersionsByCommit[snapshot.committedAtIso]?['$table::$id'];
+    return tracked != null && currentUpdatedAt == tracked;
+  }
+
   void clear() {
     lastSnapshot.value = null;
+    _syncedVersionsByCommit.clear();
   }
 }
 

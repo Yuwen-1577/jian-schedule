@@ -81,6 +81,7 @@ class QuizImportParser {
         options: options,
         answer: answer,
       );
+      if (normalized == null) continue;
       final chapterRaw = (map['chapter'] ?? '未分章').toString().trim();
 
       questions.add(
@@ -120,25 +121,22 @@ class QuizImportParser {
       throw const FormatException('单次导入题库体积不能超过 2 MB');
     }
 
-    final rawLines = cleaned
-        .split('\n')
-        .map((line) => line.trimRight())
-        .where((line) => line.trim().isNotEmpty && !line.trimLeft().startsWith('#'))
-        .toList();
-    if (rawLines.isEmpty) {
+    // IO-08：使用支持引号内多行字段的 RFC-TSV 解析器；仅忽略不含 Tab 的纯 `#` 注释行，不误删 `#include` 等题干
+    final parsedRows = _parseTsvRecords(cleaned);
+    if (parsedRows.isEmpty) {
       throw const FormatException('未在 TSV 中找到有效题目行');
     }
 
-    final firstCols = rawLines.first.split('\t').map(_cleanCell).toList();
+    final firstCols = parsedRows.first;
     final headerMap = _detectHeaderColumns(firstCols);
     final startRow = headerMap != null ? 1 : 0;
 
     const uuid = Uuid();
     final questions = <QuizQuestion>[];
 
-    for (var i = startRow; i < rawLines.length; i++) {
+    for (var i = startRow; i < parsedRows.length; i++) {
       if (questions.length >= maxQuestionsPerBatch) break;
-      final cols = rawLines[i].split('\t').map(_cleanCell).toList();
+      final cols = parsedRows[i];
       if (cols.length < 2) continue;
 
       String stem;
@@ -193,6 +191,7 @@ class QuizImportParser {
         options: options,
         answer: answer,
       );
+      if (normalized == null) continue;
 
       questions.add(
         QuizQuestion(
@@ -216,18 +215,64 @@ class QuizImportParser {
     return questions;
   }
 
+  /// 支持引号内多行文本的 TSV 记录解析；仅跳过不含制表符的 `#` 注释行（IO-08）。
+  static List<List<String>> _parseTsvRecords(String input) {
+    final rows = <List<String>>[];
+    var currentRow = <String>[];
+    final field = StringBuffer();
+    var inQuotes = false;
+    var atFieldStart = true;
+
+    void finishRow() {
+      currentRow.add(field.toString().trim());
+      field.clear();
+      atFieldStart = true;
+      final hasNonEmpty = currentRow.any((c) => c.isNotEmpty);
+      final isCommentLine =
+          currentRow.length == 1 && currentRow.first.startsWith('#');
+      if (hasNonEmpty && !isCommentLine) {
+        rows.add(currentRow);
+      }
+      currentRow = <String>[];
+    }
+
+    for (var i = 0; i < input.length; i++) {
+      final ch = input[i];
+      if (inQuotes) {
+        if (ch == '"') {
+          if (i + 1 < input.length && input[i + 1] == '"') {
+            field.write('"');
+            i++;
+          } else {
+            inQuotes = false;
+          }
+        } else {
+          field.write(ch);
+        }
+      } else {
+        if (ch == '"' && atFieldStart) {
+          inQuotes = true;
+          atFieldStart = false;
+        } else if (ch == '\t') {
+          currentRow.add(field.toString().trim());
+          field.clear();
+          atFieldStart = true;
+        } else if (ch == '\n') {
+          finishRow();
+        } else {
+          field.write(ch);
+          if (ch != ' ') atFieldStart = false;
+        }
+      }
+    }
+    if (field.isNotEmpty || currentRow.isNotEmpty) {
+      finishRow();
+    }
+    return rows;
+  }
+
   static String _stripBom(String input) =>
       input.startsWith('\uFEFF') ? input.substring(1) : input;
-
-  static String _cleanCell(String raw) {
-    final trimmed = raw.trim();
-    if (trimmed.length >= 2 &&
-        trimmed.startsWith('"') &&
-        trimmed.endsWith('"')) {
-      return trimmed.substring(1, trimmed.length - 1).replaceAll('""', '"').trim();
-    }
-    return trimmed;
-  }
 
   static Map<String, int>? _detectHeaderColumns(List<String> cols) {
     final mapping = <String, int>{};
@@ -337,7 +382,8 @@ class QuizImportParser {
     return extracted;
   }
 
-  static ({Map<String, String> options, String answer})
+  /// IO-08：校验并规范化题型选项与答案；非法客观题（空选项/<2选项）或非法判断题答案返回 null 予以过滤。
+  static ({Map<String, String> options, String answer})?
   _normalizeQuestionOptionsAndAnswer({
     required QuizQuestionKind kind,
     required Map<String, String> options,
@@ -348,11 +394,10 @@ class QuizImportParser {
     if (kind == QuizQuestionKind.judge) {
       final norm = normalizeJudgeAnswer(nextAnswer);
       if (nextOptions.isEmpty) {
+        if (norm == null) return null;
         nextOptions['T'] = '正确';
         nextOptions['F'] = '错误';
-        if (norm != null) {
-          nextAnswer = norm;
-        }
+        nextAnswer = norm;
       } else {
         final upperKeys = nextOptions.keys
             .map((k) => k.trim().toUpperCase())
@@ -360,14 +405,38 @@ class QuizImportParser {
         if (norm != null &&
             (upperKeys.contains('T') || upperKeys.contains('F'))) {
           nextAnswer = norm;
-        } else if (norm != null && !upperKeys.contains(nextAnswer.toUpperCase())) {
+        } else if (upperKeys.contains(nextAnswer.toUpperCase())) {
+          nextAnswer = nextAnswer.toUpperCase();
+        } else if (norm != null) {
+          String? matchedKey;
           for (final entry in nextOptions.entries) {
             if (normalizeJudgeAnswer(entry.value) == norm) {
-              nextAnswer = entry.key.trim().toUpperCase();
+              matchedKey = entry.key.trim().toUpperCase();
               break;
             }
           }
+          if (matchedKey == null) return null;
+          nextAnswer = matchedKey;
+        } else {
+          return null;
         }
+      }
+    } else if (kind == QuizQuestionKind.single ||
+        kind == QuizQuestionKind.multi) {
+      if (nextOptions.length < 2) {
+        return null;
+      }
+      final upperKeys = nextOptions.keys
+          .map((k) => k.trim().toUpperCase())
+          .where((k) => k.isNotEmpty)
+          .toSet();
+      final extracted = RegExp(r'[A-Z0-9]')
+          .allMatches(nextAnswer.toUpperCase())
+          .map((m) => m.group(0)!)
+          .toSet();
+      if (extracted.isEmpty ||
+          extracted.any((k) => !upperKeys.contains(k))) {
+        return null;
       }
     }
     return (options: nextOptions, answer: nextAnswer);

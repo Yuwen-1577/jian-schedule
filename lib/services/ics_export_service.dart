@@ -61,9 +61,10 @@ class IcsExportService {
 
         final sortedWeeks = List<int>.from(course.activeWeeks)..sort();
         for (final week in sortedWeeks) {
-          if (week < 1 || week > maxWeekCount) continue;
+          if (week < 1 || week > maxAllowedSemesterWeeks) continue;
           final dayOffset = (week - 1) * 7 + (course.day.clamp(1, 7) - 1);
-          final eventDate = week1Monday.add(Duration(days: dayOffset));
+          // IO-03：纯日历加天，免疫夏令时 23/25 小时日偏移
+          final eventDate = addCalendarDays(week1Monday, dayOffset);
           final startDt = DateTime(
             eventDate.year,
             eventDate.month,
@@ -154,7 +155,12 @@ class IcsExportService {
         if (includeAlarms && task.reminderMinutesBefore > 0) {
           lines.add('BEGIN:VALARM');
           lines.add('ACTION:DISPLAY');
-          lines.add('TRIGGER:-PT${task.reminderMinutesBefore}M');
+          // IO-04：非考试 DDL 的 DTSTART 为截止前 30 分钟、DTEND 为真实截止时间，必须标 RELATED=END 才按截止时刻前 N 分钟响铃
+          lines.add(
+            isExam
+                ? 'TRIGGER:-PT${task.reminderMinutesBefore}M'
+                : 'TRIGGER;RELATED=END:-PT${task.reminderMinutesBefore}M',
+          );
           lines.add('DESCRIPTION:${escapeText('$prefix${task.title}')}');
           lines.add('END:VALARM');
         }

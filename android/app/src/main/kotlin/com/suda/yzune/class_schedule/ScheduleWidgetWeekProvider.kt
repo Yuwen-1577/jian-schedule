@@ -24,8 +24,14 @@ class ScheduleWidgetWeekProvider : AppWidgetProvider() {
             for (appWidgetId in appWidgetIds) {
                 WidgetHelper.updateWeekView(context, appWidgetManager, appWidgetId, courses)
             }
+            WidgetHelper.scheduleMidnightRefresh(context)
         }.onFailure { e ->
             android.util.Log.w("ScheduleWidgetWeek", "onUpdate failed", e)
         }
+    }
+
+    override fun onDisabled(context: Context) {
+        super.onDisabled(context)
+        WidgetHelper.scheduleMidnightRefresh(context)
     }
 }

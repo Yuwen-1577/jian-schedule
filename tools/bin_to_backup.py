@@ -129,11 +129,7 @@ def stable_id(*parts: object) -> str:
 
 
 def weeks_from_range(start: int, end: int, step: int, max_week: int) -> list[int]:
-    """startWeek/endWeek/step -> 具体周次列表。
-
-    step=2 即「隔周上课」，例如 4-8/step2 -> [4, 6, 8]，
-    这与该格式里单双周的表达方式一致。
-    """
+    """精简方言 startWeek/endWeek/step -> 具体周次列表。"""
     if step < 1:
         step = 1
     if start < 1:
@@ -143,6 +139,21 @@ def weeks_from_range(start: int, end: int, step: int, max_week: int) -> list[int
     if end > max_week:
         end = max_week
     return list(range(start, end + 1, step))
+
+
+def weeks_from_type(start: int, end: int, week_type: int, max_week: int) -> list[int]:
+    """标准 WakeUp startWeek/endWeek/type（0全周/1单周/2双周）-> 具体周次列表。"""
+    if start < 1:
+        start = 1
+    if end < start:
+        return []
+    if end > max_week:
+        end = max_week
+    if week_type == 1:
+        return [w for w in range(start, end + 1) if w % 2 == 1]
+    if week_type == 2:
+        return [w for w in range(start, end + 1) if w % 2 == 0]
+    return list(range(start, end + 1))
 
 
 def parse_start_date(raw: object) -> tuple[_dt.date, bool]:
@@ -255,13 +266,22 @@ def convert(bin_path: Path) -> tuple[dict, list[str]]:
         raise ConvertError("文件里没有找到有效的时间段（时间格式或区间无效）")
 
     # 导出文件里超出实际使用的节点往往是填充值（21:25 之后的连续短区间），
-    # 全量导入会让课表凭空多出十几节空行。这里按课程真正用到的最大节次截断。
+    # 全量导入会让课表凭空多出十几节空行。这里按课程真正用到的最大结束节次（startNode + step - 1）截断，避免截短末节连堂（TOOL-01）。
     highest_used = 0
     for item in items:
         if isinstance(item, dict) and not item.get("ownTime"):
             node = item.get("startNode")
-            if isinstance(node, int) and node > highest_used:
-                highest_used = node
+            has_week_type = "type" in item
+            raw_dur = (
+                item.get("stepDuration")
+                if isinstance(item.get("stepDuration"), int)
+                else (item.get("step") if has_week_type else DEFAULT_DURATION)
+            )
+            dur = raw_dur if isinstance(raw_dur, int) and raw_dur >= 1 else DEFAULT_DURATION
+            if isinstance(node, int) and node >= 1:
+                end_node = node + dur - 1
+                if end_node > highest_used:
+                    highest_used = end_node
     if highest_used > 0:
         trimmed = [s for s in slots if s["period"] <= highest_used]
         if len(trimmed) < len(slots):
@@ -309,7 +329,13 @@ def convert(bin_path: Path) -> tuple[dict, list[str]]:
             dropped_overflow += 1
             continue
 
-        duration = DEFAULT_DURATION
+        has_week_type = "type" in item
+        raw_dur = (
+            item.get("stepDuration")
+            if isinstance(item.get("stepDuration"), int)
+            else (item.get("step") if has_week_type else DEFAULT_DURATION)
+        )
+        duration = raw_dur if isinstance(raw_dur, int) and raw_dur >= 1 else DEFAULT_DURATION
         if start_node + duration - 1 > max_period:
             duration = max_period - start_node + 1
             clamped += 1
@@ -317,12 +343,22 @@ def convert(bin_path: Path) -> tuple[dict, list[str]]:
             dropped_overflow += 1
             continue
 
-        weeks = weeks_from_range(
-            int(item.get("startWeek") or 1),
-            int(item.get("endWeek") or effective_max_week),
-            int(item.get("step") or 1),
-            effective_max_week,
-        )
+        start_w = int(item.get("startWeek") or 1)
+        end_w = int(item.get("endWeek") or effective_max_week)
+        if has_week_type:
+            weeks = weeks_from_type(
+                start_w,
+                end_w,
+                int(item.get("type") or 0),
+                effective_max_week,
+            )
+        else:
+            weeks = weeks_from_range(
+                start_w,
+                end_w,
+                int(item.get("step") or 1),
+                effective_max_week,
+            )
         if not weeks:
             continue
 

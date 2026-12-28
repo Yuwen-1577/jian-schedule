@@ -8,13 +8,14 @@ import '../models/time_slot.dart';
 import '../models/workspace/workspace_models.dart';
 import '../utils/constants.dart';
 
-/// SQLite Schema v7 — 面向「以课程为中心 + 云端账号双向同步 + 本地 AI Append-Only 对话账本」的个人学习工作台。
+/// SQLite Schema v8 — 面向「以课程为中心 + 云端账号双向同步 + 本地 AI Append-Only 对话账本」的个人学习工作台。
 ///
 /// 所有同步业务表均包含统一的同步元字段：
-/// `owner_id`, `created_at`, `updated_at`, `deleted_at`, `sync_status`
-/// AI 对话表（`ai_chat_conversations` / `ai_chat_messages` / `ai_chat_compactions`）仅保存在本机，不参与云同步。
+/// `owner_id`, `created_at`, `updated_at`, `server_updated_at`, `deleted_at`, `sync_status`
+/// AI 对话表（`ai_chat_conversations` / `ai_chat_messages` / `ai_chat_compactions`）仅保存在本机，不参与云同步，
+/// 并通过 `ai_chat_conversations.owner_id` 实现同设备多账号隔离。
 class WorkspaceDatabaseSchema {
-  static const int version = 7;
+  static const int version = 8;
 
   /// 按外键依赖从父表到子表的拓扑序排列；云同步 push/pull 严格遵守此顺序。
   static const List<String> syncableTables = [
@@ -40,6 +41,7 @@ class WorkspaceDatabaseSchema {
       'owner_id',
       'created_at',
       'updated_at',
+      'server_updated_at',
       'deleted_at',
       'sync_status',
     },
@@ -52,6 +54,7 @@ class WorkspaceDatabaseSchema {
       'owner_id',
       'created_at',
       'updated_at',
+      'server_updated_at',
       'deleted_at',
       'sync_status',
     },
@@ -65,6 +68,7 @@ class WorkspaceDatabaseSchema {
       'owner_id',
       'created_at',
       'updated_at',
+      'server_updated_at',
       'deleted_at',
       'sync_status',
     },
@@ -80,6 +84,7 @@ class WorkspaceDatabaseSchema {
       'owner_id',
       'created_at',
       'updated_at',
+      'server_updated_at',
       'deleted_at',
       'sync_status',
     },
@@ -97,6 +102,7 @@ class WorkspaceDatabaseSchema {
       'owner_id',
       'created_at',
       'updated_at',
+      'server_updated_at',
       'deleted_at',
       'sync_status',
     },
@@ -109,6 +115,7 @@ class WorkspaceDatabaseSchema {
       'owner_id',
       'created_at',
       'updated_at',
+      'server_updated_at',
       'deleted_at',
       'sync_status',
     },
@@ -124,6 +131,7 @@ class WorkspaceDatabaseSchema {
       'owner_id',
       'created_at',
       'updated_at',
+      'server_updated_at',
       'deleted_at',
       'sync_status',
     },
@@ -137,11 +145,13 @@ class WorkspaceDatabaseSchema {
       'owner_id',
       'created_at',
       'updated_at',
+      'server_updated_at',
       'deleted_at',
       'sync_status',
     },
     'ai_chat_conversations': {
       'id',
+      'owner_id',
       'title',
       'semester_id',
       'is_pinned',
@@ -262,6 +272,7 @@ class WorkspaceDatabaseSchema {
     owner_id TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
+    server_updated_at TEXT,
     deleted_at TEXT,
     sync_status INTEGER NOT NULL DEFAULT 1
   ''';
@@ -452,6 +463,7 @@ class WorkspaceDatabaseSchema {
     await db.execute('''
       CREATE TABLE IF NOT EXISTS ai_chat_conversations (
         id TEXT PRIMARY KEY,
+        owner_id TEXT,
         title TEXT NOT NULL,
         semester_id TEXT,
         is_pinned INTEGER NOT NULL DEFAULT 0,
@@ -684,14 +696,68 @@ class WorkspaceDatabaseSchema {
     }
   }
 
+  static final Expando<bool> _v8ColumnsEnsured = Expando<bool>(
+    'v8_columns_ensured',
+  );
+
+  /// 幂等执行 v7 -> v8 升级：
+  /// 1) 为 8 张同步表补齐 `server_updated_at TEXT`，并将已同步行（`sync_status = 0`）回填为 `updated_at`（BE-03）；
+  /// 2) 为 `ai_chat_conversations` 补齐 `owner_id TEXT` 及索引，实现同设备多账号会话隔离（DATA-02/DATA-18）。
+  static Future<void> upgradeToV8(DatabaseExecutor db) async {
+    for (final table in syncableTables) {
+      if (!await _tableExists(db, table)) continue;
+      await _addColumnIfMissing(db, table, 'server_updated_at', 'TEXT');
+      await db.execute(
+        'UPDATE $table SET server_updated_at = updated_at '
+        'WHERE sync_status = 0 AND server_updated_at IS NULL',
+      );
+    }
+    await upgradeAiChatTablesToV7(db);
+    await _addColumnIfMissing(
+      db,
+      'ai_chat_conversations',
+      'owner_id',
+      'TEXT',
+    );
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_ai_conv_owner_pinned_updated '
+      'ON ai_chat_conversations (owner_id, is_pinned DESC, updated_at DESC)',
+    );
+    if (db is Database) {
+      _v8ColumnsEnsured[db] = true;
+    }
+  }
+
+  /// 幂等确保 v8 列存在（兼容单测中直接注入的 v5/v7 内存库）。
+  static Future<void> ensureV8Columns(DatabaseExecutor db) async {
+    if (db is Database) {
+      if (_v8ColumnsEnsured[db] == true) return;
+      await upgradeToV8(db);
+      return;
+    }
+    await upgradeToV8(db);
+  }
+
   /// 幂等补齐 AI 对话表（按 `Database` 实例 `Expando<bool>` 缓存，兼容注入的 v5/v6 内存测试库）。
   static Future<void> ensureAiChatTables(DatabaseExecutor db) async {
     if (db is Database) {
       if (_aiChatTablesEnsured[db] == true) return;
       await upgradeAiChatTablesToV7(db);
+      await _addColumnIfMissing(
+        db,
+        'ai_chat_conversations',
+        'owner_id',
+        'TEXT',
+      );
       return;
     }
     await upgradeAiChatTablesToV7(db);
+    await _addColumnIfMissing(
+      db,
+      'ai_chat_conversations',
+      'owner_id',
+      'TEXT',
+    );
   }
 
   /// 幂等补齐本地部分唯一索引（兼容既有 v5 老库：先将重复活动行转软删除墓碑再建唯一索引，P2-4.4）。
@@ -753,7 +819,8 @@ class WorkspaceDatabaseSchema {
     DateTime? clock,
   }) async {
     final now = (clock ?? DateTime.now()).toUtc();
-    final sync = SyncMetadata.now(clock: now);
+    // 首次安装默认空白种子标记为 SyncStatus.synced（未修改），防止新设备登录时把空白种子推送覆盖云端真实主学期（DATA-01）
+    final sync = SyncMetadata.now(clock: now, syncStatus: SyncStatus.synced);
     final semester = Semester(
       id: defaultSetId,
       name: '我的课表',
@@ -932,6 +999,10 @@ class WorkspaceDatabaseSchema {
       }
     }
     normalized['sync_status'] = SyncStatus.synced.code;
+    final remoteUpdated = normalized['updated_at']?.toString() ?? '';
+    if (remoteUpdated.isNotEmpty) {
+      normalized['server_updated_at'] = remoteUpdated;
+    }
     if (table == 'schedule_slots' && normalized['active_weeks'] is List) {
       normalized['active_weeks'] = jsonEncode(normalized['active_weeks']);
     }

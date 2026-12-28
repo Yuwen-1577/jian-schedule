@@ -261,12 +261,50 @@ class DesktopHeaderBar extends StatelessWidget {
           child: Row(
             children: [
               const SizedBox(width: Gap.lg),
-              ...leading,
-              // 所有中间留白均作为窗口拖拽与双击最大化感应区
-              const Expanded(
-                child: DesktopWindowDragArea(child: SizedBox.expand()),
+              // UI-07：在 840–1060px 窄桌面窗下支持顶栏安全水平滚动，防止 RenderFlex 溢出，同时保留中间空白区窗口拖拽
+              Expanded(
+                child: LayoutBuilder(
+                  builder: (context, constraints) {
+                    return SingleChildScrollView(
+                      scrollDirection: Axis.horizontal,
+                      physics: const ClampingScrollPhysics(),
+                      child: ConstrainedBox(
+                        constraints: BoxConstraints(
+                          minWidth: constraints.maxWidth,
+                          minHeight: ScheduleDim.desktopToolbarHeight,
+                        ),
+                        child: Stack(
+                          alignment: Alignment.center,
+                          children: [
+                            const Positioned.fill(
+                              child: DesktopWindowDragArea(
+                                child: SizedBox.expand(),
+                              ),
+                            ),
+                            Row(
+                              mainAxisSize: MainAxisSize.max,
+                              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                              children: [
+                                Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: leading,
+                                ),
+                                if (trailing.isNotEmpty) ...[
+                                  const SizedBox(width: Gap.sm),
+                                  Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: trailing,
+                                  ),
+                                ],
+                              ],
+                            ),
+                          ],
+                        ),
+                      ),
+                    );
+                  },
+                ),
               ),
-              ...trailing,
               if (showCaption) ...[
                 if (trailing.isNotEmpty) ...[
                   const SizedBox(width: 8),

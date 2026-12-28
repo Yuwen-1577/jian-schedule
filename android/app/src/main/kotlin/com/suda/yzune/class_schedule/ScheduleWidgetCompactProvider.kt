@@ -24,8 +24,14 @@ class ScheduleWidgetCompactProvider : AppWidgetProvider() {
             for (appWidgetId in appWidgetIds) {
                 WidgetHelper.updateCompactView(context, appWidgetManager, appWidgetId, courses)
             }
+            WidgetHelper.scheduleMidnightRefresh(context)
         }.onFailure { e ->
             android.util.Log.w("ScheduleWidgetCompact", "onUpdate failed", e)
         }
+    }
+
+    override fun onDisabled(context: Context) {
+        super.onDisabled(context)
+        WidgetHelper.scheduleMidnightRefresh(context)
     }
 }

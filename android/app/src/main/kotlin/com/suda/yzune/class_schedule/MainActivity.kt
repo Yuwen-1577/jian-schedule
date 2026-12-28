@@ -554,7 +554,10 @@ class MainActivity : FlutterActivity() {
     private fun isAcceptableShareUri(uri: Uri): Boolean {
         // 仅接受 content://，拒绝 file:// 等，防止被诱导复制本应用私有文件后上传
         if (uri.scheme != ContentResolver.SCHEME_CONTENT) return false
-        val authority = uri.authority ?: return false
+        val rawAuthority = uri.authority ?: return false
+        // AND-05：剥离 Android 多用户前缀（如 "0@authority"），防止绕过本应用自 Provider 校验
+        val authority = rawAuthority.substringAfterLast('@').trim()
+        if (authority.isEmpty()) return false
         return try {
             val provider = packageManager.resolveContentProvider(authority, 0)
             provider == null || provider.packageName != packageName

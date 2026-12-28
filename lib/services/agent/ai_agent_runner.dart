@@ -225,8 +225,13 @@ class AiAgentRunner {
         reasoningSegments.add(effectiveRoundReasoning);
       }
 
-      // 若未触发任何工具调用，直接落库最终回复并更新会话 Token 账本（仅取本轮最终 usage）
-      if (result.toolCalls.isEmpty) {
+      // VER-AI-03：过滤掉 name 为空的残缺工具调用，避免污染账本导致整组用户提问被下一轮丢弃
+      final validToolCalls = result.toolCalls
+          .where((tc) => tc.id.trim().isNotEmpty && tc.name.trim().isNotEmpty)
+          .toList();
+
+      // 若未触发任何有效工具调用，直接落库最终回复并更新会话 Token 账本（仅取本轮最终 usage）
+      if (validToolCalls.isEmpty) {
         final finalMsg = await _persistFinalAssistantMessage(
           db: db,
           conversationId: conversationId,
@@ -251,7 +256,7 @@ class AiAgentRunner {
       // 触发工具调用：先持久化 assistant(tool_call)，再逐个执行并持久化 tool_result
       final tcNow = DateTime.now().toUtc();
       final tcJsonLen = jsonEncode(
-        result.toolCalls.map((t) => t.toJson()).toList(),
+        validToolCalls.map((t) => t.toJson()).toList(),
       ).length;
       final toolCallMsg = await db.upsertAiMessage(
         AiChatMessage(
@@ -261,7 +266,7 @@ class AiAgentRunner {
           entryType: AiMessageEntryType.toolCall,
           content: result.content,
           reasoningContent: effectiveRoundReasoning,
-          toolCalls: result.toolCalls,
+          toolCalls: validToolCalls,
           promptTokens: result.usage?.promptTokens,
           completionTokens: result.usage?.completionTokens,
           totalTokens: result.usage?.totalTokens,
@@ -281,7 +286,7 @@ class AiAgentRunner {
       ledger.add(toolCallMsg);
       onLedgerMessagesChanged?.call(List<AiChatMessage>.from(ledger));
 
-      for (final tc in result.toolCalls) {
+      for (final tc in validToolCalls) {
         if (isStaleOrCancelled()) return null;
 
         final decodedArgs = tc.tryDecodeArguments();
@@ -521,7 +526,8 @@ class AiAgentRunner {
         tools: tools,
         toolChoice: toolChoice,
         responseFormat: AiResponseFormat.text,
-        maxTokens: 4096,
+        // AI-04：提升 Agent 输出上限至 8192，避免推理模型（含思维链）在输出长工具参数时被提前截断
+        maxTokens: 8192,
         temperature: 0.2,
         cancelToken: cancelToken,
         onDelta: onDelta,

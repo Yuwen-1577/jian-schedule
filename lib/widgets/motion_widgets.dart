@@ -301,37 +301,43 @@ class SharedAxisSwitcher extends StatelessWidget {
         final bounded = RepaintBoundary(child: child);
         if (effectiveDuration == Duration.zero) return bounded;
 
-        final enterCurve = CurvedAnimation(
-          parent: primaryAnimation,
-          curve: AppMotion.spatialEnterCurve,
+        const enterOpacityCurve = Interval(
+          0.18,
+          1.0,
+          curve: AppMotion.defaultEffectsCurve,
         );
-        final enterOpacity = CurvedAnimation(
-          parent: primaryAnimation,
-          curve: const Interval(0.18, 1.0, curve: AppMotion.defaultEffectsCurve),
-        );
-        final exitCurve = CurvedAnimation(
-          parent: secondaryAnimation,
+        const exitOpacityCurve = Interval(
+          0.0,
+          0.50,
           curve: AppMotion.spatialExitCurve,
         );
-        final exitOpacity = Tween<double>(begin: 1.0, end: 0.0).animate(
-          CurvedAnimation(
-            parent: secondaryAnimation,
-            curve: const Interval(0.0, 0.50, curve: AppMotion.spatialExitCurve),
-          ),
-        );
-
         final sign = reverse ? -1.0 : 1.0;
 
+        // UI-04：直接调用 Curve.transform，彻底消除每次重建泄漏 CurvedAnimation 与监听器的问题
         return AnimatedBuilder(
           animation: Listenable.merge([primaryAnimation, secondaryAnimation]),
           builder: (context, inner) {
-            final enterOffset = (1.0 - enterCurve.value) * travel * sign;
-            final exitOffset = -exitCurve.value * (travel * 0.6) * sign;
+            final enterVal = AppMotion.spatialEnterCurve.transform(
+              primaryAnimation.value.clamp(0.0, 1.0),
+            );
+            final enterOpacityVal = enterOpacityCurve.transform(
+              primaryAnimation.value.clamp(0.0, 1.0),
+            );
+            final exitVal = AppMotion.spatialExitCurve.transform(
+              secondaryAnimation.value.clamp(0.0, 1.0),
+            );
+            final exitOpacityVal =
+                1.0 -
+                exitOpacityCurve.transform(
+                  secondaryAnimation.value.clamp(0.0, 1.0),
+                );
+            final enterOffset = (1.0 - enterVal) * travel * sign;
+            final exitOffset = -exitVal * (travel * 0.6) * sign;
             final totalDelta = enterOffset + exitOffset;
             final offset = isHorizontal
                 ? Offset(totalDelta, 0)
                 : Offset(0, totalDelta);
-            final opacity = (enterOpacity.value * exitOpacity.value).clamp(
+            final opacity = (enterOpacityVal * exitOpacityVal).clamp(
               0.0,
               1.0,
             );
@@ -427,25 +433,53 @@ class _ExpressiveDialogRoute<T> extends PopupRoute<T> {
     Widget child,
   ) {
     if (reduceMotion || AppMotion.reduceMotion(context)) return child;
-    final isReversing = animation.status == AnimationStatus.reverse;
-    final curved = CurvedAnimation(
-      parent: animation,
-      curve: isReversing
-          ? AppMotion.spatialExitCurve
-          : AppMotion.spatialEnterCurve,
-    );
+    // UI-04：直接对 animation.value 应用 Curve.transform，避免 buildTransitions 泄漏 CurvedAnimation
     return AnimatedBuilder(
-      animation: curved,
+      animation: animation,
       builder: (context, inner) {
-        final dy = (1.0 - curved.value) * -10.0;
+        final isReversing = animation.status == AnimationStatus.reverse;
+        final curve = isReversing
+            ? AppMotion.spatialExitCurve
+            : AppMotion.spatialEnterCurve;
+        final value = curve.transform(animation.value.clamp(0.0, 1.0));
+        final dy = (1.0 - value) * -10.0;
         return Opacity(
-          opacity: curved.value.clamp(0.0, 1.0),
+          opacity: value.clamp(0.0, 1.0),
           child: Transform.translate(offset: Offset(0, dy), child: inner),
         );
       },
       child: child,
     );
   }
+}
+
+/// 为 Dialog / BottomSheet 内的 `TextEditingController` 提供与退场动画严格同步的生命周期托管（UI-03）：
+/// 在路由退场动画彻底结束、子树卸载的 `State.dispose()` 阶段释放控制器，既杜绝退场期 UAF，又不留悬空 Timer。
+class OwnedControllersScope extends StatefulWidget {
+  const OwnedControllersScope({
+    super.key,
+    required this.controllers,
+    required this.builder,
+  });
+
+  final List<ChangeNotifier> controllers;
+  final WidgetBuilder builder;
+
+  @override
+  State<OwnedControllersScope> createState() => _OwnedControllersScopeState();
+}
+
+class _OwnedControllersScopeState extends State<OwnedControllersScope> {
+  @override
+  void dispose() {
+    for (final c in widget.controllers) {
+      c.dispose();
+    }
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => widget.builder(context);
 }
 
 /// 轻量悬浮层显现动效（用于 `QuickAiCommandOverlay` 等浮层卡片），

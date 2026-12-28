@@ -547,8 +547,7 @@ class UnifiedAiGateway implements AgentAiGateway {
         'imageBase64': base64Encode(cappedImages.first.bytes),
         'imageMimeType': cappedImages.first.mimeType,
       } else if (cappedImages.length > 1) ...{
-        'imageBase64': base64Encode(cappedImages.first.bytes),
-        'imageMimeType': cappedImages.first.mimeType,
+        // IO-05：多图时仅传 imagesBase64（ai-proxy 优先读取 imagesBase64），避免首图重复编码导致超 8 MiB
         'imagesBase64': [
           for (final img in cappedImages)
             {
@@ -986,7 +985,24 @@ class UnifiedAiGateway implements AgentAiGateway {
       final contentType = (streamed.headers['content-type'] ?? '').toLowerCase();
 
       if (streamed.statusCode != 200 || !contentType.contains('text/event-stream')) {
-        final full = await http.Response.fromStream(streamed).timeout(timeout);
+        // AI-05：有界读取非 SSE / 错误响应体，防止畸形大响应体导致客户端 OOM
+        final collected = <int>[];
+        await for (final chunk in streamed.stream.timeout(timeout)) {
+          if (cancelToken?.isCancelled ?? false) {
+            throw const AiCancelledException();
+          }
+          collected.addAll(chunk);
+          if (collected.length > maxResponseBytes) {
+            throw const AiGatewayException('模型返回内容过大，已停止解析');
+          }
+        }
+        final full = http.Response.bytes(
+          collected,
+          streamed.statusCode,
+          headers: streamed.headers,
+          request: streamed.request,
+          reasonPhrase: streamed.reasonPhrase,
+        );
         if (cancelToken?.isCancelled ?? false) {
           throw const AiCancelledException();
         }
@@ -1111,7 +1127,7 @@ class UnifiedAiGateway implements AgentAiGateway {
                     ? rawItem['function'] as Map
                     : null;
                 final incomingName =
-                    (fn?['name'] ?? rawItem['name'] ?? '').toString().trim();
+                    (fn?['name'] ?? rawItem['name'] ?? '').toString();
                 final incomingArgs =
                     (fn?['arguments'] ?? rawItem['arguments'] ?? '').toString();
 
@@ -1159,8 +1175,13 @@ class UnifiedAiGateway implements AgentAiGateway {
                 if (incomingId.isNotEmpty && acc.id.isEmpty) {
                   acc.id = incomingId;
                 }
-                if (incomingName.isNotEmpty && acc.name.isEmpty) {
-                  acc.name = incomingName;
+                // AI-05：支持 OpenAI/DeepSeek SSE 分片下发的 function.name 增量拼接（避免重复全名片段叠加）
+                if (incomingName.isNotEmpty) {
+                  if (acc.name.isEmpty) {
+                    acc.name = incomingName;
+                  } else if (incomingName != acc.name) {
+                    acc.name += incomingName;
+                  }
                 }
                 if (incomingArgs.isNotEmpty) {
                   acc.args.write(incomingArgs);
@@ -1185,17 +1206,19 @@ class UnifiedAiGateway implements AgentAiGateway {
 
       final sortedEntries = toolCallAccumulators.entries.toList()
         ..sort((a, b) => a.key.compareTo(b.key));
+      // VER-AI-03：仅保留 name 非空的合法工具调用，防止空名残缺调用污染账本
       final toolCalls = <AiToolCall>[
         for (final entry in sortedEntries)
-          AiToolCall(
-            id: entry.value.id.isNotEmpty
-                ? entry.value.id
-                : 'call_fallback_${entry.key}',
-            name: entry.value.name,
-            argumentsJson: entry.value.args.isEmpty
-                ? '{}'
-                : entry.value.args.toString(),
-          ),
+          if (entry.value.name.trim().isNotEmpty)
+            AiToolCall(
+              id: entry.value.id.isNotEmpty
+                  ? entry.value.id
+                  : 'call_fallback_${entry.key}',
+              name: entry.value.name.trim(),
+              argumentsJson: entry.value.args.isEmpty
+                  ? '{}'
+                  : entry.value.args.toString(),
+            ),
       ];
 
       final finalContent = contentBuffer.toString().trim();
@@ -1423,7 +1446,8 @@ class UnifiedAiGateway implements AgentAiGateway {
         final parsed = AiToolCall.fromJson(Map<String, dynamic>.from(item));
         final trimmedId = parsed.id.trim();
         final trimmedName = parsed.name.trim();
-        if (trimmedName.isNotEmpty || trimmedId.isNotEmpty) {
+        // VER-AI-03：禁止 name 为空的残缺 tool_call 落库
+        if (trimmedName.isNotEmpty) {
           toolCalls.add(
             AiToolCall(
               id: trimmedId.isNotEmpty
@@ -1532,8 +1556,15 @@ class UnifiedAiGateway implements AgentAiGateway {
     }
   }
 
+  static final RegExp _sensitiveDetailRx = RegExp(
+    r'(Bearer\s+[A-Za-z0-9\-._~+/]+=*|sk-[A-Za-z0-9_\-]{8,}|eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}|(?:api[_-]?key|token|authorization|secret)\s*[:=]\s*[^\s,;\"\}]+)',
+    caseSensitive: false,
+  );
+
   static String? _truncateDetail(String raw, {int maxChars = 500}) {
-    final normalized = raw.replaceAll(_whitespaceRx, ' ').trim();
+    // AI-05：落盘 error_detail 前脱敏一切密钥/JWT/Bearer，防止本地明文泄露敏感凭证
+    final redacted = raw.replaceAll(_sensitiveDetailRx, '[REDACTED]');
+    final normalized = redacted.replaceAll(_whitespaceRx, ' ').trim();
     if (normalized.isEmpty) return null;
     if (normalized.length <= maxChars) return normalized;
     return '${normalized.substring(0, maxChars)}…';

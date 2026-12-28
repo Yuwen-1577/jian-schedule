@@ -430,6 +430,45 @@ begin
   where owner_id = auth.uid() and id = 'rpc-slot-1';
 
   perform pg_temp.assert_true(v_weeks = '[2,4,6]'::jsonb, 'schedule_slots.active_weeks jsonb 更新值不匹配');
+
+  -- 验证 BE-07：省略带 SQL DEFAULT 的 NOT NULL 列（max_weeks / sort_order）插入应保留表级默认值而非失败。
+  select * into r4
+  from public.sync_push_batch(
+    'semesters',
+    jsonb_build_array(jsonb_build_object(
+      'id', 'rpc-default-omitted-cols',
+      'name', '省略默认列测试学期',
+      'semester_start', '2026-09-07T00:00:00Z'
+    ))
+  );
+  perform pg_temp.assert_true(r4.status = 'applied', 'BE-07: 省略 DEFAULT 列插入应返回 applied');
+
+  -- 验证 BE-03 / VER-APP-02：碰撞部分唯一索引 uq_time_slots_active_period 时返回 conflict_stale 而不抛出未捕获 23505。
+  select * into r4
+  from public.sync_push_batch(
+    'semester_time_slots',
+    jsonb_build_array(jsonb_build_object(
+      'id', 'rpc-ts-1',
+      'semester_id', 'rpc-default',
+      'period', 1,
+      'start_time', '08:00',
+      'end_time', '08:45'
+    ))
+  );
+  perform pg_temp.assert_true(r4.status = 'applied', '首次插入作息槽应成功');
+
+  select * into r5
+  from public.sync_push_batch(
+    'semester_time_slots',
+    jsonb_build_array(jsonb_build_object(
+      'id', 'rpc-ts-dup-period',
+      'semester_id', 'rpc-default',
+      'period', 1,
+      'start_time', '08:10',
+      'end_time', '08:55'
+    ))
+  );
+  perform pg_temp.assert_true(r5.status = 'conflict_stale', 'BE-03: 碰撞部分唯一索引应返回 conflict_stale 而非中止整批');
 end;
 $$;
 
@@ -514,6 +553,16 @@ begin
 
   -- 退还 r6 后全站活跃数降为 1，user B 再次请求应放行。
   perform public.finalize_ai_quota(r6.log_id, 'refunded');
+  -- 验证 BE-08：p_daily_limit IS NULL 必须抛出 22023。
+  begin
+    perform * from public.reserve_ai_quota(
+      '00000000-0000-4000-8000-0000000000a1', 'text', 'test-model', null, 'smoke-null-limit'
+    );
+    raise exception 'EXPECTED_INVALID_QUOTA_INPUT';
+  exception when invalid_parameter_value then
+    null;
+  end;
+
   select * into r8
   from public.reserve_ai_quota(
     '00000000-0000-4000-8000-0000000000b2', 'text', 'test-model', 5, 'smoke-global-1', 2
@@ -525,13 +574,14 @@ begin
 end;
 $$;
 
--- 10. 私有运维 RPC 权限隔离：authenticated 禁止调用，service_role 正常聚合。
+-- 10. 私有运维 RPC 权限隔离（含即使 GRANT EXECUTE TO PUBLIC 仍由函数体内部角色断言阻断 BE-05）。
+grant execute on function public.admin_dashboard_overview() to authenticated;
 set local role authenticated;
 do $$
 begin
   begin
     perform public.admin_dashboard_overview();
-    raise exception 'EXPECTED_INSUFFICIENT_PRIVILEGE';
+    raise exception 'EXPECTED_SERVICE_ROLE_REQUIRED';
   exception when insufficient_privilege then
     null;
   end;
@@ -539,6 +589,7 @@ end;
 $$;
 
 reset role;
+revoke execute on function public.admin_dashboard_overview() from authenticated;
 
 do $$
 declare

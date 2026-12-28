@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/foundation.dart';
@@ -68,13 +69,31 @@ class IcsImportHelper {
     ScheduleProvider scheduleProvider, {
     WorkspaceProvider? workspaceProvider,
   }) async {
-    final result = IcsImportService.parseIcs(
-      icsText,
-      semesterStart: scheduleProvider.semesterStart,
-      timeSlots: scheduleProvider.timeSlots,
-      semesterId: scheduleProvider.activeSetId,
-      scheduleSetId: scheduleProvider.activeSetId,
-    );
+    final semesterStart = scheduleProvider.semesterStart;
+    final timeSlots = List.of(scheduleProvider.timeSlots);
+    final activeSetId = scheduleProvider.activeSetId;
+    final maxWeeks = scheduleProvider.maxWeeks;
+
+    // IO-04：大文件（>= 32 KB）在后台 Isolate 中解析，避免 10 MB .ics 阻塞主线程 UI
+    final result = icsText.length >= 32 * 1024
+        ? await Isolate.run(
+            () => IcsImportService.parseIcs(
+              icsText,
+              semesterStart: semesterStart,
+              timeSlots: timeSlots,
+              semesterId: activeSetId,
+              scheduleSetId: activeSetId,
+              maxWeeks: maxWeeks,
+            ),
+          )
+        : IcsImportService.parseIcs(
+            icsText,
+            semesterStart: semesterStart,
+            timeSlots: timeSlots,
+            semesterId: activeSetId,
+            scheduleSetId: activeSetId,
+            maxWeeks: maxWeeks,
+          );
 
     if (!context.mounted) return;
     if (result.isEmpty) {
@@ -93,10 +112,10 @@ class IcsImportHelper {
     if (confirmed != true || !context.mounted) return;
 
     final cloud = context.tryRead<CloudSyncProvider>();
-    var importedCourses = 0;
-    for (final course in result.courses) {
-      await scheduleProvider.addCourse(course);
-      importedCourses++;
+    // IO-04：使用单事务批量写入全部课程，取代逐条 addCourse 导致的非原子半导入与多次全表刷新
+    final importedCourses = result.courses.length;
+    if (result.courses.isNotEmpty) {
+      await scheduleProvider.addCourses(result.courses);
     }
 
     var importedTasks = 0;

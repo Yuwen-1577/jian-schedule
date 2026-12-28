@@ -517,14 +517,25 @@ class AgentToolExecutor {
       }
     }
 
+    final usingSnapshotFallback =
+        dbSubjects.isEmpty &&
+        dbCourses.isEmpty &&
+        dbTasks.isEmpty &&
+        fallback != null &&
+        (fallback.subjects.isNotEmpty ||
+            fallback.courses.isNotEmpty ||
+            fallback.pendingTasks.isNotEmpty);
+
     final snapshot = AiContextSnapshot(
       semesterId: semesterId,
-      semesterName:
-          semester?.name ?? fallback?.semesterName ?? '我的课表',
-      semesterStart:
-          semester?.semesterStart ??
-          fallback?.semesterStart ??
-          defaultSemesterStart,
+      semesterName: usingSnapshotFallback
+          ? fallback.semesterName
+          : (semester?.name ?? fallback?.semesterName ?? '我的课表'),
+      semesterStart: usingSnapshotFallback
+          ? fallback.semesterStart
+          : (semester?.semesterStart ??
+              fallback?.semesterStart ??
+              defaultSemesterStart),
       timeSlots: effectiveTimeSlots,
       subjects: effectiveSubjects,
       courses: effectiveCourses,
@@ -559,39 +570,54 @@ class AgentToolExecutor {
       for (final ts in snap.timeSlots) ts.period: ts,
     };
 
+    var queriedWeek = effectiveWeek;
     Iterable<Course> filtered = snap.courses;
     switch (scope) {
       case 'today':
         final todayDay = now.weekday;
-        filtered = filtered.where((c) {
-          if (c.day != todayDay) return false;
-          if (effectiveWeek == null) return true;
-          return c.isActiveInWeek(effectiveWeek);
-        });
+        // AI-04：假期/学期外（effectiveWeek == null）返回空课表，绝不返回该星期全学期所有课程
+        if (effectiveWeek == null) {
+          filtered = const <Course>[];
+        } else {
+          filtered = filtered.where(
+            (c) => c.day == todayDay && c.isActiveInWeek(effectiveWeek),
+          );
+        }
         break;
       case 'tomorrow':
-        final tomorrow = now.add(const Duration(days: 1));
+        final tomorrow = addCalendarDays(now, 1);
         final tomorrowWeek =
             requestedWeek ??
             calculateTeachingWeekOrNull(snap.semesterStart, tomorrow);
-        filtered = filtered.where((c) {
-          if (c.day != tomorrow.weekday) return false;
-          if (tomorrowWeek == null) return true;
-          return c.isActiveInWeek(tomorrowWeek);
-        });
+        // AI-04：周日查明天时 queriedWeek 应准确反映明日（下周一）所在教学周
+        queriedWeek = tomorrowWeek;
+        if (tomorrowWeek == null) {
+          filtered = const <Course>[];
+        } else {
+          filtered = filtered.where(
+            (c) => c.day == tomorrow.weekday && c.isActiveInWeek(tomorrowWeek),
+          );
+        }
         break;
       case 'day':
         final targetDay = (requestedDay ?? now.weekday).clamp(1, 7);
-        filtered = filtered.where((c) {
-          if (c.day != targetDay) return false;
-          if (requestedWeek != null) return c.isActiveInWeek(requestedWeek);
-          if (effectiveWeek != null) return c.isActiveInWeek(effectiveWeek);
-          return true;
-        });
+        if (requestedWeek != null) {
+          filtered = filtered.where(
+            (c) => c.day == targetDay && c.isActiveInWeek(requestedWeek),
+          );
+        } else if (effectiveWeek != null) {
+          filtered = filtered.where(
+            (c) => c.day == targetDay && c.isActiveInWeek(effectiveWeek),
+          );
+        } else {
+          filtered = const <Course>[];
+        }
         break;
       case 'week':
         if (effectiveWeek != null) {
           filtered = filtered.where((c) => c.isActiveInWeek(effectiveWeek));
+        } else {
+          filtered = const <Course>[];
         }
         break;
       case 'subject':
@@ -627,7 +653,7 @@ class AgentToolExecutor {
       'currentDate': DateFormat('yyyy-MM-dd').format(now),
       'currentWeekday': now.weekday,
       'currentTeachingWeek': currentWeek,
-      'queriedWeek': effectiveWeek,
+      'queriedWeek': queriedWeek,
       'semesterName': snap.semesterName,
       'semesterStart': DateFormat('yyyy-MM-dd').format(snap.semesterStart),
       'maxPeriod': snap.maxPeriod,
@@ -740,11 +766,7 @@ class AgentToolExecutor {
             'subjectName': subjNameById[t.subjectId],
             'location': t.location,
             'isDone': t.isDone,
-            'daysRemaining': DateTime(
-              t.dueAt.year,
-              t.dueAt.month,
-              t.dueAt.day,
-            ).difference(todayDate).inDays,
+            'daysRemaining': calendarDayDiff(todayDate, t.dueAt),
           },
       ],
     });
@@ -1096,16 +1118,8 @@ class AgentToolExecutor {
       }
     }
 
-    // 附带本轮用户附件中的提取文本
-    String? firstDocName;
-    for (final att in state.attachments) {
-      if (att.extractedText.trim().isNotEmpty) {
-        firstDocName ??= att.name;
-        materialParts.add('【附件：${att.name}】\n${att.extractedText.trim()}');
-      }
-    }
-
-    // 仅在允许携带学习上下文时读取 SQLite 中该单科的速记与错题（严格单科隔离）
+    // AI-04：优先拼装该单科精准本地速记与错题本，再追加通用会话附件，
+    // 避免大体积跨科附件把单科笔记/错题挤出 12,000 字符出题预算。
     AiContextSnapshot? loadedSnap;
     if (state.includeWorkspaceContext) {
       loadedSnap = (await _loadWorkspaceData(state)).snapshot;
@@ -1140,6 +1154,15 @@ class AgentToolExecutor {
             materialParts.add(buf.toString().trim());
           }
         }
+      }
+    }
+
+    // 再附带本轮用户附件中的提取文本（单科未提供独立本地材料时作为补充）
+    String? firstDocName;
+    for (final att in state.attachments) {
+      if (att.extractedText.trim().isNotEmpty) {
+        firstDocName ??= att.name;
+        materialParts.add('【附件：${att.name}】\n${att.extractedText.trim()}');
       }
     }
 

@@ -6,6 +6,10 @@ import 'settings_widgets.dart';
 class AboutSection extends StatelessWidget {
   const AboutSection({super.key});
 
+  // UI-16：复用单例 PackageInfo Future，避免每次重建重复查询平台版本信息
+  static final Future<PackageInfo> _packageInfoFuture =
+      PackageInfo.fromPlatform();
+
   @override
   Widget build(BuildContext context) {
     return Column(
@@ -32,9 +36,9 @@ class AboutSection extends StatelessWidget {
                 leading: const Icon(Icons.code),
                 title: const Text('版本'),
                 subtitle: FutureBuilder<PackageInfo>(
-                  future: PackageInfo.fromPlatform(),
+                  future: _packageInfoFuture,
                   builder: (context, snapshot) {
-                    final version = snapshot.data?.version ?? '...';
+                    final version = snapshot.data?.version ?? '3.4.0';
                     return Text('v$version');
                   },
                 ),

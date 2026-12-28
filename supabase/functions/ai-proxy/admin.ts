@@ -13,9 +13,61 @@ const RATE_LIMIT_WINDOW_MS = 15 * 60 * 1000;
 const RATE_LIMIT_MAX_FAILURES = 5;
 const GLOBAL_RATE_LIMIT_KEY = "__global__";
 const GLOBAL_RATE_LIMIT_MAX_FAILURES = 60;
+const MAX_ADMIN_BODY_BYTES = 16 * 1024; // BE-02: 防超大未认证 POST OOM 杀掉 256MB 容器
 export const MAX_RATE_LIMIT_IPS = 2048;
 const UUID_REGEX =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+async function readAdminJsonLimited(
+  req: Request,
+): Promise<{ ok: true; data: unknown } | { ok: false; status: number; error: string }> {
+  const cl = Number.parseInt(req.headers.get("content-length") ?? "", 10);
+  if (Number.isFinite(cl) && cl > MAX_ADMIN_BODY_BYTES) {
+    return { ok: false, status: 413, error: "请求体过大" };
+  }
+  if (!req.body) {
+    return { ok: false, status: 400, error: "请求体不能为空" };
+  }
+  const reader = req.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > MAX_ADMIN_BODY_BYTES) {
+        try {
+          await reader.cancel();
+        } catch {
+          // ignore
+        }
+        return { ok: false, status: 413, error: "请求体过大" };
+      }
+      chunks.push(value);
+    }
+  } catch {
+    return { ok: false, status: 400, error: "读取请求体失败" };
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+      // ignore
+    }
+  }
+  const merged = new Uint8Array(total);
+  let off = 0;
+  for (const c of chunks) {
+    merged.set(c, off);
+    off += c.byteLength;
+  }
+  try {
+    const text = new TextDecoder("utf-8", { fatal: true }).decode(merged);
+    return { ok: true, data: JSON.parse(text) };
+  } catch {
+    return { ok: false, status: 400, error: "请求体不是有效 JSON" };
+  }
+}
 
 export interface AdminRpcClient {
   rpc(
@@ -254,6 +306,24 @@ function pruneFailures(
 }
 
 async function defaultListBackups(dir: string): Promise<BackupFileEntry[]> {
+  // INFRA-01：优先读取 backup-db.sh 单独导出的安全元数据清单（backups-manifest.json），
+  // ai-proxy 容器完全不挂载也不接触 .sql.gz 备份正文文件。
+  try {
+    const raw = await Deno.readTextFile(`${dir}/backups-manifest.json`);
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed)) {
+      return parsed
+        .filter((e) =>
+          typeof e === "object" && e !== null &&
+          typeof e.name === "string" &&
+          typeof e.sizeBytes === "number" &&
+          typeof e.modifiedAt === "string"
+        )
+        .slice(0, 20);
+    }
+  } catch {
+    // 若尚未生成 manifest（兼容旧挂载目录），降级为仅列出文件名与 stat 元信息
+  }
   const items: BackupFileEntry[] = [];
   try {
     for await (const entry of Deno.readDir(dir)) {
@@ -321,10 +391,12 @@ export async function handleAdminRequest(
     return adminJson({ error: "Not Found" }, 404);
   }
 
-  const sessionSecret = (
-    getEnv("ADMIN_SESSION_SECRET") ??
-    `${getEnv("SUPABASE_SERVICE_ROLE_KEY") ?? ""}:${adminPassword}`
-  ).trim();
+  // BE-06：docker-compose `${ADMIN_SESSION_SECRET:-}` 未配置时会注入空字符串 ""，
+  // 使用 trim() || fallback 而非 ?? 避免被空字符串击穿导致后台静默 404。
+  const explicitSessionSecret = (getEnv("ADMIN_SESSION_SECRET") ?? "").trim();
+  const serviceRoleFallback = (getEnv("SUPABASE_SERVICE_ROLE_KEY") ?? "").trim();
+  const sessionSecret = explicitSessionSecret ||
+    (serviceRoleFallback ? `${serviceRoleFallback}:${adminPassword}` : "");
   if (sessionSecret.length < 16) {
     return adminJson({ error: "Not Found" }, 404);
   }
@@ -358,12 +430,11 @@ export async function handleAdminRequest(
       );
     }
 
-    let body: unknown;
-    try {
-      body = await req.json();
-    } catch {
-      return adminJson({ error: "请求体不是有效 JSON" }, 400);
+    const parsedBody = await readAdminJsonLimited(req);
+    if (!parsedBody.ok) {
+      return adminJson({ error: parsedBody.error }, parsedBody.status);
     }
+    const body = parsedBody.data;
     const rec =
       typeof body === "object" && body !== null
         ? (body as Record<string, unknown>)
@@ -523,6 +594,11 @@ export async function handleAdminRequest(
         signal: AbortSignal.timeout(10_000),
       });
       if (!res.ok) {
+        try {
+          await res.body?.cancel();
+        } catch {
+          // ignore
+        }
         return adminJson({
           configured: true,
           supported: true,
@@ -567,12 +643,11 @@ export async function handleAdminRequest(
   }
 
   if (req.method === "POST" && path === "/admin/api/users/ban") {
-    let body: unknown;
-    try {
-      body = await req.json();
-    } catch {
-      return adminJson({ error: "请求体不是有效 JSON" }, 400);
+    const parsedBody = await readAdminJsonLimited(req);
+    if (!parsedBody.ok) {
+      return adminJson({ error: parsedBody.error }, parsedBody.status);
     }
+    const body = parsedBody.data;
     const rec =
       typeof body === "object" && body !== null
         ? (body as Record<string, unknown>)
@@ -599,6 +674,11 @@ export async function handleAdminRequest(
           signal: AbortSignal.timeout(10_000),
         },
       );
+      try {
+        await res.body?.cancel();
+      } catch {
+        // ignore
+      }
       if (!res.ok) {
         return adminJson({ error: `操作用户状态失败（HTTP ${res.status}）` }, 502);
       }

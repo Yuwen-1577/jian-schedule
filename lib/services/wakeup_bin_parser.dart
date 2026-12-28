@@ -609,7 +609,15 @@ class WakeupBinParser {
       final y = int.parse(text.substring(0, 4));
       final m = int.parse(text.substring(4, 6));
       final d = int.parse(text.substring(6, 8));
-      parsed = DateTime(y, m, d);
+      // IO-08：校验 8 位数字日期为真实合法公历日期（拒绝 20260231 等溢出日期）
+      if (m >= 1 && m <= 12 && d >= 1 && d <= 31) {
+        final candidate = DateTime(y, m, d);
+        if (candidate.year == y &&
+            candidate.month == m &&
+            candidate.day == d) {
+          parsed = candidate;
+        }
+      }
     }
     if (parsed == null) {
       throw WakeupBinParseException('无法解析学期开始日期：$raw');

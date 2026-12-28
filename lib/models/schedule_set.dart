@@ -15,7 +15,7 @@ class ScheduleSet {
     this.sortOrder = 0,
     int maxWeeks = maxWeekCount,
   }) : id = id ?? const Uuid().v4(),
-       maxWeeks = maxWeeks.clamp(1, maxWeekCount).toInt();
+       maxWeeks = maxWeeks.clamp(1, maxAllowedSemesterWeeks).toInt();
 
   ScheduleSet copyWith({
     String? id,
@@ -56,7 +56,7 @@ class ScheduleSet {
       semesterStart:
           DateTime.tryParse(
             (map['semesterStart'] ?? map['semester_start']) as String? ?? '',
-          ) ??
+          )?.toLocal() ??
           defaultSemesterStart,
       sortOrder: (map['sortOrder'] ?? map['sort_order']) as int? ?? 0,
       maxWeeks: parsedMaxWeeks,

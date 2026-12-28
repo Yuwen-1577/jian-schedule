@@ -53,8 +53,28 @@ void main() {
       final legacyDir = Directory(p.join(root.path, 'legacy'))..createSync();
       final supportDir = Directory(p.join(root.path, 'appdata'))..createSync();
 
-      final legacyDb = File(p.join(legacyDir.path, 'schedule.db'));
-      await legacyDb.writeAsString('legacy-sqlite-bytes');
+      Future<void> writeRealSqliteDb(String path, String marker) async {
+        final db = await databaseFactoryFfi.openDatabase(path);
+        await db.execute(
+          'CREATE TABLE IF NOT EXISTS test_marker (val TEXT PRIMARY KEY)',
+        );
+        await db.delete('test_marker');
+        await db.insert('test_marker', {'val': marker});
+        await db.close();
+      }
+
+      Future<String?> readMarker(String path) async {
+        final db = await databaseFactoryFfi.openDatabase(path);
+        try {
+          final rows = await db.query('test_marker', limit: 1);
+          return rows.isEmpty ? null : rows.first['val'] as String?;
+        } finally {
+          await db.close();
+        }
+      }
+
+      final legacyPath = p.join(legacyDir.path, 'schedule.db');
+      await writeRealSqliteDb(legacyPath, 'legacy-sqlite-bytes');
 
       final resolved = await DatabaseService.resolveDatabaseFilePath(
         forceWindowsMode: true,
@@ -64,17 +84,17 @@ void main() {
 
       expect(resolved, p.join(supportDir.path, 'databases', 'schedule.db'));
       expect(await File(resolved).exists(), isTrue);
-      expect(await File(resolved).readAsString(), 'legacy-sqlite-bytes');
+      expect(await readMarker(resolved), 'legacy-sqlite-bytes');
 
-      // 再次解析时不得覆盖已有新库
-      await File(resolved).writeAsString('new-appdata-bytes');
-      await legacyDb.writeAsString('stale-legacy-bytes');
+      // 再次解析时不得覆盖已有合法新库
+      await writeRealSqliteDb(resolved, 'new-appdata-bytes');
+      await writeRealSqliteDb(legacyPath, 'stale-legacy-bytes');
       final resolvedAgain = await DatabaseService.resolveDatabaseFilePath(
         forceWindowsMode: true,
         appSupportDirResolver: () async => supportDir.path,
         legacyDbDirResolver: () async => legacyDir.path,
       );
-      expect(await File(resolvedAgain).readAsString(), 'new-appdata-bytes');
+      expect(await readMarker(resolvedAgain), 'new-appdata-bytes');
     });
   });
 

@@ -249,8 +249,8 @@ void main() {
   });
 
   group('SQLite v5 -> v6 migration & lazy table creation', () {
-    test('Schema v7 keeps syncableTables strictly unchanged', () {
-      expect(WorkspaceDatabaseSchema.version, 7);
+    test('Schema v8 keeps syncableTables strictly unchanged', () {
+      expect(WorkspaceDatabaseSchema.version, 8);
       expect(
         WorkspaceDatabaseSchema.syncableTables,
         isNot(contains('ai_chat_conversations')),

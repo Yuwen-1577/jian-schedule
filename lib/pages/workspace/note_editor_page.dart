@@ -4,7 +4,6 @@ import 'package:intl/intl.dart';
 import 'package:provider/provider.dart';
 
 import '../../models/workspace/course_note.dart';
-import '../../models/workspace/sync_metadata.dart';
 import '../../providers/workspace_provider.dart';
 import '../../theme/app_theme.dart';
 import '../../theme/responsive.dart';
@@ -252,11 +251,12 @@ class _NoteEditorPageState extends State<NoteEditorPage> {
         : body.split('\n').first.replaceAll(RegExp(r'^#+\s*'), '').trim();
     final base = _persistedNote;
     if (base != null) {
+      // VER-APP-01：保留原始 createdAt、serverUpdatedAt 与单调递增保护，避免覆盖历史时间戳
       return base.copyWith(
         title: effectiveTitle.isEmpty ? '无标题速记' : effectiveTitle,
         markdown: body,
         isPinned: _isPinned,
-        sync: SyncMetadata.now(ownerId: base.sync.ownerId),
+        sync: base.sync.markDirty(ownerId: base.sync.ownerId),
       );
     }
     return CourseNote(
@@ -861,9 +861,11 @@ class _NoteEditorPageState extends State<NoteEditorPage> {
           : (_isExistingNote ? '编辑速记' : '新建速记');
 
       return PopScope(
-        canPop: _allowPop || (!_isDirty && !(_isEditing && _isExistingNote)),
+        canPop:
+            !_saving &&
+            (_allowPop || (!_isDirty && !(_isEditing && _isExistingNote))),
         onPopInvokedWithResult: (didPop, result) {
-          if (!didPop) {
+          if (!didPop && !_saving) {
             if (_isEditing && _isExistingNote) {
               _cancelEditToReadMode();
             } else {
@@ -880,6 +882,7 @@ class _NoteEditorPageState extends State<NoteEditorPage> {
               const SingleActivator(LogicalKeyboardKey.keyE, control: true):
                   _enterEditMode,
             const SingleActivator(LogicalKeyboardKey.escape): () {
+              if (_saving) return;
               if (_isEditing && _isExistingNote) {
                 _cancelEditToReadMode();
               } else {
@@ -887,7 +890,10 @@ class _NoteEditorPageState extends State<NoteEditorPage> {
               }
             },
           },
-          child: Scaffold(
+          // UI-09：确保阅读态初次进入即持有焦点，Ctrl+E / Esc 快捷键立即可用
+          child: Focus(
+            autofocus: true,
+            child: Scaffold(
             body: Column(
               children: [
                 DesktopHeaderBar(
@@ -1153,6 +1159,7 @@ class _NoteEditorPageState extends State<NoteEditorPage> {
                 ),
               ],
             ),
+            ),
           ),
         ),
       );
@@ -1166,9 +1173,11 @@ class _NoteEditorPageState extends State<NoteEditorPage> {
               : (_isExistingNote ? '编辑速记' : '新建速记'));
 
     return PopScope(
-      canPop: _allowPop || (!_isDirty && !(_isEditing && _isExistingNote)),
+      canPop:
+          !_saving &&
+          (_allowPop || (!_isDirty && !(_isEditing && _isExistingNote))),
       onPopInvokedWithResult: (didPop, result) {
-        if (!didPop) {
+        if (!didPop && !_saving) {
           if (_isEditing && _isExistingNote) {
             _cancelEditToReadMode();
           } else {

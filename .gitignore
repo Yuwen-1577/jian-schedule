@@ -51,7 +51,10 @@ app.*.map.json
 *.apk
 
 # Key properties (signing credentials)
-android/key.properties
+**/key.properties
+.env
+.env.*
+!.env.example
 
 # Temporary directories and files
 fonts_temp/
@@ -85,3 +88,4 @@ nul
 # Self-hosted deployment secrets & backups
 deploy/.env
 deploy/backups/
+deploy/backup-meta/

@@ -21,6 +21,8 @@ if [[ -f "$ENV_FILE" ]]; then
   exit 1
 fi
 
+umask 077
+
 read -r POSTGRES_PASSWORD JWT_SECRET ANON_KEY SERVICE_ROLE_KEY ADMIN_PASSWORD ADMIN_SESSION_SECRET < <(python3 - <<'PY'
 import base64, hashlib, hmac, json, secrets, time
 
@@ -57,7 +59,7 @@ ANON_KEY=${ANON_KEY}
 SERVICE_ROLE_KEY=${SERVICE_ROLE_KEY}
 
 DISABLE_SIGNUP=false
-MAILER_AUTOCONFIRM=true
+MAILER_AUTOCONFIRM=false
 SMTP_HOST=
 SMTP_PORT=465
 SMTP_USER=

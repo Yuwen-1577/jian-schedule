@@ -1,10 +1,8 @@
+import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:provider/provider.dart';
-import 'package:home_widget/home_widget.dart';
-import 'package:shared_preferences/shared_preferences.dart';
-import 'dart:io';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 import 'providers/ai_chat_provider.dart';
 import 'providers/cloud_sync_provider.dart';
@@ -14,9 +12,7 @@ import 'providers/workspace_provider.dart';
 import 'services/database_service.dart';
 import 'services/notification_service.dart';
 import 'services/platform_share_service.dart';
-import 'services/widget_service.dart';
 import 'theme/app_theme.dart';
-import 'utils/constants.dart';
 import 'pages/home_page.dart';
 
 Future<void> main() async {
@@ -28,7 +24,7 @@ Future<void> main() async {
     databaseFactory = databaseFactoryFfi;
   }
 
-  // 阶段 1：并行执行互不依赖的启动 I/O（设置读取、Android 小组件/分享通道注册与 SQLite 连接预热）
+  // 阶段 1：并行执行互不依赖的启动 I/O（设置读取与 SQLite 连接预热）
   if (!kIsWeb && Platform.isAndroid) {
     PlatformShareService.instance;
   }
@@ -41,14 +37,6 @@ Future<void> main() async {
         debugPrint('SettingsProvider init degraded: $e');
       }
     }(),
-    if (!kIsWeb && Platform.isAndroid)
-      () async {
-        try {
-          await HomeWidget.registerInteractivityCallback(backgroundCallback);
-        } catch (e) {
-          debugPrint('HomeWidget callback registration failed: $e');
-        }
-      }(),
     () async {
       try {
         await DatabaseService().database;
@@ -113,56 +101,6 @@ Future<void> main() async {
       child: const ScheduleApp(),
     ),
   );
-}
-
-/// 桌面小部件背景回调
-/// 由 WorkManager 触发，运行在独立 isolate 中
-/// 重新初始化数据库并同步最新数据到 Widget
-@pragma('vm:entry-point')
-Future<void> backgroundCallback(Uri? uri) async {
-  WidgetsFlutterBinding.ensureInitialized();
-
-  try {
-    // 在独立 isolate 中需要重新初始化数据库连接
-    final db = DatabaseService();
-
-    // 读取当前活跃课表集 ID（由 ScheduleProvider 同步写入）
-    final prefs = await SharedPreferences.getInstance();
-    final activeSetId = prefs.getString('activeSetId') ?? defaultSetId;
-
-    final scheduleSets = await db.getScheduleSets();
-
-    if (scheduleSets.isEmpty) return;
-
-    // 找到当前活跃集的学期开始日期
-    final activeSet = scheduleSets.firstWhere(
-      (s) => s.id == activeSetId,
-      orElse: () => scheduleSets.first,
-    );
-    if (activeSet.id != activeSetId) {
-      await prefs.setString('activeSetId', activeSet.id);
-    }
-    final courses = await db.getCoursesBySet(activeSet.id);
-    final timeSlots = await db.getTimeSlots(semesterId: activeSet.id);
-    final today = DateTime.now().weekday;
-    final currentWeek = calculateCurrentTeachingWeek(activeSet.semesterStart);
-
-    // 过滤今日课程
-    final todayCourses = courses.where((c) {
-      if (c.day != today) return false;
-      if (currentWeek == null || !c.isActiveInWeek(currentWeek)) return false;
-      return true;
-    }).toList()..sort((a, b) => a.startPeriod.compareTo(b.startPeriod));
-
-    // 同步学期开始日期与桌面小部件（确保后台 isolate 同步后周次计算与主应用一致）
-    await WidgetService.syncSemesterStart(activeSet.semesterStart);
-    await WidgetService.syncAllCourses(courses, timeSlots);
-    await WidgetService.syncTodayCourses(todayCourses, timeSlots);
-    await WidgetService.updateAll();
-  } catch (e) {
-    // 背景回调错误不影响主功能，仅记录日志
-    debugPrint('backgroundCallback error: $e');
-  }
 }
 
 class ScheduleApp extends StatefulWidget {

@@ -64,6 +64,8 @@ class WorkspaceProvider extends ChangeNotifier {
   final Map<String, int> _notesGenerationBySubject = {};
   final Map<String, int> _quizGenerationBySubject = {};
   String? _lastScheduledTaskSignature;
+  Future<void>? _taskReminderQueue;
+  int _taskReminderToken = 0;
   bool _loading = false;
   bool _disposed = false;
   String? _loadError;
@@ -214,6 +216,10 @@ class WorkspaceProvider extends ChangeNotifier {
       final semesterQuestions = await _db.getQuizQuestionsBySemester(
         targetSemId,
       );
+      // DATA-15：预热整学期作答记录，保证未选中科目的 dueReviewCountForSubject 准确返回待复习数
+      final semesterAttemptsBySubject = await _db.getQuizAttemptsBySemester(
+        targetSemId,
+      );
       if (_disposed || gen != _refreshGeneration || _semesterId != targetSemId) {
         return;
       }
@@ -303,6 +309,15 @@ class WorkspaceProvider extends ChangeNotifier {
       for (final q in semesterQuestions) {
         (_quizCache[q.subjectId] ??= <QuizQuestion>[]).add(q);
       }
+      for (final entry in semesterAttemptsBySubject.entries) {
+        _attemptsCache[entry.key] = entry.value;
+        final qs = _quizCache[entry.key];
+        if (qs != null) {
+          _wrongQuizCache[entry.key] = qs
+              .where((q) => entry.value[q.id]?.isWrong == true)
+              .toList();
+        }
+      }
       if (preloadSubjectId != null && preloadedDetail != null) {
         _slotsCache[preloadSubjectId] = preloadedDetail.slots;
         _notesCache[preloadSubjectId] = preloadedDetail.notes;
@@ -331,30 +346,50 @@ class WorkspaceProvider extends ChangeNotifier {
     }
   }
 
-  /// 统一重算并同步当前学期未完成 DDL / 考试的本地提醒（变更完成/删除/改期/切换学期均会自动撤销旧提醒并重建）。
-  Future<void> reconcileTaskReminders({bool force = false}) async {
-    if (_disposed) return;
-    final signature = _computeTaskReminderSignature(_semesterId, _tasks);
-    if (!force && signature == _lastScheduledTaskSignature) return;
-    _lastScheduledTaskSignature = signature;
+  /// 统一重算并同步当前学期未完成 DDL / 考试的本地提醒（串行化防并发交错，覆盖增删改完成、切学期、云合并与导入，DATA-15/SYS-01）。
+  Future<void> reconcileTaskReminders({bool force = false}) {
+    final prev = _taskReminderQueue;
+    final token = ++_taskReminderToken;
+    final current = () async {
+      if (prev != null) {
+        try {
+          await prev;
+        } catch (_) {}
+      }
+      try {
+        if (_disposed) return;
+        final signature = _computeTaskReminderSignature(_semesterId, _tasks);
+        if (!force && signature == _lastScheduledTaskSignature) return;
+        _lastScheduledTaskSignature = signature;
 
-    final customScheduler = _onScheduleTaskReminders;
-    if (customScheduler != null) {
-      await customScheduler(List<TaskEvent>.unmodifiable(_tasks));
-      return;
+        final customScheduler = _onScheduleTaskReminders;
+        if (customScheduler != null) {
+          await customScheduler(List<TaskEvent>.unmodifiable(_tasks));
+          return;
+        }
+        if (!NotificationService.isSupportedPlatform ||
+            (!kReleaseMode &&
+                Platform.environment.containsKey('FLUTTER_TEST'))) {
+          return;
+        }
+        try {
+          await NotificationService().scheduleTaskReminders(
+            tasks: _tasks,
+            maxPendingNotifications: NotificationService.defaultTaskPendingLimit,
+          );
+        } catch (e) {
+          debugPrint('DDL/考试提醒同步失败: $e');
+        }
+      } finally {
+        if (_taskReminderToken == token) {
+          _taskReminderQueue = null;
+        }
+      }
+    }();
+    if (_taskReminderToken == token) {
+      _taskReminderQueue = current;
     }
-    if (!NotificationService.isSupportedPlatform ||
-        Platform.environment.containsKey('FLUTTER_TEST')) {
-      return;
-    }
-    try {
-      await NotificationService().scheduleTaskReminders(
-        tasks: _tasks,
-        maxPendingNotifications: NotificationService.defaultTaskPendingLimit,
-      );
-    } catch (e) {
-      debugPrint('DDL/考试提醒同步失败: $e');
-    }
+    return current;
   }
 
   static String _computeTaskReminderSignature(

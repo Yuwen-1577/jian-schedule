@@ -429,7 +429,10 @@ class _SchedulePageState extends State<SchedulePage> {
               setState(() => _showInspector = !_showInspector);
             },
           },
-          child: Column(
+          // UI-09：确保切换到周课表后自动获得键盘焦点，Ctrl+B / Ctrl+[ / ] / T 快捷键立即可用
+          child: Focus(
+            autofocus: true,
+            child: Column(
             children: [
               // 44px 融合式桌面工具栏（窄桌面自动收纳次要工具进溢出菜单，杜绝 RenderFlex 溢出）
               DesktopHeaderBar(
@@ -763,6 +766,7 @@ class _SchedulePageState extends State<SchedulePage> {
               ),
             ),
           ],
+          ),
           ),
         );
       },
@@ -1698,9 +1702,9 @@ class _DesktopScheduleInspector extends StatelessWidget {
                     if (ok == true) {
                       try {
                         await provider.deleteCourse(c.id);
+                        if (!context.mounted) return;
                         onClearSelection();
-                        if (context.mounted) {
-                          AppToast.show(
+                        AppToast.show(
                             context,
                             '已删除排课「${c.name}」',
                             actionLabel: '撤销',
@@ -1711,7 +1715,6 @@ class _DesktopScheduleInspector extends StatelessWidget {
                             },
                             duration: const Duration(milliseconds: 5000),
                           );
-                        }
                       } catch (e) {
                         if (context.mounted) {
                           AppToast.show(context, '删除失败：$e', isError: true);

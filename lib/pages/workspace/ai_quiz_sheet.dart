@@ -64,6 +64,8 @@ class AiQuizGenerateSheet extends StatefulWidget {
     return showModalBottomSheet<int>(
       context: context,
       isScrollControlled: true,
+      // UI-08：禁用手势下拉关闭，避免绕过 PopScope 的草稿/已生成题目放弃确认
+      enableDrag: false,
       builder: (sheetCtx) => Padding(
         padding: EdgeInsets.only(
           bottom: MediaQuery.viewInsetsOf(sheetCtx).bottom,
@@ -225,9 +227,13 @@ class _AiQuizGenerateSheetState extends State<AiQuizGenerateSheet> {
       }
     } catch (e) {
       if (!mounted || cancelToken.isCancelled) return;
+      // UI-14：脱敏展示友好错误，禁止暴露原始 Dart 异常
       setState(() {
         _generating = false;
-        _error = e.toString();
+        _error = UnifiedAiGateway.sanitizeUserErrorMessage(
+          e,
+          fallback: 'AI 出题失败，请检查网络或配置后重试',
+        );
       });
     } finally {
       if (_activeCancelToken == cancelToken) {
@@ -475,56 +481,69 @@ class _AiQuizGenerateSheetState extends State<AiQuizGenerateSheet> {
                         ),
                       ),
                     ),
-                  const SizedBox(width: Gap.md),
-                  if (!inPreview && canQuickLogin) ...[
-                    FilledButton.tonalIcon(
-                      onPressed: _generating
-                          ? null
-                          : () async {
-                              final ok = await AccountAuthDialog.show(context);
-                              if (ok == true && mounted) {
-                                setState(() => _error = null);
-                              }
-                            },
-                      icon: const Icon(Icons.login_rounded, size: 16),
-                      label: const Text('登录 / 注册'),
+                  const SizedBox(width: Gap.sm),
+                  Flexible(
+                    flex: 0,
+                    child: Wrap(
+                      spacing: Gap.sm,
+                      runSpacing: Gap.xs,
+                      alignment: WrapAlignment.end,
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      children: [
+                        if (!inPreview && canQuickLogin)
+                          FilledButton.tonalIcon(
+                            onPressed: _generating
+                                ? null
+                                : () async {
+                                    final ok = await AccountAuthDialog.show(
+                                      context,
+                                    );
+                                    if (ok == true && mounted) {
+                                      setState(() => _error = null);
+                                    }
+                                  },
+                            icon: const Icon(Icons.login_rounded, size: 16),
+                            label: const Text('登录 / 注册'),
+                          ),
+                        if (inPreview)
+                          FilledButton.icon(
+                            onPressed: (_checkedIds.isEmpty || _importing)
+                                ? null
+                                : _importSelected,
+                            icon: _importing
+                                ? SizedBox(
+                                    width: 14,
+                                    height: 14,
+                                    child: CircularProgressIndicator(
+                                      strokeWidth: 2,
+                                      color: cs.onPrimary,
+                                    ),
+                                  )
+                                : const Icon(Icons.check, size: 16),
+                            label: Text(
+                              _importing
+                                  ? '导入中…'
+                                  : '导入 ${_checkedIds.length} 道题',
+                            ),
+                          )
+                        else
+                          FilledButton.icon(
+                            onPressed: _generating ? null : _generate,
+                            icon: _generating
+                                ? SizedBox(
+                                    width: 14,
+                                    height: 14,
+                                    child: CircularProgressIndicator(
+                                      strokeWidth: 2,
+                                      color: cs.onPrimary,
+                                    ),
+                                  )
+                                : const Icon(Icons.auto_awesome, size: 16),
+                            label: Text(_generating ? '正在命题…' : '生成题目'),
+                          ),
+                      ],
                     ),
-                    const SizedBox(width: Gap.sm),
-                  ],
-                  if (inPreview)
-                    FilledButton.icon(
-                      onPressed: (_checkedIds.isEmpty || _importing)
-                          ? null
-                          : _importSelected,
-                      icon: _importing
-                          ? SizedBox(
-                              width: 14,
-                              height: 14,
-                              child: CircularProgressIndicator(
-                                strokeWidth: 2,
-                                color: cs.onPrimary,
-                              ),
-                            )
-                          : const Icon(Icons.check, size: 16),
-                      label: Text(
-                        _importing ? '导入中…' : '导入 ${_checkedIds.length} 道题',
-                      ),
-                    )
-                  else
-                    FilledButton.icon(
-                      onPressed: _generating ? null : _generate,
-                      icon: _generating
-                          ? SizedBox(
-                              width: 14,
-                              height: 14,
-                              child: CircularProgressIndicator(
-                                strokeWidth: 2,
-                                color: cs.onPrimary,
-                              ),
-                            )
-                          : const Icon(Icons.auto_awesome, size: 16),
-                      label: Text(_generating ? '正在命题…' : '生成题目'),
-                    ),
+                  ),
                 ],
               ),
             ),

@@ -38,11 +38,17 @@ class TodayWorkspacePage extends StatefulWidget {
     this.onOpenSubject,
     this.onOpenSchedule,
     this.onOpenAiAssistant,
+    this.onOpenCommandPalette,
+    this.onSelectTab,
+    this.onOpenAiWithPrompt,
   });
 
   final ValueChanged<String>? onOpenSubject;
   final VoidCallback? onOpenSchedule;
   final VoidCallback? onOpenAiAssistant;
+  final VoidCallback? onOpenCommandPalette;
+  final ValueChanged<int>? onSelectTab;
+  final ValueChanged<String>? onOpenAiWithPrompt;
 
   @override
   State<TodayWorkspacePage> createState() => _TodayWorkspacePageState();
@@ -925,19 +931,38 @@ class _TodayWorkspacePageState extends State<TodayWorkspacePage>
                 IconButton(
                   tooltip: '全局搜索',
                   icon: const Icon(Icons.search_rounded),
-                  onPressed: () => DesktopCommandPalette.show(
-                    context,
-                    onSelectTab: (idx) {
-                      if (idx == 1) widget.onOpenSchedule?.call();
-                    },
-                    onSelectSubject: (id) => _openSubjectSpace(context, id),
-                    onOpenSettingsTab: (tab) => Navigator.of(context).push(
-                      MaterialPageRoute(
-                        builder: (_) => SettingsPage(initialTab: tab),
+                  onPressed: () {
+                    // UI-01：优先复用 HomePage 的跨端命令面板回调，保证移动端全 Tab 与 AI 提问均生效
+                    if (widget.onOpenCommandPalette != null) {
+                      widget.onOpenCommandPalette!();
+                      return;
+                    }
+                    DesktopCommandPalette.show(
+                      context,
+                      onSelectTab: (idx) {
+                        if (widget.onSelectTab != null) {
+                          widget.onSelectTab!(idx);
+                        } else if (idx == 1) {
+                          widget.onOpenSchedule?.call();
+                        } else if (idx == 3) {
+                          widget.onOpenAiAssistant?.call();
+                        }
+                      },
+                      onSelectSubject: (id) => _openSubjectSpace(context, id),
+                      onOpenSettingsTab: (tab) => Navigator.of(context).push(
+                        MaterialPageRoute(
+                          builder: (_) => SettingsPage(initialTab: tab),
+                        ),
                       ),
-                    ),
-                    onOpenAiAssistant: (_) => widget.onOpenAiAssistant?.call(),
-                  ),
+                      onOpenAiAssistant: (prompt) {
+                        if (widget.onOpenAiWithPrompt != null) {
+                          widget.onOpenAiWithPrompt!(prompt);
+                        } else {
+                          widget.onOpenAiAssistant?.call();
+                        }
+                      },
+                    );
+                  },
                 ),
                 FilledButton.tonalIcon(
                   onPressed: () => _createTask(context),

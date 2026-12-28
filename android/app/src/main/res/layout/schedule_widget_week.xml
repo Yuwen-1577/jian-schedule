@@ -18,17 +18,18 @@
         android:paddingBottom="8dp"
         android:singleLine="true" />
 
-    <TableLayout
+    <LinearLayout
         android:id="@+id/widget_week_content"
         android:layout_width="match_parent"
         android:layout_height="0dp"
         android:layout_weight="1"
-        android:visibility="gone"
-        android:stretchColumns="*">
+        android:orientation="vertical"
+        android:visibility="gone">
 
-        <TableRow
+        <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
+            android:orientation="horizontal"
             android:paddingBottom="4dp">
 
             <TextView
@@ -101,12 +102,13 @@
                 android:textColor="@color/widget_text_secondary"
                 android:gravity="center" />
 
-        </TableRow>
+        </LinearLayout>
 
-        <TableRow
+        <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="0dp"
-            android:layout_weight="1">
+            android:layout_weight="1"
+            android:orientation="horizontal">
 
             <LinearLayout
                 android:id="@+id/week_cell_mon"
@@ -171,9 +173,9 @@
                 android:orientation="vertical"
                 android:padding="3dp" />
 
-        </TableRow>
+        </LinearLayout>
 
-    </TableLayout>
+    </LinearLayout>
 
     <TextView
         android:id="@+id/widget_week_empty"

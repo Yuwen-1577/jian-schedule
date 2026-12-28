@@ -11,6 +11,7 @@ import '../../services/server_contracts.dart';
 import '../../theme/app_theme.dart';
 import '../../utils/provider_extensions.dart';
 import '../../widgets/app_toast.dart';
+import '../../widgets/motion_widgets.dart';
 import '../../widgets/server_health_dialog.dart';
 import '../../widgets/sync_conflicts_dialog.dart';
 import '../workspace/account_auth_dialog.dart';
@@ -37,131 +38,136 @@ class _OcrConfigSectionState extends State<OcrConfigSection> {
   }) {
     final controller = TextEditingController(text: initialValue);
     var saving = false;
+    // UI-03：OwnedControllersScope 在弹窗退场动画结束后再释放 controller，避免退出期 UAF
     showDialog<void>(
       context: context,
-      builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setDialogState) => AlertDialog(
-          title: Text('修改 $title'),
-          content: TextField(
-            controller: controller,
-            obscureText: isPassword,
-            decoration: InputDecoration(hintText: hint ?? '请输入 $title'),
-          ),
-          actions: [
-            TextButton(
-              onPressed: saving ? null : () => Navigator.pop(ctx),
-              child: const Text('取消'),
+      builder: (ctx) => OwnedControllersScope(
+        controllers: [controller],
+        builder: (ctx) => StatefulBuilder(
+          builder: (ctx, setDialogState) => AlertDialog(
+            title: Text('修改 $title'),
+            content: TextField(
+              controller: controller,
+              obscureText: isPassword,
+              decoration: InputDecoration(hintText: hint ?? '请输入 $title'),
             ),
-            FilledButton(
-              onPressed: saving
-                  ? null
-                  : () async {
-                      setDialogState(() => saving = true);
-                      try {
-                        await onSave(controller.text.trim());
-                        if (ctx.mounted) Navigator.pop(ctx);
-                      } catch (e) {
-                        if (ctx.mounted) {
-                          setDialogState(() => saving = false);
-                          AppToast.show(ctx, '保存失败：$e', isError: true);
+            actions: [
+              TextButton(
+                onPressed: saving ? null : () => Navigator.pop(ctx),
+                child: const Text('取消'),
+              ),
+              FilledButton(
+                onPressed: saving
+                    ? null
+                    : () async {
+                        setDialogState(() => saving = true);
+                        try {
+                          await onSave(controller.text.trim());
+                          if (ctx.mounted) Navigator.pop(ctx);
+                        } catch (e) {
+                          if (ctx.mounted) {
+                            setDialogState(() => saving = false);
+                            AppToast.show(ctx, '保存失败：$e', isError: true);
+                          }
                         }
-                      }
-                    },
-              child: Text(saving ? '保存中…' : '保存'),
-            ),
-          ],
+                      },
+                child: Text(saving ? '保存中…' : '保存'),
+              ),
+            ],
+          ),
         ),
       ),
-    ).whenComplete(controller.dispose);
+    );
   }
 
   void _editServerConfig(BuildContext context, SettingsProvider settings) {
     final urlCtrl = TextEditingController(text: settings.supabaseUrl);
     final keyCtrl = TextEditingController(text: settings.supabaseAnonKey);
     var saving = false;
+    // UI-03：OwnedControllersScope 在弹窗退场动画结束后释放控制器
     showDialog<void>(
       context: context,
-      builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setDialogState) => AlertDialog(
-          title: const Text('配置云端服务 (Supabase)'),
-          content: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              TextField(
-                controller: urlCtrl,
-                decoration: const InputDecoration(
-                  labelText: 'Supabase Project URL',
-                  hintText: 'https://xxxx.supabase.co',
+      builder: (ctx) => OwnedControllersScope(
+        controllers: [urlCtrl, keyCtrl],
+        builder: (ctx) => StatefulBuilder(
+          builder: (ctx, setDialogState) => AlertDialog(
+            title: const Text('配置云端服务 (Supabase)'),
+            content: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                TextField(
+                  controller: urlCtrl,
+                  decoration: const InputDecoration(
+                    labelText: 'Supabase Project URL',
+                    hintText: 'https://xxxx.supabase.co',
+                  ),
                 ),
-              ),
-              const SizedBox(height: 12),
-              TextField(
-                controller: keyCtrl,
-                obscureText: true,
-                decoration: const InputDecoration(
-                  labelText: 'Supabase Anon Key',
-                  hintText: 'eyJhbGciOi...',
+                const SizedBox(height: 12),
+                TextField(
+                  controller: keyCtrl,
+                  obscureText: true,
+                  decoration: const InputDecoration(
+                    labelText: 'Supabase Anon Key',
+                    hintText: 'eyJhbGciOi...',
+                  ),
                 ),
-              ),
-            ],
-          ),
-          actions: [
-            if (settings.hasBuiltInCloudServerConfig &&
-                !settings.isUsingBuiltInCloudServerConfig)
+              ],
+            ),
+            actions: [
+              if (settings.hasBuiltInCloudServerConfig &&
+                  !settings.isUsingBuiltInCloudServerConfig)
+                TextButton(
+                  onPressed: saving
+                      ? null
+                      : () async {
+                          setDialogState(() => saving = true);
+                          try {
+                            await settings.resetToBuiltInCloudServerConfig();
+                            if (ctx.mounted) Navigator.pop(ctx);
+                            if (context.mounted) {
+                              AppToast.show(context, '已恢复官方默认云服务地址');
+                            }
+                          } catch (e) {
+                            if (ctx.mounted) {
+                              setDialogState(() => saving = false);
+                              AppToast.show(ctx, '恢复失败：$e', isError: true);
+                            }
+                          }
+                        },
+                  child: const Text('恢复官方默认'),
+                ),
               TextButton(
+                onPressed: saving ? null : () => Navigator.pop(ctx),
+                child: const Text('取消'),
+              ),
+              FilledButton(
                 onPressed: saving
                     ? null
                     : () async {
                         setDialogState(() => saving = true);
                         try {
-                          await settings.resetToBuiltInCloudServerConfig();
+                          await settings.setCloudServerConfig(
+                            url: urlCtrl.text.trim(),
+                            anonKey: keyCtrl.text.trim(),
+                          );
                           if (ctx.mounted) Navigator.pop(ctx);
                           if (context.mounted) {
-                            AppToast.show(context, '已恢复官方默认云服务地址');
+                            AppToast.show(context, '云端服务地址已保存');
                           }
                         } catch (e) {
                           if (ctx.mounted) {
                             setDialogState(() => saving = false);
-                            AppToast.show(ctx, '恢复失败：$e', isError: true);
+                            AppToast.show(ctx, '保存失败：$e', isError: true);
                           }
                         }
                       },
-                child: const Text('恢复官方默认'),
+                child: Text(saving ? '保存中…' : '保存'),
               ),
-            TextButton(
-              onPressed: saving ? null : () => Navigator.pop(ctx),
-              child: const Text('取消'),
-            ),
-            FilledButton(
-              onPressed: saving
-                  ? null
-                  : () async {
-                      setDialogState(() => saving = true);
-                      try {
-                        await settings.setCloudServerConfig(
-                          url: urlCtrl.text.trim(),
-                          anonKey: keyCtrl.text.trim(),
-                        );
-                        if (ctx.mounted) Navigator.pop(ctx);
-                        if (context.mounted) {
-                          AppToast.show(context, '云端服务地址已保存');
-                        }
-                      } catch (e) {
-                        if (ctx.mounted) {
-                          setDialogState(() => saving = false);
-                          AppToast.show(ctx, '保存失败：$e', isError: true);
-                        }
-                      }
-                    },
-              child: Text(saving ? '保存中…' : '保存'),
-            ),
-          ],
+            ],
+          ),
         ),
       ),
-    ).whenComplete(() {
-      urlCtrl.dispose();
-      keyCtrl.dispose();
-    });
+    );
   }
 
   Future<void> _testAiConnection() async {

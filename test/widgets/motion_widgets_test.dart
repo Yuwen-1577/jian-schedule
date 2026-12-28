@@ -180,6 +180,7 @@ void main() {
     ) async {
       int taps = 0;
 
+      // 1) 正常动效下按压产生微缩放并正常触发点击
       await tester.pumpWidget(
         MaterialApp(
           home: Scaffold(
@@ -198,11 +199,57 @@ void main() {
       final gesture = await tester.startGesture(
         tester.getCenter(find.text('TapMe')),
       );
+      // 首帧启动 Ticker (t=0)，次帧推进 50ms 弹簧物理进入按压缩放态
+      await tester.pump();
       await tester.pump(const Duration(milliseconds: 50));
+      final normalTransform = tester.widget<Transform>(
+        find.descendant(
+          of: find.byType(SpringTapScale),
+          matching: find.byType(Transform),
+        ),
+      );
+      expect(normalTransform.transform.storage[0], lessThan(1.0));
+      expect(normalTransform.transform.storage[5], lessThan(1.0));
       await gesture.up();
       await tester.pumpAndSettle();
-
       expect(taps, equals(1));
+
+      // 2) TEST-02：真实开启 disableAnimations 时跳过弹簧缩放（scale 始终保持 1.0）
+      await tester.pumpWidget(
+        MaterialApp(
+          home: MediaQuery(
+            data: const MediaQueryData(disableAnimations: true),
+            child: Scaffold(
+              body: Center(
+                child: SpringTapScale(
+                  child: ElevatedButton(
+                    onPressed: () => taps++,
+                    child: const Text('TapMeReduced'),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+
+      final g2 = await tester.startGesture(
+        tester.getCenter(find.text('TapMeReduced')),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
+      final reducedTransform = tester.widget<Transform>(
+        find.descendant(
+          of: find.byType(SpringTapScale),
+          matching: find.byType(Transform),
+        ),
+      );
+      expect(reducedTransform.transform.storage[0], equals(1.0));
+      expect(reducedTransform.transform.storage[5], equals(1.0));
+      await g2.up();
+      await tester.pumpAndSettle();
+
+      expect(taps, equals(2));
       expect(tester.takeException(), isNull);
     });
 

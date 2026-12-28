@@ -410,7 +410,8 @@ class ScheduleDataValidator {
         min: 1,
         max: maxTimeSlots,
       );
-      final maxAllowedPeriod = maxPeriodBySemester[semId] ?? maxTimeSlots;
+      final maxAllowedPeriod =
+          maxPeriodBySemester[semId] ?? defaultTimeSlots.length;
       if (startPeriod + duration - 1 > maxAllowedPeriod) {
         _fail('$label 的结束节次超出所属学期的时间表范围（最多 $maxAllowedPeriod 节）');
       }
@@ -491,11 +492,11 @@ class ScheduleDataValidator {
       if (kindRaw != 'ddl' && kindRaw != 'exam') {
         _fail('$label.kind 必须是 ddl 或 exam');
       }
-      final title = _readString(
+      final title = _readOptionalString(
         map['title'],
         '$label.title',
+        defaultValue: '',
         maxLength: 300,
-        nonBlank: true,
       );
       final dueAtRaw = _readString(
         map['due_at'] ?? map['dueAt'],
@@ -571,11 +572,11 @@ class ScheduleDataValidator {
       if (!subjectIds.contains(subjectId)) {
         _fail('$label.subject_id 找不到对应的课程');
       }
-      final title = _readString(
+      final title = _readOptionalString(
         map['title'],
         '$label.title',
+        defaultValue: '',
         maxLength: 300,
-        nonBlank: true,
       );
       final markdown = _readOptionalString(
         map['markdown'],
@@ -647,11 +648,11 @@ class ScheduleDataValidator {
         nonBlank: true,
       );
       final options = _parseQuizOptions(map['options'], '$label.options');
-      final answer = _readString(
+      final answer = _readOptionalString(
         map['answer'],
         '$label.answer',
+        defaultValue: '',
         maxLength: 10000,
-        nonBlank: true,
       );
       final explanation = _readOptionalString(
         map['explanation'],
@@ -785,8 +786,8 @@ class ScheduleDataValidator {
         _fail('$label.active_weeks 不是有效数组');
       }
     }
-    if (decoded is! List || decoded.isEmpty) {
-      _fail('$label.active_weeks 必须是非空整数数组');
+    if (decoded is! List) {
+      _fail('$label.active_weeks 必须是整数数组');
     }
     final weeks = <int>[];
     final seen = <int>{};

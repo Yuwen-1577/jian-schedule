@@ -52,13 +52,21 @@ class LocalRestorePointInfo {
   final String? errorMessage;
 }
 
-/// 本地优先（Local-First）数据库服务（SQLite Schema v5）。
+/// 本地优先（Local-First）数据库服务（SQLite Schema v8）。
 ///
-/// 底层采用单数据源的 v5 同步表结构（`semesters` / `subjects` / `schedule_slots` /
+/// 底层采用单数据源的 v8 同步表结构（`semesters` / `subjects` / `schedule_slots` /
 /// `semester_time_slots` / `task_events` / `course_notes` / `quiz_questions` /
 /// `quiz_attempts` + `sync_meta`），同时保留面向现有 UI 与小部件的 `Course` 投影接口，
 /// 并内置账号数据认领与增量云同步原语。
+class _CachedOwner {
+  const _CachedOwner(this.value);
+  final String? value;
+}
+
 class DatabaseService {
+  static final Expando<_CachedOwner> _ownerCache = Expando<_CachedOwner>(
+    'db_current_owner',
+  );
   static Database? _sharedDatabase;
   static final DatabaseService _instance = DatabaseService._internal();
 
@@ -132,16 +140,18 @@ class DatabaseService {
     await WorkspaceDatabaseSchema.ensurePerformanceIndexes(db);
     await WorkspaceDatabaseSchema.ensureUniqueConstraints(db);
     await WorkspaceDatabaseSchema.ensureAiChatTables(db);
+    await WorkspaceDatabaseSchema.ensureV8Columns(db);
   }
 
   static Future<void> _quarantineIfCorrupt(String targetPath) async {
     final targetFile = File(targetPath);
     if (!await targetFile.exists()) return;
     final targetLen = await targetFile.length();
+    // DATA-07：非空但魔数头损坏/截断的文件也必须隔离，否则直接 openDatabase 报 SQLITE_NOTADB 永久无法启动
     final isCorruptTarget =
         targetLen == 0 ||
-        (await _hasSqliteHeader(targetFile) &&
-            !await _verifySqliteIntegrity(targetPath));
+        !await _hasSqliteHeader(targetFile) ||
+        !await _verifySqliteIntegrity(targetPath);
     if (!isCorruptTarget) return;
     final quarantinePath =
         '$targetPath.corrupt.${DateTime.now().millisecondsSinceEpoch}';
@@ -173,7 +183,8 @@ class DatabaseService {
     bool? forceWindowsMode,
     bool? forceIntegrityCheck,
   }) async {
-    final isTestEnv = Platform.environment.containsKey('FLUTTER_TEST');
+    final isTestEnv =
+        !kReleaseMode && Platform.environment.containsKey('FLUTTER_TEST');
     final isWindowsApp = forceWindowsMode ?? (Platform.isWindows && !isTestEnv);
     if (!isWindowsApp) {
       final dbPath = await (legacyDbDirResolver ?? getDatabasesPath)();
@@ -304,6 +315,7 @@ class DatabaseService {
   static Future<void> onCreate(Database db, int version) async {
     await WorkspaceDatabaseSchema.createV5Tables(db);
     await WorkspaceDatabaseSchema.ensureAiChatTables(db);
+    await WorkspaceDatabaseSchema.ensureV8Columns(db);
     await WorkspaceDatabaseSchema.seedDefaultWorkspace(db);
   }
 
@@ -361,6 +373,9 @@ class DatabaseService {
     if (oldVersion < 7) {
       await WorkspaceDatabaseSchema.upgradeAiChatTablesToV7(db);
     }
+    if (oldVersion < 8) {
+      await WorkspaceDatabaseSchema.upgradeToV8(db);
+    }
   }
 
   static Future<void> _addColumnIfMissing(
@@ -394,9 +409,19 @@ class DatabaseService {
       'key': key,
       'value': value,
     }, conflictColumn: 'key');
+    if (key == 'current_owner_id') {
+      _ownerCache[db] = _CachedOwner(value);
+    }
   }
 
-  Future<String?> getCurrentOwnerId() => getSyncMeta('current_owner_id');
+  Future<String?> getCurrentOwnerId() async {
+    final db = await database;
+    final cached = _ownerCache[db];
+    if (cached != null) return cached.value;
+    final value = await getSyncMeta('current_owner_id');
+    _ownerCache[db] = _CachedOwner(value);
+    return value;
+  }
 
   /// 退出账号或切换云端端点时清除活跃 owner，确保后续游客写入不再挂到旧账号名下（P1-04）。
   Future<void> clearCurrentOwnerId() async {
@@ -406,6 +431,7 @@ class DatabaseService {
       where: 'key = ?',
       whereArgs: ['current_owner_id'],
     );
+    _ownerCache[db] = const _CachedOwner(null);
   }
 
   /// 确保已登录账号至少拥有一个归属自己的活跃学期（防止在共享设备上登录账号 B 时无可用学期或落入账号 A 的学期）。
@@ -463,22 +489,209 @@ class DatabaseService {
     return ' AND ($col = ? OR $col IS NULL)';
   }
 
-  /// 用户首次登录账号后，将本机所有未归属（`owner_id IS NULL`）游客数据认领到该账号并标脏，准备上云。
+  /// 判断本机当前作用域是否仅包含首次安装种入且从未被用户修改过的空白默认种子（DATA-01）。
+  Future<bool> isPristineDefaultWorkspace({String? forOwnerId}) async {
+    final db = await database;
+    final scopeWhere = (forOwnerId == null || forOwnerId.isEmpty)
+        ? 'owner_id IS NULL'
+        : '(owner_id IS NULL OR owner_id = ?)';
+    final scopeArgs = (forOwnerId == null || forOwnerId.isEmpty)
+        ? null
+        : <Object?>[forOwnerId];
+
+    final semRows = await db.query(
+      'semesters',
+      columns: ['id', 'name', 'max_weeks', 'sync_status', 'deleted_at', 'owner_id'],
+      where: scopeWhere,
+      whereArgs: scopeArgs,
+    );
+    if (semRows.length != 1) return false;
+    final sem = semRows.first;
+    if (sem['owner_id'] != null ||
+        sem['id'] != defaultSetId ||
+        sem['name'] != '我的课表' ||
+        sem['deleted_at'] != null ||
+        (sem['sync_status'] as int? ?? 1) != SyncStatus.synced.code ||
+        ((sem['max_weeks'] as int?) ?? maxWeekCount) != maxWeekCount) {
+      return false;
+    }
+
+    final dirtySlots = Sqflite.firstIntValue(
+      await db.rawQuery(
+        'SELECT COUNT(*) FROM semester_time_slots '
+        'WHERE $scopeWhere AND (sync_status != 0 OR deleted_at IS NOT NULL OR owner_id IS NOT NULL)',
+        scopeArgs,
+      ),
+    );
+    if ((dirtySlots ?? 0) > 0) return false;
+
+    for (final table in const [
+      'subjects',
+      'schedule_slots',
+      'task_events',
+      'course_notes',
+      'quiz_questions',
+      'quiz_attempts',
+    ]) {
+      final cnt = Sqflite.firstIntValue(
+        await db.rawQuery(
+          'SELECT COUNT(*) FROM $table WHERE $scopeWhere',
+          scopeArgs,
+        ),
+      );
+      if ((cnt ?? 0) > 0) return false;
+    }
+    return true;
+  }
+
+  /// 清理未认领的空白默认占位种子（当云端已有真实学期时调用，避免残留多余空课表，DATA-01）。
+  Future<void> deletePristineDefaultSeed() async {
+    final db = await database;
+    if (!await isPristineDefaultWorkspace()) return;
+    await db.transaction((txn) async {
+      await txn.delete(
+        'semester_time_slots',
+        where: 'semester_id = ? AND owner_id IS NULL AND sync_status = 0',
+        whereArgs: [defaultSetId],
+      );
+      await txn.delete(
+        'semesters',
+        where: 'id = ? AND owner_id IS NULL AND sync_status = 0',
+        whereArgs: [defaultSetId],
+      );
+    });
+  }
+
+  /// 判断指定账号是否已有归属自己的活跃学期（用于区分新设备登录老账号 vs 全新空云端账号）。
+  Future<bool> hasOwnedActiveSemesters(String ownerId) async {
+    final db = await database;
+    final cnt = Sqflite.firstIntValue(
+      await db.rawQuery(
+        'SELECT COUNT(*) FROM semesters WHERE owner_id = ? AND deleted_at IS NULL',
+        [ownerId],
+      ),
+    );
+    return (cnt ?? 0) > 0;
+  }
+
+  /// 共享设备切换账号时，安全清理其他账号已 100% 同步到云端的本地缓存行（DATA-02）：
+  /// - 仅当另一个账号在本机没有任何待同步脏记录（`sync_status = 1`）时才按子→父顺序清除其缓存；
+  /// - 若另一账号存在未同步离线修改，则保留其行不造成数据丢失（并由读写层与 `applyRemoteChanges` 严格隔离）。
+  Future<int> purgeOtherOwnersCleanSyncedData(String activeOwnerId) async {
+    final db = await database;
+    final otherOwners = <String>{};
+    for (final table in WorkspaceDatabaseSchema.syncableTables) {
+      final rows = await db.rawQuery(
+        'SELECT DISTINCT owner_id FROM $table '
+        'WHERE owner_id IS NOT NULL AND owner_id != ?',
+        [activeOwnerId],
+      );
+      for (final r in rows) {
+        final owner = (r['owner_id'] as String?)?.trim() ?? '';
+        if (owner.isNotEmpty) otherOwners.add(owner);
+      }
+    }
+    if (otherOwners.isEmpty) return 0;
+
+    var deletedTotal = 0;
+    await db.transaction((txn) async {
+      for (final other in otherOwners) {
+        var dirtyCount = 0;
+        for (final table in WorkspaceDatabaseSchema.syncableTables) {
+          dirtyCount +=
+              Sqflite.firstIntValue(
+                await txn.rawQuery(
+                  'SELECT COUNT(*) FROM $table WHERE owner_id = ? AND sync_status = ?',
+                  [other, SyncStatus.dirty.code],
+                ),
+              ) ??
+              0;
+          if (dirtyCount > 0) break;
+        }
+        if (dirtyCount > 0) continue;
+
+        for (final table in WorkspaceDatabaseSchema.syncableTables.reversed) {
+          deletedTotal += await txn.delete(
+            table,
+            where: 'owner_id = ?',
+            whereArgs: [other],
+          );
+        }
+      }
+    });
+    return deletedTotal;
+  }
+
+  /// 计算严格晚于目标行现有 `updated_at` / `server_updated_at` 的单调 UTC 时间戳（DATA-06），
+  /// 防止慢时钟设备上软删除或编辑因时间戳倒退而被服务端拒收导致数据“复活”。
+  Future<String> _monotonicUtcIsoForQuery(
+    DatabaseExecutor exec,
+    String table,
+    String where,
+    List<Object?> whereArgs, {
+    DateTime? clock,
+  }) async {
+    var next = (clock ?? DateTime.now()).toUtc();
+    final rows = await exec.query(
+      table,
+      columns: ['updated_at', 'server_updated_at'],
+      where: where,
+      whereArgs: whereArgs,
+    );
+    for (final r in rows) {
+      for (final col in const ['updated_at', 'server_updated_at']) {
+        final parsed = DateTime.tryParse(r[col] as String? ?? '')?.toUtc();
+        if (parsed != null && !next.isAfter(parsed)) {
+          next = parsed.add(const Duration(milliseconds: 1));
+        }
+      }
+    }
+    return next.toIso8601String();
+  }
+
+  /// 单调时间戳软删除辅助方法（DATA-06）：自动确保新 `updated_at`/`deleted_at` 严格大于原记录时间戳。
+  Future<int> _softDeleteRowsMonotonic(
+    DatabaseExecutor exec,
+    String table, {
+    required String where,
+    required List<Object?> whereArgs,
+    DateTime? clock,
+  }) async {
+    final tsIso = await _monotonicUtcIsoForQuery(
+      exec,
+      table,
+      where,
+      whereArgs,
+      clock: clock,
+    );
+    return exec.update(
+      table,
+      {
+        'deleted_at': tsIso,
+        'updated_at': tsIso,
+        'sync_status': SyncStatus.dirty.code,
+      },
+      where: where,
+      whereArgs: whereArgs,
+    );
+  }
+
+  /// 用户登录账号后，将本机所有未归属（`owner_id IS NULL`）游客数据认领到该账号并标脏，准备上云。
+  /// 保留每条记录真实的原始 `updated_at`（仅缺失时补齐），避免新登录把旧离线记录刷成 `nowUtc` 覆写远端新版（DATA-01）。
   Future<int> claimLocalDataForOwner(String ownerId, {DateTime? clock}) async {
     final db = await database;
-    final nowIso = (clock ?? DateTime.now()).toUtc().toIso8601String();
+    final fallbackIso = (clock ?? DateTime.now()).toUtc().toIso8601String();
     var updatedTotal = 0;
 
     await db.transaction((txn) async {
       for (final table in WorkspaceDatabaseSchema.syncableTables) {
-        final count = await txn.update(
-          table,
-          {
-            'owner_id': ownerId,
-            'updated_at': nowIso,
-            'sync_status': SyncStatus.dirty.code,
-          },
-          where: 'owner_id IS NULL',
+        final count = await txn.rawUpdate(
+          'UPDATE $table SET '
+          'owner_id = ?, '
+          "updated_at = COALESCE(NULLIF(updated_at, ''), ?), "
+          'sync_status = ? '
+          'WHERE owner_id IS NULL',
+          [ownerId, fallbackIso, SyncStatus.dirty.code],
         );
         updatedTotal += count;
       }
@@ -487,6 +700,7 @@ class DatabaseService {
         'value': ownerId,
       }, conflictColumn: 'key');
     });
+    _ownerCache[db] = _CachedOwner(ownerId);
 
     return updatedTotal;
   }
@@ -516,9 +730,14 @@ class DatabaseService {
   }
 
   /// 按外键父→子拓扑顺序收集所有待推送至服务器的本地脏记录（含软删除墓碑）。
+  /// 每张表内严格按“软删除墓碑优先、再活动行”（`deleted_at IS NOT NULL` 优先）排序，
+  /// 彻底避免 `semester_time_slots`/`quiz_attempts` 先推新行撞部分唯一索引 `23505`（VER-APP-02）。
   Future<SyncChangeSet> collectDirtyChanges({String? ownerId}) async {
     final db = await database;
+    await WorkspaceDatabaseSchema.ensureV8Columns(db);
     final tables = <String, List<Map<String, dynamic>>>{};
+    const tombstoneFirstOrder =
+        'CASE WHEN deleted_at IS NOT NULL THEN 0 ELSE 1 END ASC, updated_at ASC';
 
     for (final table in WorkspaceDatabaseSchema.syncableTables) {
       final rows = ownerId == null
@@ -526,11 +745,13 @@ class DatabaseService {
               table,
               where: 'sync_status = ?',
               whereArgs: [SyncStatus.dirty.code],
+              orderBy: tombstoneFirstOrder,
             )
           : await db.query(
               table,
               where: 'sync_status = ? AND (owner_id = ? OR owner_id IS NULL)',
               whereArgs: [SyncStatus.dirty.code, ownerId],
+              orderBy: tombstoneFirstOrder,
             );
       if (rows.isNotEmpty) {
         tables[table] = rows.map((row) {
@@ -547,6 +768,7 @@ class DatabaseService {
   /// 服务器确认落库后批量清除脏标记（兼容旧调用方）。
   Future<void> markRowsSynced(Map<String, List<String>> idsByTable) async {
     final db = await database;
+    await WorkspaceDatabaseSchema.ensureV8Columns(db);
     await db.transaction((txn) async {
       for (final entry in idsByTable.entries) {
         if (!WorkspaceDatabaseSchema.syncableTables.contains(entry.key)) {
@@ -555,21 +777,28 @@ class DatabaseService {
         if (entry.value.isEmpty) continue;
         final placeholders = List.filled(entry.value.length, '?').join(',');
         await txn.rawUpdate(
-          'UPDATE ${entry.key} SET sync_status = ? WHERE id IN ($placeholders)',
+          'UPDATE ${entry.key} '
+          'SET sync_status = ?, server_updated_at = COALESCE(server_updated_at, updated_at) '
+          'WHERE id IN ($placeholders)',
           [SyncStatus.synced.code, ...entry.value],
         );
       }
     });
   }
 
-  /// 条件清脏（P1-03 + P1-06）：
+  /// 条件清脏（P1-03 + P1-06 + BE-03 + VER-AI-01）：
   /// - 仅当本地行 `updated_at` 仍与推送快照一致时才清除 `sync_status` 脏标，绝不吞掉推送在途期间的新编辑；
-  /// - 若服务端返回了权威 `serverUpdatedAt`，同步回写本地 `updated_at` 消除本机时钟偏移。
+  /// - 若服务端返回了权威 `serverUpdatedAt`，同步回写 `updated_at` 与 `server_updated_at` 消除本机时钟偏移，
+  ///   并同步通知 `AiUndoHistory` 追踪新服务端版本号，确保一键撤销在 4 秒自动云同步后仍有效。
   Future<int> markRowsSyncedConditional(
     Map<String, List<SyncRowAck>> acksByTable,
   ) async {
     final db = await database;
+    await WorkspaceDatabaseSchema.ensureV8Columns(db);
     var markedTotal = 0;
+    final syncedNotifications =
+        <({String table, String id, String expected, String serverTs})>[];
+
     await db.transaction((txn) async {
       for (final entry in acksByTable.entries) {
         final table = entry.key;
@@ -578,10 +807,12 @@ class DatabaseService {
         }
         for (final ack in entry.value) {
           if (ack.conflictStale || ack.id.isEmpty) continue;
+          final hasServerTs =
+              ack.serverUpdatedAt != null && ack.serverUpdatedAt!.isNotEmpty;
           final values = <String, Object?>{
             'sync_status': SyncStatus.synced.code,
-            if (ack.serverUpdatedAt != null && ack.serverUpdatedAt!.isNotEmpty)
-              'updated_at': ack.serverUpdatedAt!,
+            if (hasServerTs) 'updated_at': ack.serverUpdatedAt!,
+            if (hasServerTs) 'server_updated_at': ack.serverUpdatedAt!,
           };
           final updated = ack.expectedLocalUpdatedAt.isEmpty
               ? await txn.update(
@@ -597,25 +828,95 @@ class DatabaseService {
                   whereArgs: [ack.id, ack.expectedLocalUpdatedAt],
                 );
           markedTotal += updated;
+          if (updated > 0 && hasServerTs) {
+            syncedNotifications.add((
+              table: table,
+              id: ack.id,
+              expected: ack.expectedLocalUpdatedAt,
+              serverTs: ack.serverUpdatedAt!,
+            ));
+          }
         }
       }
     });
+
+    for (final item in syncedNotifications) {
+      AiUndoHistory.instance.recordSyncedRow(
+        table: item.table,
+        id: item.id,
+        expectedLocalUpdatedAt: item.expected,
+        serverUpdatedAt: item.serverTs,
+      );
+    }
     return markedTotal;
   }
 
   /// 应用服务端下发的增量变更，按父→子外键拓扑顺序执行 Last-Write-Wins（UTC `updated_at`）合并。
-  /// 当传入 [activeOwnerId] 时，强制校验行归属，绝不跨账号覆写同设备其他账号的本地数据。
-  /// 当传入 [forceOverwriteExpectedUpdatedAtByTable] 时，对服务端已明确判定 `conflict_stale`
-  /// 且推送期间未被用户二次修改的行强制收敛到服务端版本（防止本机时钟偏快导致无法收敛）。
+  /// - 严格校验行归属与父表归属，绝不跨账号覆写或挂接同设备其他账号的数据（DATA-02）；
+  /// - 若并发 Pull 期间子表先于父表到达且传入 [missingParentsOut]/[deferredRowsOut]，记录缺失父记录供调用方补拉（DATA-05）；
+  /// - 驱逐冲突本地作息槽/作答记录时按 `owner_id` 过滤并置 `sync_status = 1` + 单调时间戳（VER-APP-02）。
   Future<int> applyRemoteChanges(
     Map<String, List<Map<String, dynamic>>> remoteTables, {
     String? activeOwnerId,
     Map<String, Map<String, String>>? forceOverwriteExpectedUpdatedAtByTable,
+    Map<String, Set<String>>? missingParentsOut,
+    Map<String, List<Map<String, dynamic>>>? deferredRowsOut,
   }) async {
     final db = await database;
+    await WorkspaceDatabaseSchema.ensureV8Columns(db);
     var appliedCount = 0;
 
     await db.transaction((txn) async {
+      // 记录本事务内因属于其他账号而被阻断的父表 ID，阻止其子行误挂到他账号父表下（DATA-02）
+      final blockedParentIds = <String, Set<String>>{
+        'semesters': <String>{},
+        'subjects': <String>{},
+        'quiz_questions': <String>{},
+      };
+
+      Future<bool> hasValidParent(
+        String parentTable,
+        String? parentId,
+        String childTable,
+        Map<String, dynamic> rawChildRow, {
+        bool required = true,
+      }) async {
+        if (parentId == null || parentId.isEmpty) {
+          return !required;
+        }
+        if (blockedParentIds[parentTable]?.contains(parentId) == true) {
+          return false;
+        }
+        final parentRows = await txn.query(
+          parentTable,
+          columns: ['owner_id'],
+          where: 'id = ?',
+          whereArgs: [parentId],
+          limit: 1,
+        );
+        if (parentRows.isEmpty) {
+          if (missingParentsOut != null && deferredRowsOut != null) {
+            missingParentsOut.putIfAbsent(parentTable, () => <String>{}).add(
+              parentId,
+            );
+            deferredRowsOut
+                .putIfAbsent(childTable, () => <Map<String, dynamic>>[])
+                .add(rawChildRow);
+            return false;
+          }
+          return true;
+        }
+        final parentOwner = parentRows.first['owner_id'] as String?;
+        if (activeOwnerId != null &&
+            parentOwner != null &&
+            parentOwner.isNotEmpty &&
+            parentOwner != activeOwnerId) {
+          blockedParentIds[parentTable]?.add(parentId);
+          return false;
+        }
+        return true;
+      }
+
       for (final table in WorkspaceDatabaseSchema.syncableTables) {
         final rows = remoteTables[table];
         if (rows == null || rows.isEmpty) continue;
@@ -650,7 +951,8 @@ class DatabaseService {
                 existingOwner != null &&
                 existingOwner.isNotEmpty &&
                 existingOwner != activeOwnerId) {
-              // 该主键已归属同设备其他账号，禁止覆盖
+              // 该主键已归属同设备其他账号，禁止覆盖并登记阻断父表 ID（DATA-02）
+              blockedParentIds[table]?.add(id);
               shouldApply = false;
             } else {
               final existingUpdatedRaw =
@@ -690,7 +992,53 @@ class DatabaseService {
                     (normalized['owner_id'] as String).isEmpty)) {
               normalized['owner_id'] = activeOwnerId;
             }
-            // 避免远端同业务键但不同 id 的活动行撞上本地部分唯一索引（P2-4.4）
+
+            // 校验父外键归属与存在性（防止跨账号挂接 DATA-02 及并发 Pull 孤儿子行崩溃 DATA-05）
+            var parentOk = true;
+            if (table == 'semester_time_slots' || table == 'subjects') {
+              parentOk = await hasValidParent(
+                'semesters',
+                normalized['semester_id'] as String?,
+                table,
+                rawRow,
+              );
+            } else if (table == 'schedule_slots' ||
+                table == 'course_notes' ||
+                table == 'quiz_questions') {
+              parentOk = await hasValidParent(
+                'subjects',
+                normalized['subject_id'] as String?,
+                table,
+                rawRow,
+              );
+            } else if (table == 'task_events') {
+              parentOk = await hasValidParent(
+                'semesters',
+                normalized['semester_id'] as String?,
+                table,
+                rawRow,
+              );
+              if (parentOk && normalized['subject_id'] != null) {
+                final subjOk = await hasValidParent(
+                  'subjects',
+                  normalized['subject_id'] as String?,
+                  table,
+                  rawRow,
+                  required: false,
+                );
+                if (!subjOk) parentOk = false;
+              }
+            } else if (table == 'quiz_attempts') {
+              parentOk = await hasValidParent(
+                'quiz_questions',
+                normalized['question_id'] as String?,
+                table,
+                rawRow,
+              );
+            }
+            if (!parentOk) continue;
+
+            // 避免远端同业务键但不同 id 的活动行撞上本地部分唯一索引（P2-4.4 + VER-APP-02 + DATA-02）
             final isActiveRemote =
                 normalized['deleted_at'] == null ||
                 (normalized['deleted_at'] is String &&
@@ -699,25 +1047,34 @@ class DatabaseService {
               final semId = normalized['semester_id'] as String?;
               final period = normalized['period'];
               if (semId != null && period != null) {
-                final nowIso = DateTime.now().toUtc().toIso8601String();
-                await txn.update(
+                await _softDeleteRowsMonotonic(
+                  txn,
                   'semester_time_slots',
-                  {'deleted_at': nowIso, 'updated_at': nowIso},
                   where:
-                      'semester_id = ? AND period = ? AND id != ? AND deleted_at IS NULL',
-                  whereArgs: [semId, period, id],
+                      'semester_id = ? AND period = ? AND id != ? AND deleted_at IS NULL'
+                      '${_ownerFilterSql(activeOwnerId)}',
+                  whereArgs: [
+                    semId,
+                    period,
+                    id,
+                    if (activeOwnerId != null) activeOwnerId,
+                  ],
                 );
               }
             } else if (isActiveRemote && table == 'quiz_attempts') {
               final qId = normalized['question_id'] as String?;
               if (qId != null) {
-                final nowIso = DateTime.now().toUtc().toIso8601String();
-                await txn.update(
+                await _softDeleteRowsMonotonic(
+                  txn,
                   'quiz_attempts',
-                  {'deleted_at': nowIso, 'updated_at': nowIso},
                   where:
-                      'question_id = ? AND id != ? AND deleted_at IS NULL',
-                  whereArgs: [qId, id],
+                      'question_id = ? AND id != ? AND deleted_at IS NULL'
+                      '${_ownerFilterSql(activeOwnerId)}',
+                  whereArgs: [
+                    qId,
+                    id,
+                    if (activeOwnerId != null) activeOwnerId,
+                  ],
                 );
               }
             }
@@ -731,8 +1088,8 @@ class DatabaseService {
     return appliedCount;
   }
 
-  /// 将冲突记录的本机快照写回本地数据库并标为脏，同时将 `updated_at` 推进至严格晚于服务端与本地现有版本，
-  /// 以便下一次 `sync_push_batch` 以用户人工确认的版本覆盖云端。
+  /// 将冲突记录的本机快照写回本地数据库并标为脏，同时将 `server_updated_at` 对齐到最新服务端版本、
+  /// `updated_at` 推进至严格晚于服务端与本地现有版本，以便下一次 `sync_push_batch` 以用户人工确认的版本覆盖云端（BE-03）。
   Future<bool> restoreConflictLocalSnapshot({
     required String table,
     required Map<String, dynamic> localSnapshot,
@@ -754,16 +1111,18 @@ class DatabaseService {
     }
 
     final db = await database;
+    await WorkspaceDatabaseSchema.ensureV8Columns(db);
     var restored = false;
     await db.transaction((txn) async {
       final existing = await txn.query(
         table,
-        columns: ['owner_id', 'updated_at'],
+        columns: ['owner_id', 'updated_at', 'server_updated_at'],
         where: 'id = ?',
         whereArgs: [id],
         limit: 1,
       );
       DateTime? existingUpdated;
+      String? existingServerUpdatedRaw;
       if (existing.isNotEmpty) {
         final existingOwner = existing.first['owner_id'] as String?;
         if (activeOwnerId != null &&
@@ -775,6 +1134,8 @@ class DatabaseService {
         existingUpdated = DateTime.tryParse(
           existing.first['updated_at'] as String? ?? '',
         )?.toUtc();
+        existingServerUpdatedRaw =
+            existing.first['server_updated_at'] as String?;
       }
 
       var nextUpdatedAt = DateTime.now().toUtc();
@@ -787,6 +1148,15 @@ class DatabaseService {
       }
 
       normalized['updated_at'] = nextUpdatedAt.toIso8601String();
+      // BE-03：将 server_updated_at 指向已确认的最新云端版本，保证用户选择“保留本机并覆盖云端”通过条件锁校验
+      final resolvedBaseServerTs =
+          (serverUpdatedAtIso != null && serverUpdatedAtIso.isNotEmpty)
+          ? serverUpdatedAtIso
+          : (existingServerUpdatedRaw ?? existing.firstOrNull?['updated_at']);
+      if (resolvedBaseServerTs != null &&
+          resolvedBaseServerTs.toString().isNotEmpty) {
+        normalized['server_updated_at'] = resolvedBaseServerTs.toString();
+      }
       normalized['sync_status'] = SyncStatus.dirty.code;
       if (activeOwnerId != null && activeOwnerId.isNotEmpty) {
         normalized['owner_id'] = activeOwnerId;
@@ -800,32 +1170,36 @@ class DatabaseService {
         final semId = normalized['semester_id'] as String?;
         final period = normalized['period'];
         if (semId != null && period != null) {
-          final nowIso = nextUpdatedAt.toIso8601String();
-          await txn.update(
+          await _softDeleteRowsMonotonic(
+            txn,
             'semester_time_slots',
-            {
-              'deleted_at': nowIso,
-              'updated_at': nowIso,
-              'sync_status': SyncStatus.dirty.code,
-            },
             where:
-                'semester_id = ? AND period = ? AND id != ? AND deleted_at IS NULL',
-            whereArgs: [semId, period, id],
+                'semester_id = ? AND period = ? AND id != ? AND deleted_at IS NULL'
+                '${_ownerFilterSql(activeOwnerId)}',
+            whereArgs: [
+              semId,
+              period,
+              id,
+              if (activeOwnerId != null) activeOwnerId,
+            ],
+            clock: nextUpdatedAt,
           );
         }
       } else if (isActive && table == 'quiz_attempts') {
         final qId = normalized['question_id'] as String?;
         if (qId != null) {
-          final nowIso = nextUpdatedAt.toIso8601String();
-          await txn.update(
+          await _softDeleteRowsMonotonic(
+            txn,
             'quiz_attempts',
-            {
-              'deleted_at': nowIso,
-              'updated_at': nowIso,
-              'sync_status': SyncStatus.dirty.code,
-            },
-            where: 'question_id = ? AND id != ? AND deleted_at IS NULL',
-            whereArgs: [qId, id],
+            where:
+                'question_id = ? AND id != ? AND deleted_at IS NULL'
+                '${_ownerFilterSql(activeOwnerId)}',
+            whereArgs: [
+              qId,
+              id,
+              if (activeOwnerId != null) activeOwnerId,
+            ],
+            clock: nextUpdatedAt,
           );
         }
       }
@@ -877,55 +1251,49 @@ class DatabaseService {
 
   Future<void> softDeleteSemester(String semesterId) async {
     final db = await database;
-    final nowIso = DateTime.now().toUtc().toIso8601String();
+    final ownerId = await getCurrentOwnerId();
     await db.transaction((txn) async {
-      await _softDeleteSemesterInTxn(txn, semesterId, nowIso);
+      await _softDeleteSemesterInTxn(txn, semesterId, ownerId: ownerId);
     });
   }
 
   Future<void> _softDeleteSemesterInTxn(
     Transaction txn,
-    String semesterId,
-    String nowIso,
-  ) async {
+    String semesterId, {
+    String? ownerId,
+  }) async {
+    final ownerSql = _ownerFilterSql(ownerId);
+    final ownerArgs = ownerId == null ? const <Object?>[] : <Object?>[ownerId];
     final subjects = await txn.query(
       'subjects',
       columns: ['id'],
-      where: 'semester_id = ? AND deleted_at IS NULL',
-      whereArgs: [semesterId],
+      where: 'semester_id = ? AND deleted_at IS NULL$ownerSql',
+      whereArgs: [semesterId, ...ownerArgs],
     );
     for (final row in subjects) {
-      await _softDeleteSubjectInTxn(txn, row['id'] as String, nowIso);
+      await _softDeleteSubjectInTxn(
+        txn,
+        row['id'] as String,
+        ownerId: ownerId,
+      );
     }
-    await txn.update(
+    await _softDeleteRowsMonotonic(
+      txn,
       'task_events',
-      {
-        'deleted_at': nowIso,
-        'updated_at': nowIso,
-        'sync_status': SyncStatus.dirty.code,
-      },
-      where: 'semester_id = ? AND deleted_at IS NULL',
-      whereArgs: [semesterId],
+      where: 'semester_id = ? AND deleted_at IS NULL$ownerSql',
+      whereArgs: [semesterId, ...ownerArgs],
     );
-    await txn.update(
+    await _softDeleteRowsMonotonic(
+      txn,
       'semester_time_slots',
-      {
-        'deleted_at': nowIso,
-        'updated_at': nowIso,
-        'sync_status': SyncStatus.dirty.code,
-      },
-      where: 'semester_id = ? AND deleted_at IS NULL',
-      whereArgs: [semesterId],
+      where: 'semester_id = ? AND deleted_at IS NULL$ownerSql',
+      whereArgs: [semesterId, ...ownerArgs],
     );
-    await txn.update(
+    await _softDeleteRowsMonotonic(
+      txn,
       'semesters',
-      {
-        'deleted_at': nowIso,
-        'updated_at': nowIso,
-        'sync_status': SyncStatus.dirty.code,
-      },
-      where: 'id = ?',
-      whereArgs: [semesterId],
+      where: 'id = ? AND deleted_at IS NULL$ownerSql',
+      whereArgs: [semesterId, ...ownerArgs],
     );
   }
 
@@ -1002,69 +1370,74 @@ class DatabaseService {
 
   Future<void> softDeleteSubject(String subjectId) async {
     final db = await database;
-    final nowIso = DateTime.now().toUtc().toIso8601String();
+    final ownerId = await getCurrentOwnerId();
     await db.transaction((txn) async {
-      await _softDeleteSubjectInTxn(txn, subjectId, nowIso);
+      await _softDeleteSubjectInTxn(txn, subjectId, ownerId: ownerId);
     });
   }
 
   Future<void> _softDeleteSubjectInTxn(
     Transaction txn,
-    String subjectId,
-    String nowIso,
-  ) async {
-    final dirtyDelete = {
-      'deleted_at': nowIso,
-      'updated_at': nowIso,
-      'sync_status': SyncStatus.dirty.code,
-    };
-    await txn.update(
+    String subjectId, {
+    String? ownerId,
+  }) async {
+    final ownerSql = _ownerFilterSql(ownerId);
+    final ownerArgs = ownerId == null ? const <Object?>[] : <Object?>[ownerId];
+    await _softDeleteRowsMonotonic(
+      txn,
       'schedule_slots',
-      dirtyDelete,
-      where: 'subject_id = ? AND deleted_at IS NULL',
-      whereArgs: [subjectId],
+      where: 'subject_id = ? AND deleted_at IS NULL$ownerSql',
+      whereArgs: [subjectId, ...ownerArgs],
     );
-    await txn.update(
+    await _softDeleteRowsMonotonic(
+      txn,
       'course_notes',
-      dirtyDelete,
-      where: 'subject_id = ? AND deleted_at IS NULL',
-      whereArgs: [subjectId],
+      where: 'subject_id = ? AND deleted_at IS NULL$ownerSql',
+      whereArgs: [subjectId, ...ownerArgs],
     );
     final questions = await txn.query(
       'quiz_questions',
       columns: ['id'],
-      where: 'subject_id = ? AND deleted_at IS NULL',
-      whereArgs: [subjectId],
+      where: 'subject_id = ? AND deleted_at IS NULL$ownerSql',
+      whereArgs: [subjectId, ...ownerArgs],
     );
     for (final q in questions) {
-      await txn.update(
+      await _softDeleteRowsMonotonic(
+        txn,
         'quiz_attempts',
-        dirtyDelete,
-        where: 'question_id = ? AND deleted_at IS NULL',
-        whereArgs: [q['id']],
+        where: 'question_id = ? AND deleted_at IS NULL$ownerSql',
+        whereArgs: [q['id'], ...ownerArgs],
       );
     }
-    await txn.update(
+    await _softDeleteRowsMonotonic(
+      txn,
       'quiz_questions',
-      dirtyDelete,
-      where: 'subject_id = ? AND deleted_at IS NULL',
-      whereArgs: [subjectId],
+      where: 'subject_id = ? AND deleted_at IS NULL$ownerSql',
+      whereArgs: [subjectId, ...ownerArgs],
+    );
+    final taskWhere = 'subject_id = ? AND deleted_at IS NULL$ownerSql';
+    final taskArgs = [subjectId, ...ownerArgs];
+    final taskTs = await _monotonicUtcIsoForQuery(
+      txn,
+      'task_events',
+      taskWhere,
+      taskArgs,
     );
     await txn.update(
       'task_events',
       {
         'subject_id': null,
-        'updated_at': nowIso,
+        'updated_at': taskTs,
         'sync_status': SyncStatus.dirty.code,
       },
-      where: 'subject_id = ? AND deleted_at IS NULL',
-      whereArgs: [subjectId],
+      where: taskWhere,
+      whereArgs: taskArgs,
     );
-    await txn.update(
+    await _softDeleteRowsMonotonic(
+      txn,
       'subjects',
-      dirtyDelete,
-      where: 'id = ?',
-      whereArgs: [subjectId],
+      where: 'id = ? AND deleted_at IS NULL$ownerSql',
+      whereArgs: [subjectId, ...ownerArgs],
     );
   }
 
@@ -1093,16 +1466,12 @@ class DatabaseService {
 
   Future<void> softDeleteScheduleSlot(String slotId) async {
     final db = await database;
-    final nowIso = DateTime.now().toUtc().toIso8601String();
-    await db.update(
+    final ownerId = await getCurrentOwnerId();
+    await _softDeleteRowsMonotonic(
+      db,
       'schedule_slots',
-      {
-        'deleted_at': nowIso,
-        'updated_at': nowIso,
-        'sync_status': SyncStatus.dirty.code,
-      },
-      where: 'id = ?',
-      whereArgs: [slotId],
+      where: 'id = ? AND deleted_at IS NULL${_ownerFilterSql(ownerId)}',
+      whereArgs: [slotId, if (ownerId != null) ownerId],
     );
   }
 
@@ -1152,16 +1521,12 @@ class DatabaseService {
 
   Future<void> softDeleteTaskEvent(String id) async {
     final db = await database;
-    final nowIso = DateTime.now().toUtc().toIso8601String();
-    await db.update(
+    final ownerId = await getCurrentOwnerId();
+    await _softDeleteRowsMonotonic(
+      db,
       'task_events',
-      {
-        'deleted_at': nowIso,
-        'updated_at': nowIso,
-        'sync_status': SyncStatus.dirty.code,
-      },
-      where: 'id = ?',
-      whereArgs: [id],
+      where: 'id = ? AND deleted_at IS NULL${_ownerFilterSql(ownerId)}',
+      whereArgs: [id, if (ownerId != null) ownerId],
     );
   }
 
@@ -1208,16 +1573,12 @@ class DatabaseService {
 
   Future<void> softDeleteCourseNote(String id) async {
     final db = await database;
-    final nowIso = DateTime.now().toUtc().toIso8601String();
-    await db.update(
+    final ownerId = await getCurrentOwnerId();
+    await _softDeleteRowsMonotonic(
+      db,
       'course_notes',
-      {
-        'deleted_at': nowIso,
-        'updated_at': nowIso,
-        'sync_status': SyncStatus.dirty.code,
-      },
-      where: 'id = ?',
-      whereArgs: [id],
+      where: 'id = ? AND deleted_at IS NULL${_ownerFilterSql(ownerId)}',
+      whereArgs: [id, if (ownerId != null) ownerId],
     );
   }
 
@@ -1307,29 +1668,56 @@ class DatabaseService {
 
   Future<void> softDeleteQuizQuestion(String id) async {
     final db = await database;
-    final nowIso = DateTime.now().toUtc().toIso8601String();
+    final ownerId = await getCurrentOwnerId();
+    final ownerSql = _ownerFilterSql(ownerId);
+    final ownerArgs = ownerId == null ? const <Object?>[] : <Object?>[ownerId];
     await db.transaction((txn) async {
-      await txn.update(
+      await _softDeleteRowsMonotonic(
+        txn,
         'quiz_questions',
-        {
-          'deleted_at': nowIso,
-          'updated_at': nowIso,
-          'sync_status': SyncStatus.dirty.code,
-        },
-        where: 'id = ?',
-        whereArgs: [id],
+        where: 'id = ? AND deleted_at IS NULL$ownerSql',
+        whereArgs: [id, ...ownerArgs],
       );
-      await txn.update(
+      await _softDeleteRowsMonotonic(
+        txn,
         'quiz_attempts',
-        {
-          'deleted_at': nowIso,
-          'updated_at': nowIso,
-          'sync_status': SyncStatus.dirty.code,
-        },
-        where: 'question_id = ?',
-        whereArgs: [id],
+        where: 'question_id = ? AND deleted_at IS NULL$ownerSql',
+        whereArgs: [id, ...ownerArgs],
       );
     });
+  }
+
+  /// 按学期一次性查询全部未删除的刷题记录，按 `subject_id` 分组返回（供工作台预热全部科目待复习数，DATA-15）。
+  Future<Map<String, Map<String, QuizAttempt>>> getQuizAttemptsBySemester(
+    String semesterId,
+  ) async {
+    final db = await database;
+    final ownerId = await getCurrentOwnerId();
+    final rows = await db.rawQuery(
+      '''
+      SELECT a.*, q.subject_id AS _subject_id FROM quiz_attempts a
+      INNER JOIN quiz_questions q ON a.question_id = q.id
+      INNER JOIN subjects s ON q.subject_id = s.id
+      WHERE s.semester_id = ?
+        AND s.deleted_at IS NULL
+        AND q.deleted_at IS NULL
+        AND a.deleted_at IS NULL
+        ${_ownerFilterSql(ownerId, alias: 'q')}
+      ORDER BY a.last_reviewed_at DESC
+      ''',
+      [semesterId, if (ownerId != null) ownerId],
+    );
+    final bySubject = <String, Map<String, QuizAttempt>>{};
+    for (final row in rows) {
+      final subjId = row['_subject_id'] as String?;
+      if (subjId == null || subjId.isEmpty) continue;
+      final attempt = QuizAttempt.fromMap(row);
+      (bySubject[subjId] ??= <String, QuizAttempt>{}).putIfAbsent(
+        attempt.questionId,
+        () => attempt,
+      );
+    }
+    return bySubject;
   }
 
   Future<Map<String, QuizAttempt>> getQuizAttemptsBySubject(
@@ -1633,16 +2021,17 @@ class DatabaseService {
         final semId = course.scheduleSetId.isEmpty
             ? defaultSetId
             : course.scheduleSetId;
-        final subjectId = await _findOrCreateSubjectInTxn(
+        final subject = await _findOrCreateSubjectInTxn(
           txn,
           semesterId: semId,
           course: course,
           sync: sync,
+          ownerId: ownerId,
         );
         final slotId = course.id.isEmpty ? const Uuid().v4() : course.id;
         final slot = ScheduleSlot(
           id: slotId,
-          subjectId: subjectId,
+          subjectId: subject.id,
           day: course.day,
           startPeriod: course.startPeriod,
           duration: course.duration,
@@ -1656,10 +2045,15 @@ class DatabaseService {
           'schedule_slots',
           slot.toMap(),
         );
+        // DATA-14：返回已有 Subject 的权威名称/教师/颜色/备注，保证内存列表与联表回读一致
         inserted.add(
           course.copyWith(
             id: slotId,
-            subjectId: subjectId,
+            subjectId: subject.id,
+            name: subject.name,
+            teacher: subject.teacher,
+            colorValue: subject.colorValue,
+            note: subject.note,
             scheduleSetId: semId,
           ),
         );
@@ -1677,30 +2071,33 @@ class DatabaseService {
     final ownerId = await getCurrentOwnerId();
     final now = DateTime.now().toUtc();
     final sync = SyncMetadata.now(ownerId: ownerId, clock: now);
+    final ownerSql = _ownerFilterSql(ownerId);
+    final ownerArgs = ownerId == null ? const <Object?>[] : <Object?>[ownerId];
 
     await db.transaction((txn) async {
       final existingSlotRows = await txn.query(
         'schedule_slots',
-        where: 'id = ?',
-        whereArgs: [course.id],
+        where: 'id = ?$ownerSql',
+        whereArgs: [course.id, ...ownerArgs],
         limit: 1,
       );
       if (existingSlotRows.isEmpty) {
         final semId = course.scheduleSetId.isEmpty
             ? defaultSetId
             : course.scheduleSetId;
-        final subjectId = await _findOrCreateSubjectInTxn(
+        final subject = await _findOrCreateSubjectInTxn(
           txn,
           semesterId: semId,
           course: course,
           sync: sync,
+          ownerId: ownerId,
         );
         await WorkspaceDatabaseSchema.upsertRowSafe(
           txn,
           'schedule_slots',
           ScheduleSlot(
             id: course.id,
-            subjectId: subjectId,
+            subjectId: subject.id,
             day: course.day,
             startPeriod: course.startPeriod,
             duration: course.duration,
@@ -1716,8 +2113,8 @@ class DatabaseService {
       final existingSlot = ScheduleSlot.fromMap(existingSlotRows.first);
       final existingSubjectRows = await txn.query(
         'subjects',
-        where: 'id = ?',
-        whereArgs: [existingSlot.subjectId],
+        where: 'id = ?$ownerSql',
+        whereArgs: [existingSlot.subjectId, ...ownerArgs],
         limit: 1,
       );
 
@@ -1726,7 +2123,7 @@ class DatabaseService {
         final currentSubject = Subject.fromMap(existingSubjectRows.first);
         final newName = course.name.trim();
         if (currentSubject.name == newName) {
-          // 同名更新：同步刷新课程元信息
+          // 同名更新：同步刷新课程元信息（启用单调时钟保护，DATA-06）
           await txn.update(
             'subjects',
             currentSubject
@@ -1734,10 +2131,7 @@ class DatabaseService {
                   teacher: course.teacher.trim(),
                   colorValue: course.colorValue,
                   note: course.note.trim(),
-                  sync: currentSubject.sync.markDirty(
-                    ownerId: ownerId,
-                    clock: now,
-                  ),
+                  sync: currentSubject.sync.markDirty(ownerId: ownerId),
                 )
                 .toMap(),
             where: 'id = ?',
@@ -1748,8 +2142,8 @@ class DatabaseService {
           final siblingCount = Sqflite.firstIntValue(
             await txn.rawQuery(
               'SELECT COUNT(*) FROM schedule_slots '
-              'WHERE subject_id = ? AND deleted_at IS NULL',
-              [currentSubject.id],
+              'WHERE subject_id = ? AND deleted_at IS NULL$ownerSql',
+              [currentSubject.id, ...ownerArgs],
             ),
           );
           if (renameWholeSubject || (siblingCount ?? 0) <= 1) {
@@ -1761,23 +2155,22 @@ class DatabaseService {
                     teacher: course.teacher.trim(),
                     colorValue: course.colorValue,
                     note: course.note.trim(),
-                    sync: currentSubject.sync.markDirty(
-                      ownerId: ownerId,
-                      clock: now,
-                    ),
+                    sync: currentSubject.sync.markDirty(ownerId: ownerId),
                   )
                   .toMap(),
               where: 'id = ?',
               whereArgs: [currentSubject.id],
             );
           } else {
-            targetSubjectId = await _findOrCreateSubjectInTxn(
+            final nextSubject = await _findOrCreateSubjectInTxn(
               txn,
               semesterId: currentSubject.semesterId,
               course: course,
               sync: sync,
+              ownerId: ownerId,
               ignoreCourseSubjectId: true,
             );
+            targetSubjectId = nextSubject.id;
           }
         }
       }
@@ -1793,7 +2186,7 @@ class DatabaseService {
               room: course.room,
               activeWeeks: course.activeWeeks,
               reminderMinutesBefore: course.reminderMinutesBefore,
-              sync: existingSlot.sync.markDirty(ownerId: ownerId, clock: now),
+              sync: existingSlot.sync.markDirty(ownerId: ownerId),
             )
             .toMap(),
         where: 'id = ?',
@@ -1804,54 +2197,50 @@ class DatabaseService {
 
   Future<void> deleteCourse(String id) async {
     final db = await database;
-    final nowIso = DateTime.now().toUtc().toIso8601String();
+    final ownerId = await getCurrentOwnerId();
+    final ownerSql = _ownerFilterSql(ownerId);
+    final ownerArgs = ownerId == null ? const <Object?>[] : <Object?>[ownerId];
     await db.transaction((txn) async {
       final rows = await txn.query(
         'schedule_slots',
         columns: ['subject_id'],
-        where: 'id = ?',
-        whereArgs: [id],
+        where: 'id = ? AND deleted_at IS NULL$ownerSql',
+        whereArgs: [id, ...ownerArgs],
         limit: 1,
       );
-      await txn.update(
+      await _softDeleteRowsMonotonic(
+        txn,
         'schedule_slots',
-        {
-          'deleted_at': nowIso,
-          'updated_at': nowIso,
-          'sync_status': SyncStatus.dirty.code,
-        },
-        where: 'id = ?',
-        whereArgs: [id],
+        where: 'id = ? AND deleted_at IS NULL$ownerSql',
+        whereArgs: [id, ...ownerArgs],
       );
       if (rows.isEmpty) return;
       final subjectId = rows.first['subject_id'] as String;
-      await _cleanupEmptySubjectInTxn(txn, subjectId, nowIso);
+      await _cleanupEmptySubjectInTxn(txn, subjectId, ownerId: ownerId);
     });
   }
 
   Future<void> deleteCoursesBySet(String setId) async {
     final db = await database;
-    final nowIso = DateTime.now().toUtc().toIso8601String();
+    final ownerId = await getCurrentOwnerId();
+    final ownerSql = _ownerFilterSql(ownerId);
+    final ownerArgs = ownerId == null ? const <Object?>[] : <Object?>[ownerId];
     await db.transaction((txn) async {
       final subjects = await txn.query(
         'subjects',
         columns: ['id'],
-        where: 'semester_id = ? AND deleted_at IS NULL',
-        whereArgs: [setId],
+        where: 'semester_id = ? AND deleted_at IS NULL$ownerSql',
+        whereArgs: [setId, ...ownerArgs],
       );
       for (final row in subjects) {
         final subjectId = row['id'] as String;
-        await txn.update(
+        await _softDeleteRowsMonotonic(
+          txn,
           'schedule_slots',
-          {
-            'deleted_at': nowIso,
-            'updated_at': nowIso,
-            'sync_status': SyncStatus.dirty.code,
-          },
-          where: 'subject_id = ? AND deleted_at IS NULL',
-          whereArgs: [subjectId],
+          where: 'subject_id = ? AND deleted_at IS NULL$ownerSql',
+          whereArgs: [subjectId, ...ownerArgs],
         );
-        await _cleanupEmptySubjectInTxn(txn, subjectId, nowIso);
+        await _cleanupEmptySubjectInTxn(txn, subjectId, ownerId: ownerId);
       }
     });
   }
@@ -1859,80 +2248,79 @@ class DatabaseService {
   /// 仅当课程下已无排课、且没有任何笔记/题库/DDL 时才软删除 Subject，防止误删学习资料。
   Future<void> _cleanupEmptySubjectInTxn(
     Transaction txn,
-    String subjectId,
-    String nowIso,
-  ) async {
+    String subjectId, {
+    String? ownerId,
+  }) async {
+    final ownerSql = _ownerFilterSql(ownerId);
+    final ownerArgs = ownerId == null ? const <Object?>[] : <Object?>[ownerId];
     final slotCount = Sqflite.firstIntValue(
       await txn.rawQuery(
-        'SELECT COUNT(*) FROM schedule_slots WHERE subject_id = ? AND deleted_at IS NULL',
-        [subjectId],
+        'SELECT COUNT(*) FROM schedule_slots WHERE subject_id = ? AND deleted_at IS NULL$ownerSql',
+        [subjectId, ...ownerArgs],
       ),
     );
     if ((slotCount ?? 0) > 0) return;
 
     final noteCount = Sqflite.firstIntValue(
       await txn.rawQuery(
-        'SELECT COUNT(*) FROM course_notes WHERE subject_id = ? AND deleted_at IS NULL',
-        [subjectId],
+        'SELECT COUNT(*) FROM course_notes WHERE subject_id = ? AND deleted_at IS NULL$ownerSql',
+        [subjectId, ...ownerArgs],
       ),
     );
     final quizCount = Sqflite.firstIntValue(
       await txn.rawQuery(
-        'SELECT COUNT(*) FROM quiz_questions WHERE subject_id = ? AND deleted_at IS NULL',
-        [subjectId],
+        'SELECT COUNT(*) FROM quiz_questions WHERE subject_id = ? AND deleted_at IS NULL$ownerSql',
+        [subjectId, ...ownerArgs],
       ),
     );
     final taskCount = Sqflite.firstIntValue(
       await txn.rawQuery(
-        'SELECT COUNT(*) FROM task_events WHERE subject_id = ? AND deleted_at IS NULL',
-        [subjectId],
+        'SELECT COUNT(*) FROM task_events WHERE subject_id = ? AND deleted_at IS NULL$ownerSql',
+        [subjectId, ...ownerArgs],
       ),
     );
     if ((noteCount ?? 0) == 0 &&
         (quizCount ?? 0) == 0 &&
         (taskCount ?? 0) == 0) {
-      await txn.update(
+      await _softDeleteRowsMonotonic(
+        txn,
         'subjects',
-        {
-          'deleted_at': nowIso,
-          'updated_at': nowIso,
-          'sync_status': SyncStatus.dirty.code,
-        },
-        where: 'id = ?',
-        whereArgs: [subjectId],
+        where: 'id = ? AND deleted_at IS NULL$ownerSql',
+        whereArgs: [subjectId, ...ownerArgs],
       );
     }
   }
 
-  Future<String> _findOrCreateSubjectInTxn(
+  Future<Subject> _findOrCreateSubjectInTxn(
     Transaction txn, {
     required String semesterId,
     required Course course,
     required SyncMetadata sync,
+    String? ownerId,
     bool ignoreCourseSubjectId = false,
   }) async {
+    final ownerSql = _ownerFilterSql(ownerId);
+    final ownerArgs = ownerId == null ? const <Object?>[] : <Object?>[ownerId];
     final name = course.name.trim().isEmpty ? '未命名课程' : course.name.trim();
     if (!ignoreCourseSubjectId &&
         course.subjectId != null &&
         course.subjectId!.isNotEmpty) {
       final byId = await txn.query(
         'subjects',
-        columns: ['id'],
-        where: 'id = ? AND deleted_at IS NULL',
-        whereArgs: [course.subjectId],
+        where: 'id = ? AND deleted_at IS NULL$ownerSql',
+        whereArgs: [course.subjectId, ...ownerArgs],
         limit: 1,
       );
-      if (byId.isNotEmpty) return course.subjectId!;
+      if (byId.isNotEmpty) return Subject.fromMap(byId.first);
     }
 
     final existing = await txn.query(
       'subjects',
-      columns: ['id'],
-      where: 'semester_id = ? AND name = ? AND deleted_at IS NULL',
-      whereArgs: [semesterId, name],
+      where: 'semester_id = ? AND name = ? AND deleted_at IS NULL$ownerSql',
+      whereArgs: [semesterId, name, ...ownerArgs],
       limit: 1,
     );
-    if (existing.isNotEmpty) return existing.first['id'] as String;
+    if (existing.isNotEmpty) return Subject.fromMap(existing.first);
 
     final subject = Subject(
       id: const Uuid().v4(),
@@ -1948,7 +2336,7 @@ class DatabaseService {
       'subjects',
       subject.toMap(),
     );
-    return subject.id;
+    return subject;
   }
 
   // ============ 时间表 CRUD ============
@@ -1982,23 +2370,32 @@ class DatabaseService {
     final targetSemId = semesterId ?? await _resolveDefaultSemesterId(db);
     if (targetSemId == null) return;
     final ownerId = await getCurrentOwnerId();
+    final ownerSql = _ownerFilterSql(ownerId);
+    final ownerArgs = ownerId == null ? const <Object?>[] : <Object?>[ownerId];
     final now = DateTime.now().toUtc();
 
     await db.transaction((txn) async {
       final existing = await txn.query(
         'semester_time_slots',
-        where: 'semester_id = ? AND period = ? AND deleted_at IS NULL',
-        whereArgs: [targetSemId, slot.period],
+        where: 'semester_id = ? AND period = ? AND deleted_at IS NULL$ownerSql',
+        whereArgs: [targetSemId, slot.period, ...ownerArgs],
         limit: 1,
       );
       if (existing.isNotEmpty) {
+        final nextIso = await _monotonicUtcIsoForQuery(
+          txn,
+          'semester_time_slots',
+          'id = ?',
+          [existing.first['id']],
+          clock: now,
+        );
         await txn.update(
           'semester_time_slots',
           {
             'start_time': slot.startTime,
             'end_time': slot.endTime,
             'owner_id': existing.first['owner_id'] ?? ownerId,
-            'updated_at': now.toIso8601String(),
+            'updated_at': nextIso,
             'sync_status': SyncStatus.dirty.code,
           },
           where: 'id = ?',
@@ -2026,20 +2423,18 @@ class DatabaseService {
     final targetSemId = semesterId ?? await _resolveDefaultSemesterId(db);
     if (targetSemId == null) return;
     final ownerId = await getCurrentOwnerId();
+    final ownerSql = _ownerFilterSql(ownerId);
+    final ownerArgs = ownerId == null ? const <Object?>[] : <Object?>[ownerId];
     final now = DateTime.now().toUtc();
-    final nowIso = now.toIso8601String();
     final sync = SyncMetadata.now(ownerId: ownerId, clock: now);
 
     await db.transaction((txn) async {
-      await txn.update(
+      await _softDeleteRowsMonotonic(
+        txn,
         'semester_time_slots',
-        {
-          'deleted_at': nowIso,
-          'updated_at': nowIso,
-          'sync_status': SyncStatus.dirty.code,
-        },
-        where: 'semester_id = ? AND deleted_at IS NULL',
-        whereArgs: [targetSemId],
+        where: 'semester_id = ? AND deleted_at IS NULL$ownerSql',
+        whereArgs: [targetSemId, ...ownerArgs],
+        clock: now,
       );
       for (final slot in slots) {
         await WorkspaceDatabaseSchema.upsertRowSafe(
@@ -2077,17 +2472,21 @@ class DatabaseService {
   Future<String> exportToJson({String? activeSemesterId}) async {
     final db = await database;
     final ownerId = await getCurrentOwnerId();
+    final ownerSql = _ownerFilterSql(ownerId);
+    final ownerArgs = ownerId == null ? null : <Object?>[ownerId];
     final semesterRows = await db.query(
       'semesters',
-      where: 'deleted_at IS NULL${_ownerFilterSql(ownerId)}',
-      whereArgs: ownerId == null ? null : [ownerId],
+      where: 'deleted_at IS NULL$ownerSql',
+      whereArgs: ownerArgs,
       orderBy: 'sort_order ASC, created_at ASC',
     );
     final activeSemIds = semesterRows.map((r) => r['id'] as String).toSet();
 
+    // DATA-02：全部 8 张表均显式叠加 owner_id 过滤，彻底杜绝共享设备跨账号越权导出
     final rawTimeSlots = await db.query(
       'semester_time_slots',
-      where: 'deleted_at IS NULL',
+      where: 'deleted_at IS NULL$ownerSql',
+      whereArgs: ownerArgs,
       orderBy: 'semester_id ASC, period ASC',
     );
     final timeSlots = rawTimeSlots
@@ -2097,7 +2496,8 @@ class DatabaseService {
 
     final rawSubjects = await db.query(
       'subjects',
-      where: 'deleted_at IS NULL',
+      where: 'deleted_at IS NULL$ownerSql',
+      whereArgs: ownerArgs,
       orderBy: 'semester_id ASC, name ASC',
     );
     final subjects = rawSubjects
@@ -2108,7 +2508,8 @@ class DatabaseService {
 
     final rawScheduleSlots = await db.query(
       'schedule_slots',
-      where: 'deleted_at IS NULL',
+      where: 'deleted_at IS NULL$ownerSql',
+      whereArgs: ownerArgs,
       orderBy: 'subject_id ASC, day ASC, start_period ASC',
     );
     final scheduleSlots = rawScheduleSlots
@@ -2118,7 +2519,8 @@ class DatabaseService {
 
     final rawTasks = await db.query(
       'task_events',
-      where: 'deleted_at IS NULL',
+      where: 'deleted_at IS NULL$ownerSql',
+      whereArgs: ownerArgs,
       orderBy: 'semester_id ASC, due_at ASC',
     );
     final taskEvents = rawTasks
@@ -2135,7 +2537,8 @@ class DatabaseService {
 
     final rawNotes = await db.query(
       'course_notes',
-      where: 'deleted_at IS NULL',
+      where: 'deleted_at IS NULL$ownerSql',
+      whereArgs: ownerArgs,
       orderBy: 'subject_id ASC, is_pinned DESC, updated_at DESC',
     );
     final courseNotes = rawNotes
@@ -2145,7 +2548,8 @@ class DatabaseService {
 
     final rawQuestions = await db.query(
       'quiz_questions',
-      where: 'deleted_at IS NULL',
+      where: 'deleted_at IS NULL$ownerSql',
+      whereArgs: ownerArgs,
       orderBy: 'subject_id ASC, chapter ASC, created_at ASC',
     );
     final quizQuestions = rawQuestions
@@ -2156,7 +2560,8 @@ class DatabaseService {
 
     final rawAttempts = await db.query(
       'quiz_attempts',
-      where: 'deleted_at IS NULL',
+      where: 'deleted_at IS NULL$ownerSql',
+      whereArgs: ownerArgs,
       orderBy: 'question_id ASC, last_reviewed_at DESC',
     );
     final seenAttemptQuestions = <String>{};
@@ -2308,7 +2713,8 @@ class DatabaseService {
     if (kIsWeb) return null;
     if (restorePointDirResolver == null &&
         (_injectedDb != null ||
-            Platform.environment.containsKey('FLUTTER_TEST'))) {
+            (!kReleaseMode &&
+                Platform.environment.containsKey('FLUTTER_TEST')))) {
       return null;
     }
     final baseDirPath =
@@ -2588,8 +2994,31 @@ class DatabaseService {
           restorePointDirResolver: restorePointDirResolver,
         );
 
+        String? resolvedActiveSemesterId;
         await db.transaction((txn) async {
           await _softDeleteAllActiveInTxn(txn, nowIso, ownerId: ownerId);
+          const uuid = Uuid();
+
+          // DATA-02：若导入的记录 ID 在本机已归属同设备其他账号，自动重映射新 UUID，绝不跨账号劫持覆盖
+          Future<String> safeImportId(String table, String rawId) async {
+            if (ownerId == null || ownerId.isEmpty) return rawId;
+            final rows = await txn.query(
+              table,
+              columns: ['owner_id'],
+              where: 'id = ?',
+              whereArgs: [rawId],
+              limit: 1,
+            );
+            if (rows.isNotEmpty) {
+              final existingOwner = rows.first['owner_id'] as String?;
+              if (existingOwner != null &&
+                  existingOwner.isNotEmpty &&
+                  existingOwner != ownerId) {
+                return uuid.v4();
+              }
+            }
+            return rawId;
+          }
 
           SyncMetadata restoredSync(SyncMetadata original) => SyncMetadata(
             ownerId: ownerId,
@@ -2599,15 +3028,23 @@ class DatabaseService {
             syncStatus: SyncStatus.dirty,
           );
 
+          final semIdMap = <String, String>{};
+          final subjIdMap = <String, String>{};
+          final questionIdMap = <String, String>{};
+
           final semestersWithSlots = v3.semesterTimeSlots
               .map((t) => t.semesterId)
               .toSet();
 
           for (final sem in v3.semesters) {
+            final targetSemId = await safeImportId('semesters', sem.id);
+            semIdMap[sem.id] = targetSemId;
             await WorkspaceDatabaseSchema.upsertRowSafe(
               txn,
               'semesters',
-              sem.copyWith(sync: restoredSync(sem.sync)).toMap(),
+              sem
+                  .copyWith(id: targetSemId, sync: restoredSync(sem.sync))
+                  .toMap(),
             );
             if (!semestersWithSlots.contains(sem.id)) {
               for (final fallbackSlot in defaultTimeSlots) {
@@ -2615,8 +3052,8 @@ class DatabaseService {
                   txn,
                   'semester_time_slots',
                   SemesterTimeSlot(
-                    id: const Uuid().v4(),
-                    semesterId: sem.id,
+                    id: uuid.v4(),
+                    semesterId: targetSemId,
                     period: fallbackSlot.period,
                     startTime: fallbackSlot.startTime,
                     endTime: fallbackSlot.endTime,
@@ -2628,12 +3065,17 @@ class DatabaseService {
           }
 
           for (final slot in v3.semesterTimeSlots) {
+            final targetSlotId = await safeImportId(
+              'semester_time_slots',
+              slot.id,
+            );
+            final targetSemId = semIdMap[slot.semesterId] ?? slot.semesterId;
             await WorkspaceDatabaseSchema.upsertRowSafe(
               txn,
               'semester_time_slots',
               SemesterTimeSlot(
-                id: slot.id,
-                semesterId: slot.semesterId,
+                id: targetSlotId,
+                semesterId: targetSemId,
                 period: slot.period,
                 startTime: slot.startTime,
                 endTime: slot.endTime,
@@ -2643,52 +3085,101 @@ class DatabaseService {
           }
 
           for (final subj in v3.subjects) {
+            final targetSubjId = await safeImportId('subjects', subj.id);
+            final targetSemId = semIdMap[subj.semesterId] ?? subj.semesterId;
+            subjIdMap[subj.id] = targetSubjId;
             await WorkspaceDatabaseSchema.upsertRowSafe(
               txn,
               'subjects',
-              subj.copyWith(sync: restoredSync(subj.sync)).toMap(),
+              subj
+                  .copyWith(
+                    id: targetSubjId,
+                    semesterId: targetSemId,
+                    sync: restoredSync(subj.sync),
+                  )
+                  .toMap(),
             );
           }
 
           for (final slot in v3.scheduleSlots) {
+            final targetSlotId = await safeImportId('schedule_slots', slot.id);
+            final targetSubjId = subjIdMap[slot.subjectId] ?? slot.subjectId;
             await WorkspaceDatabaseSchema.upsertRowSafe(
               txn,
               'schedule_slots',
-              slot.copyWith(sync: restoredSync(slot.sync)).toMap(),
+              slot
+                  .copyWith(
+                    id: targetSlotId,
+                    subjectId: targetSubjId,
+                    sync: restoredSync(slot.sync),
+                  )
+                  .toMap(),
             );
           }
 
           for (final task in v3.taskEvents) {
+            final targetTaskId = await safeImportId('task_events', task.id);
+            final targetSemId = semIdMap[task.semesterId] ?? task.semesterId;
+            final targetSubjId = task.subjectId == null
+                ? null
+                : (subjIdMap[task.subjectId!] ?? task.subjectId);
             await WorkspaceDatabaseSchema.upsertRowSafe(
               txn,
               'task_events',
-              task.copyWith(sync: restoredSync(task.sync)).toMap(),
+              task
+                  .copyWith(
+                    id: targetTaskId,
+                    semesterId: targetSemId,
+                    subjectId: targetSubjId,
+                    clearSubject: targetSubjId == null,
+                    sync: restoredSync(task.sync),
+                  )
+                  .toMap(),
             );
           }
 
           for (final note in v3.courseNotes) {
+            final targetNoteId = await safeImportId('course_notes', note.id);
+            final targetSubjId = subjIdMap[note.subjectId] ?? note.subjectId;
             await WorkspaceDatabaseSchema.upsertRowSafe(
               txn,
               'course_notes',
-              note.copyWith(sync: restoredSync(note.sync)).toMap(),
+              note
+                  .copyWith(
+                    id: targetNoteId,
+                    subjectId: targetSubjId,
+                    sync: restoredSync(note.sync),
+                  )
+                  .toMap(),
             );
           }
 
           for (final q in v3.quizQuestions) {
+            final targetQId = await safeImportId('quiz_questions', q.id);
+            final targetSubjId = subjIdMap[q.subjectId] ?? q.subjectId;
+            questionIdMap[q.id] = targetQId;
             await WorkspaceDatabaseSchema.upsertRowSafe(
               txn,
               'quiz_questions',
-              q.copyWith(sync: restoredSync(q.sync)).toMap(),
+              q
+                  .copyWith(
+                    id: targetQId,
+                    subjectId: targetSubjId,
+                    sync: restoredSync(q.sync),
+                  )
+                  .toMap(),
             );
           }
 
           for (final a in v3.quizAttempts) {
+            final targetAId = await safeImportId('quiz_attempts', a.id);
+            final targetQId = questionIdMap[a.questionId] ?? a.questionId;
             await WorkspaceDatabaseSchema.upsertRowSafe(
               txn,
               'quiz_attempts',
               QuizAttempt(
-                id: a.id,
-                questionId: a.questionId,
+                id: targetAId,
+                questionId: targetQId,
                 isWrong: a.isWrong,
                 wrongCount: a.wrongCount,
                 correctCount: a.correctCount,
@@ -2697,6 +3188,8 @@ class DatabaseService {
               ).toMap(),
             );
           }
+          final rawActive = v3.activeSemesterId ?? v3.semesters.first.id;
+          resolvedActiveSemesterId = semIdMap[rawActive] ?? rawActive;
         });
 
         return {
@@ -2711,7 +3204,7 @@ class DatabaseService {
           'notesCount': v3.courseNotes.length,
           'quizzesCount': v3.quizQuestions.length,
           'attemptsCount': v3.quizAttempts.length,
-          'activeSemesterId': v3.activeSemesterId ?? v3.semesters.first.id,
+          'activeSemesterId': resolvedActiveSemesterId,
           'restorePointPath': restorePointPath,
         };
       }
@@ -2785,18 +3278,19 @@ class DatabaseService {
           final semId = course.scheduleSetId.isEmpty
               ? fallbackSemesterId
               : course.scheduleSetId;
-          final subjectId = await _findOrCreateSubjectInTxn(
+          final subject = await _findOrCreateSubjectInTxn(
             txn,
             semesterId: semId,
             course: course,
             sync: sync,
+            ownerId: ownerId,
           );
           await WorkspaceDatabaseSchema.upsertRowSafe(
             txn,
             'schedule_slots',
             ScheduleSlot(
               id: course.id,
-              subjectId: subjectId,
+              subjectId: subject.id,
               day: course.day,
               startPeriod: course.startPeriod,
               duration: course.duration,
@@ -2836,21 +3330,23 @@ class DatabaseService {
     }
   }
 
-  /// 按子表 → 父表顺序软删除当前账号作用域内的全部未删除记录（用于全量覆盖导入前保持云同步墓碑一致）。
+  /// 按子表 → 父表顺序软删除当前账号作用域内的全部未删除记录（单调时间戳，DATA-06）。
   Future<void> _softDeleteAllActiveInTxn(
     Transaction txn,
     String nowIso, {
     String? ownerId,
   }) async {
-    final dirtyDelete = {
-      'deleted_at': nowIso,
-      'updated_at': nowIso,
-      'sync_status': SyncStatus.dirty.code,
-    };
+    final clock = DateTime.tryParse(nowIso)?.toUtc();
     final where = 'deleted_at IS NULL${_ownerFilterSql(ownerId)}';
-    final whereArgs = ownerId == null ? null : [ownerId];
+    final whereArgs = ownerId == null ? const <Object?>[] : <Object?>[ownerId];
     for (final table in WorkspaceDatabaseSchema.syncableTables.reversed) {
-      await txn.update(table, dirtyDelete, where: where, whereArgs: whereArgs);
+      await _softDeleteRowsMonotonic(
+        txn,
+        table,
+        where: where,
+        whereArgs: whereArgs,
+        clock: clock,
+      );
     }
   }
 
@@ -2863,9 +3359,9 @@ class DatabaseService {
   }) async {
     final db = await database;
     final resolvedOwnerId = ownerId ?? await getCurrentOwnerId();
-    final nowUtc = (clock ?? DateTime.now()).toUtc();
-    final committedAtIso = nowUtc.toIso8601String();
-    final sync = SyncMetadata.now(ownerId: resolvedOwnerId, clock: nowUtc);
+    var nowUtc = (clock ?? DateTime.now()).toUtc();
+    var committedAtIso = nowUtc.toIso8601String();
+    var sync = SyncMetadata.now(ownerId: resolvedOwnerId, clock: nowUtc);
     const uuid = Uuid();
 
     String? createdSemesterId;
@@ -2885,6 +3381,54 @@ class DatabaseService {
     String? primarySubjectId;
 
     await db.transaction((txn) async {
+      // DATA-06 + DATA-11：预扫描本次会修改的存量科目/排课槽位，确保统一的 commit 时间戳严格晚于其既有 updated_at/server_updated_at，
+      // 既保证慢时钟单调递增，又让所有写入行共享完全一致的 committedAtIso 供一键撤销校验。
+      Future<void> bumpCommitClockAbove(String table, Iterable<String> ids) async {
+        final unique = ids.where((e) => e.isNotEmpty).toSet().toList();
+        if (unique.isEmpty) return;
+        final placeholders = List.filled(unique.length, '?').join(',');
+        final rows = await txn.query(
+          table,
+          columns: ['updated_at', 'server_updated_at'],
+          where: 'id IN ($placeholders)',
+          whereArgs: unique,
+        );
+        for (final r in rows) {
+          for (final col in const ['updated_at', 'server_updated_at']) {
+            final ts = DateTime.tryParse(r[col] as String? ?? '')?.toUtc();
+            if (ts != null && !nowUtc.isAfter(ts)) {
+              nowUtc = ts.add(const Duration(milliseconds: 1));
+            }
+          }
+        }
+      }
+
+      final existingSubjectIds = plan.subjects
+          .where((s) => s.selected && s.isValid && !s.isNew)
+          .map((s) => s.subjectId)
+          .where((e) => e.isNotEmpty)
+          .toSet()
+          .toList();
+      if (existingSubjectIds.isNotEmpty) {
+        await bumpCommitClockAbove('subjects', existingSubjectIds);
+      }
+      final splitSlotIds = plan.scheduleSlots
+          .where(
+            (s) =>
+                s.selected &&
+                s.isValid &&
+                s.splitOriginalSlotId != null &&
+                s.splitOriginalSlotId!.isNotEmpty,
+          )
+          .map((s) => s.splitOriginalSlotId!)
+          .toSet()
+          .toList();
+      if (splitSlotIds.isNotEmpty) {
+        await bumpCommitClockAbove('schedule_slots', splitSlotIds);
+      }
+      committedAtIso = nowUtc.toIso8601String();
+      sync = SyncMetadata.now(ownerId: resolvedOwnerId, clock: nowUtc);
+
       var targetSemesterId = plan.activeSemesterId;
       final isCreatingNewSemester =
           plan.targetSemesterMode == AiTargetSemesterMode.createNewSemester;
@@ -3056,6 +3600,7 @@ class DatabaseService {
             sync: current.sync.markDirty(
               ownerId: resolvedOwnerId,
               clock: nowUtc,
+              enforceMonotonic: false,
             ),
           );
           await WorkspaceDatabaseSchema.upsertRowSafe(
@@ -3084,7 +3629,7 @@ class DatabaseService {
       for (final slotOp in plan.scheduleSlots) {
         if (!slotOp.selected || !slotOp.isValid) continue;
         final validWeeks = slotOp.activeWeeks
-            .where((w) => w >= 1 && w <= maxWeekCount)
+            .where((w) => w >= 1 && w <= maxAllowedSemesterWeeks)
             .toSet()
             .toList()
           ..sort();
@@ -3112,16 +3657,17 @@ class DatabaseService {
           );
           if (origRows.isNotEmpty) {
             final orig = ScheduleSlot.fromMap(origRows.first);
-            final alreadySplitInTxn = previousSlotById.containsKey(orig.id);
             previousSlotById.putIfAbsent(
               orig.id,
               () => Map<String, dynamic>.from(origRows.first),
             );
-            final remainingWeeks = alreadySplitInTxn
-                ? orig.activeWeeks
-                      .where((w) => slotOp.splitRemainingWeeks!.contains(w))
-                      .toList()
-                : List<int>.from(slotOp.splitRemainingWeeks!);
+            // VER-AI-02：始终按实时原槽位减去本次迁出的 validWeeks 动态计算剩余周次，
+            // 彻底杜绝预览卡片修改周次后按过期 splitRemainingWeeks 静默删课与重复课。
+            final movedSet = validWeeks.toSet();
+            final remainingWeeks = orig.activeWeeks
+                .where((w) => !movedSet.contains(w))
+                .toList()
+              ..sort();
             if (remainingWeeks.isEmpty) {
               await txn.update(
                 'schedule_slots',
@@ -3139,6 +3685,7 @@ class DatabaseService {
                 sync: orig.sync.markDirty(
                   ownerId: resolvedOwnerId,
                   clock: nowUtc,
+                  enforceMonotonic: false,
                 ),
               );
               await WorkspaceDatabaseSchema.upsertRowSafe(
@@ -3150,6 +3697,7 @@ class DatabaseService {
           }
         }
 
+        // DATA-18：写入已校验去重排序的 validWeeks，防止非法/越界周次落库
         final newSlot = ScheduleSlot(
           id: slotOp.slotId,
           subjectId: subjectId,
@@ -3157,7 +3705,7 @@ class DatabaseService {
           startPeriod: slotOp.startPeriod,
           duration: slotOp.duration,
           room: slotOp.room,
-          activeWeeks: slotOp.activeWeeks,
+          activeWeeks: validWeeks,
           sync: sync,
         );
         await WorkspaceDatabaseSchema.upsertRowSafe(
@@ -3293,9 +3841,14 @@ class DatabaseService {
       'sync_status': SyncStatus.dirty.code,
     };
 
-    bool matchesCommitVersion(Map<String, dynamic> row) {
-      if (snapshot.committedAtIso.isEmpty) return true;
-      return (row['updated_at'] as String?) == snapshot.committedAtIso;
+    bool matchesCommitVersion(String table, Map<String, dynamic> row) {
+      final id = row['id'] as String? ?? '';
+      return AiUndoHistory.instance.matchesRowVersion(
+        snapshot,
+        table,
+        id,
+        row['updated_at'] as String?,
+      );
     }
 
     var revertedCount = 0;
@@ -3322,7 +3875,7 @@ class DatabaseService {
           if (rows.isEmpty) continue;
           final blocked =
               hasBlockingChildren != null && await hasBlockingChildren(id);
-          if (!matchesCommitVersion(rows.first) || blocked) {
+          if (!matchesCommitVersion(table, rows.first) || blocked) {
             skippedModifiedCount++;
             skippedLabels.add(buildSkipLabel(rows.first));
             continue;
@@ -3330,11 +3883,12 @@ class DatabaseService {
           if (deleteChildrenBeforeRow != null) {
             await deleteChildrenBeforeRow(id);
           }
-          await txn.update(
+          await _softDeleteRowsMonotonic(
+            txn,
             table,
-            dirtyDelete,
             where: 'id = ?',
             whereArgs: [id],
+            clock: clock,
           );
           revertedCount++;
         }
@@ -3359,16 +3913,23 @@ class DatabaseService {
             limit: 1,
           );
           if (currentRows.isEmpty) continue;
-          if (!matchesCommitVersion(currentRows.first)) {
+          if (!matchesCommitVersion(table, currentRows.first)) {
             skippedModifiedCount++;
             skippedLabels.add(buildSkipLabel(currentRows.first));
             continue;
           }
+          final restoreTs = await _monotonicUtcIsoForQuery(
+            txn,
+            table,
+            'id = ?',
+            [id],
+            clock: clock,
+          );
           await txn.update(
             table,
             {
               ...buildRestoreValues(row),
-              'updated_at': nowIso,
+              'updated_at': restoreTs,
               'sync_status': SyncStatus.dirty.code,
             },
             where: 'id = ?',
@@ -3506,15 +4067,18 @@ class DatabaseService {
     return false;
   }
 
-  // ============ v7 本地 AI 对话 Append-Only 账本与压缩节点 CRUD（仅存本机） ============
+  // ============ v8 本地 AI 对话 Append-Only 账本与压缩节点 CRUD（仅存本机，按 owner_id 隔离） ============
 
   Future<List<AiChatConversation>> listAiConversations({
     int limit = 200,
   }) async {
     final db = await database;
     await WorkspaceDatabaseSchema.ensureAiChatTables(db);
+    final ownerId = await getCurrentOwnerId();
     final rows = await db.query(
       'ai_chat_conversations',
+      where: ownerId == null ? null : '(owner_id = ? OR owner_id IS NULL)',
+      whereArgs: ownerId == null ? null : [ownerId],
       orderBy: 'is_pinned DESC, updated_at DESC',
       limit: limit,
     );
@@ -3531,6 +4095,7 @@ class DatabaseService {
     if (trimmed.isEmpty) {
       return listAiConversations(limit: limit);
     }
+    final ownerId = await getCurrentOwnerId();
     final escaped = trimmed
         .replaceAll(r'\', r'\\')
         .replaceAll('%', r'\%')
@@ -3539,19 +4104,22 @@ class DatabaseService {
     final rows = await db.rawQuery(
       '''
       SELECT c.* FROM ai_chat_conversations c
-      WHERE c.title LIKE ? ESCAPE '\\'
-         OR c.last_message_preview LIKE ? ESCAPE '\\'
-         OR EXISTS (
-           SELECT 1 FROM ai_chat_messages m
-           WHERE m.conversation_id = c.id
-             AND m.is_archived = 0
-             AND m.entry_type = 'message'
-             AND m.content LIKE ? ESCAPE '\\'
-         )
+      WHERE (
+        c.title LIKE ? ESCAPE '\\'
+        OR c.last_message_preview LIKE ? ESCAPE '\\'
+        OR EXISTS (
+          SELECT 1 FROM ai_chat_messages m
+          WHERE m.conversation_id = c.id
+            AND m.is_archived = 0
+            AND m.entry_type = 'message'
+            AND m.content LIKE ? ESCAPE '\\'
+        )
+      )
+      ${_ownerFilterSql(ownerId, alias: 'c')}
       ORDER BY c.is_pinned DESC, c.updated_at DESC
       LIMIT ?
       ''',
-      [pattern, pattern, pattern, limit],
+      [pattern, pattern, pattern, if (ownerId != null) ownerId, limit],
     );
     return rows.map(AiChatConversation.fromMap).toList();
   }
@@ -3559,10 +4127,15 @@ class DatabaseService {
   Future<void> upsertAiConversation(AiChatConversation conversation) async {
     final db = await database;
     await WorkspaceDatabaseSchema.ensureAiChatTables(db);
+    final ownerId = await getCurrentOwnerId();
+    final row = conversation.toMap();
+    if (ownerId != null && ownerId.isNotEmpty) {
+      row['owner_id'] = ownerId;
+    }
     await WorkspaceDatabaseSchema.upsertRowSafe(
       db,
       'ai_chat_conversations',
-      conversation.toMap(),
+      row,
     );
   }
 
@@ -3572,12 +4145,13 @@ class DatabaseService {
   ) async {
     final db = await database;
     await WorkspaceDatabaseSchema.ensureAiChatTables(db);
+    final ownerId = await getCurrentOwnerId();
     final cleaned = newTitle.trim().isEmpty ? '新对话' : newTitle.trim();
     await db.update(
       'ai_chat_conversations',
       {'title': cleaned},
-      where: 'id = ?',
-      whereArgs: [conversationId],
+      where: 'id = ?${_ownerFilterSql(ownerId)}',
+      whereArgs: [conversationId, if (ownerId != null) ownerId],
     );
   }
 
@@ -3587,18 +4161,28 @@ class DatabaseService {
   ) async {
     final db = await database;
     await WorkspaceDatabaseSchema.ensureAiChatTables(db);
+    final ownerId = await getCurrentOwnerId();
     await db.update(
       'ai_chat_conversations',
       {'is_pinned': isPinned ? 1 : 0},
-      where: 'id = ?',
-      whereArgs: [conversationId],
+      where: 'id = ?${_ownerFilterSql(ownerId)}',
+      whereArgs: [conversationId, if (ownerId != null) ownerId],
     );
   }
 
   Future<void> deleteAiConversation(String conversationId) async {
     final db = await database;
     await WorkspaceDatabaseSchema.ensureAiChatTables(db);
+    final ownerId = await getCurrentOwnerId();
     await db.transaction((txn) async {
+      final allowed = await txn.query(
+        'ai_chat_conversations',
+        columns: ['id'],
+        where: 'id = ?${_ownerFilterSql(ownerId)}',
+        whereArgs: [conversationId, if (ownerId != null) ownerId],
+        limit: 1,
+      );
+      if (allowed.isEmpty) return;
       await txn.delete(
         'ai_chat_compactions',
         where: 'conversation_id = ?',
@@ -3620,11 +4204,12 @@ class DatabaseService {
   Future<bool> aiConversationExists(String conversationId) async {
     final db = await database;
     await WorkspaceDatabaseSchema.ensureAiChatTables(db);
+    final ownerId = await getCurrentOwnerId();
     final rows = await db.query(
       'ai_chat_conversations',
       columns: ['id'],
-      where: 'id = ?',
-      whereArgs: [conversationId],
+      where: 'id = ?${_ownerFilterSql(ownerId)}',
+      whereArgs: [conversationId, if (ownerId != null) ownerId],
       limit: 1,
     );
     return rows.isNotEmpty;

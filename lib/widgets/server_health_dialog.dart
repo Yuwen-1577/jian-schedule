@@ -82,7 +82,7 @@ class _ServerHealthDialogState extends State<ServerHealthDialog> {
       insetPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 24),
       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
       child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 500),
+        constraints: const BoxConstraints(maxWidth: 500, maxHeight: 620),
         child: Padding(
           padding: const EdgeInsets.fromLTRB(20, 18, 20, 16),
           child: Column(
@@ -126,6 +126,12 @@ class _ServerHealthDialogState extends State<ServerHealthDialog> {
                 overflow: TextOverflow.ellipsis,
               ),
               const SizedBox(height: 14),
+              Flexible(
+                child: SingleChildScrollView(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
               if (_loading)
                 const Padding(
                   padding: EdgeInsets.symmetric(vertical: 28),
@@ -273,6 +279,10 @@ class _ServerHealthDialogState extends State<ServerHealthDialog> {
                   ),
                 ],
               ],
+                    ],
+                  ),
+                ),
+              ),
               const SizedBox(height: 8),
               Wrap(
                 alignment: WrapAlignment.end,

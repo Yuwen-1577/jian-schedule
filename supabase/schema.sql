@@ -217,9 +217,7 @@ create table if not exists public.ai_usage_logs (
 -- 常用查询索引
 create index if not exists idx_semesters_owner_sort
   on public.semesters (owner_id, sort_order, created_at);
-create index if not exists idx_time_slots_semester
-  on public.semester_time_slots (owner_id, semester_id, period)
-  where deleted_at is null;
+drop index if exists public.idx_time_slots_semester;
 create index if not exists idx_subjects_semester
   on public.subjects (owner_id, semester_id, deleted_at);
 create index if not exists idx_slots_subject
@@ -389,6 +387,8 @@ declare
   v_key text;
   v_coltype text;
   v_set text;
+  v_ins_cols text;
+  v_ins_vals text;
 begin
   if v_owner is null then
     raise exception 'AUTH_REQUIRED' using errcode = '42501';
@@ -445,8 +445,9 @@ begin
     v_row := (v_row - 'base_updated_at' - 'updated_at' - 'sync_status')
       || jsonb_build_object('owner_id', v_owner, 'sync_status', 0);
 
+    -- 加 FOR UPDATE 行锁，消除 READ COMMITTED 下的并发 TOCTOU 丢失更新（BE-03）。
     execute format(
-      'select updated_at from public.%I where owner_id = $1 and id = $2',
+      'select updated_at from public.%I where owner_id = $1 and id = $2 for update',
       p_table
     )
     into v_server_updated_at
@@ -494,15 +495,27 @@ begin
       if v_set is null then
         v_new_updated_at := v_server_updated_at;
       else
-        execute format(
-          'update public.%I set %s, sync_status = 0 where owner_id = $2 and id = $3 returning updated_at',
-          p_table, v_set
-        )
-        into v_new_updated_at
-        using v_typed, v_owner, v_id;
+        begin
+          execute format(
+            'update public.%I set %s, sync_status = 0 where owner_id = $2 and id = $3 and updated_at = $4 returning updated_at',
+            p_table, v_set
+          )
+          into v_new_updated_at
+          using v_typed, v_owner, v_id, v_server_updated_at;
+        exception when unique_violation then
+          id := v_id;
+          server_updated_at := v_server_updated_at;
+          status := 'conflict_stale';
+          return next;
+          continue;
+        end;
 
         if v_new_updated_at is null then
-          raise exception 'ROW_UPDATE_FAILED' using errcode = 'P0001';
+          id := v_id;
+          server_updated_at := v_server_updated_at;
+          status := 'conflict_stale';
+          return next;
+          continue;
         end if;
       end if;
     else
@@ -511,12 +524,58 @@ begin
         v_row := v_row || jsonb_build_object('created_at', clock_timestamp());
       end if;
 
+      -- 按实际提供的白名单列构造显式 INSERT，未提供的列保留表级 SQL DEFAULT 而非被 jsonb_populate_record 置为 NULL（BE-07）。
       execute format(
-        'insert into public.%I select (jsonb_populate_record(null::public.%I, $1::jsonb)).* returning updated_at',
-        p_table, p_table
+        'select to_jsonb(jsonb_populate_record(null::public.%I, $1::jsonb))',
+        p_table
       )
-      into v_new_updated_at
+      into v_typed
       using v_row;
+
+      v_ins_cols := null;
+      v_ins_vals := null;
+      for v_key in select jsonb_object_keys(v_row)
+      loop
+        if v_key = 'updated_at' then
+          continue;
+        end if;
+        v_coltype := v_col_types ->> v_key;
+        if v_coltype is null then
+          continue;
+        end if;
+        v_ins_cols := coalesce(v_ins_cols || ', ', '') || format('%I', v_key);
+        if v_coltype = 'jsonb' then
+          v_ins_vals := coalesce(v_ins_vals || ', ', '')
+            || format('($1::jsonb -> %L)', v_key);
+        else
+          v_ins_vals := coalesce(v_ins_vals || ', ', '')
+            || format('($1::jsonb ->> %L)::%s', v_key, v_coltype);
+        end if;
+      end loop;
+
+      begin
+        execute format(
+          'insert into public.%I (%s) values (%s) returning updated_at',
+          p_table, v_ins_cols, v_ins_vals
+        )
+        into v_new_updated_at
+        using v_typed;
+      exception when unique_violation then
+        -- 并发插入同主键或碰撞部分唯一索引（uq_time_slots_active_period / uq_attempts_active_question）
+        -- 时安全降级为 conflict_stale，避免 23505 中断整批推送（BE-03 / VER-APP-02）。
+        execute format(
+          'select updated_at from public.%I where owner_id = $1 and id = $2',
+          p_table
+        )
+        into v_server_updated_at
+        using v_owner, v_id;
+
+        id := v_id;
+        server_updated_at := coalesce(v_server_updated_at, clock_timestamp());
+        status := 'conflict_stale';
+        return next;
+        continue;
+      end;
     end if;
 
     id := v_id;
@@ -560,7 +619,18 @@ declare
   v_existing_status text;
   v_new_log_id uuid;
 begin
-  if p_owner_id is null or p_daily_limit < 1 then
+  if current_setting('role', true) in ('anon', 'authenticated')
+     or (
+       session_user = 'authenticator'
+       and coalesce(current_setting('role', true), '') <> 'service_role'
+     )
+     or (
+       nullif(current_setting('request.jwt.claim.role', true), '') is not null
+       and current_setting('request.jwt.claim.role', true) <> 'service_role'
+     ) then
+    raise exception 'SERVICE_ROLE_REQUIRED' using errcode = '42501';
+  end if;
+  if p_owner_id is null or p_daily_limit is null or p_daily_limit < 1 then
     raise exception 'INVALID_QUOTA_INPUT' using errcode = '22023';
   end if;
   if p_global_daily_limit is not null and p_global_daily_limit < 1 then
@@ -687,6 +757,17 @@ as $$
 declare
   v_current text;
 begin
+  if current_setting('role', true) in ('anon', 'authenticated')
+     or (
+       session_user = 'authenticator'
+       and coalesce(current_setting('role', true), '') <> 'service_role'
+     )
+     or (
+       nullif(current_setting('request.jwt.claim.role', true), '') is not null
+       and current_setting('request.jwt.claim.role', true) <> 'service_role'
+     ) then
+    raise exception 'SERVICE_ROLE_REQUIRED' using errcode = '42501';
+  end if;
   if p_status not in ('succeeded', 'refunded') then
     raise exception 'INVALID_FINAL_STATUS' using errcode = '22023';
   end if;
@@ -734,6 +815,17 @@ declare
   v_user_series jsonb;
   v_tables jsonb;
 begin
+  if current_setting('role', true) in ('anon', 'authenticated')
+     or (
+       session_user = 'authenticator'
+       and coalesce(current_setting('role', true), '') <> 'service_role'
+     )
+     or (
+       nullif(current_setting('request.jwt.claim.role', true), '') is not null
+       and current_setting('request.jwt.claim.role', true) <> 'service_role'
+     ) then
+    raise exception 'SERVICE_ROLE_REQUIRED' using errcode = '42501';
+  end if;
   select jsonb_build_object(
     'total', count(*),
     'today_new', count(*) filter (where created_at >= v_day_start),
@@ -862,6 +954,17 @@ declare
     else '%' || regexp_replace(v_q, '([%_\\])', '\\\1', 'g') || '%'
   end;
 begin
+  if current_setting('role', true) in ('anon', 'authenticated')
+     or (
+       session_user = 'authenticator'
+       and coalesce(current_setting('role', true), '') <> 'service_role'
+     )
+     or (
+       nullif(current_setting('request.jwt.claim.role', true), '') is not null
+       and current_setting('request.jwt.claim.role', true) <> 'service_role'
+     ) then
+    raise exception 'SERVICE_ROLE_REQUIRED' using errcode = '42501';
+  end if;
   return query
   select
     u.id,
@@ -935,6 +1038,17 @@ declare
     else '%' || regexp_replace(v_q, '([%_\\])', '\\\1', 'g') || '%'
   end;
 begin
+  if current_setting('role', true) in ('anon', 'authenticated')
+     or (
+       session_user = 'authenticator'
+       and coalesce(current_setting('role', true), '') <> 'service_role'
+     )
+     or (
+       nullif(current_setting('request.jwt.claim.role', true), '') is not null
+       and current_setting('request.jwt.claim.role', true) <> 'service_role'
+     ) then
+    raise exception 'SERVICE_ROLE_REQUIRED' using errcode = '42501';
+  end if;
   return query
   select
     l.id,
@@ -974,6 +1088,17 @@ declare
   v_minutes integer := least(greatest(coalesce(p_older_than_minutes, 15), 1), 1440);
   v_updated integer;
 begin
+  if current_setting('role', true) in ('anon', 'authenticated')
+     or (
+       session_user = 'authenticator'
+       and coalesce(current_setting('role', true), '') <> 'service_role'
+     )
+     or (
+       nullif(current_setting('request.jwt.claim.role', true), '') is not null
+       and current_setting('request.jwt.claim.role', true) <> 'service_role'
+     ) then
+    raise exception 'SERVICE_ROLE_REQUIRED' using errcode = '42501';
+  end if;
   update public.ai_usage_logs
   set status = 'refunded'
   where status = 'reserved'

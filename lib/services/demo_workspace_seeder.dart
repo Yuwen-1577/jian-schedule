@@ -13,12 +13,16 @@ class DemoWorkspaceSeeder {
   static const String archiveSemesterId = 'sem-2026-spring';
 
   static Future<String> resetAndSeedShowcase(DatabaseService dbService) async {
+    final activeOwner = await dbService.getCurrentOwnerId();
+    if (activeOwner != null && activeOwner.isNotEmpty) {
+      throw StateError('请先退出云端账号后再载入演示工作台，避免演示数据覆盖云端真实课表');
+    }
     final db = await dbService.database;
     final now = DateTime.now();
     final today = DateTime(now.year, now.month, now.day);
     final thisMonday = normalizeSemesterStart(today);
-    // 锚定当前周为第 13 周，确保打开课表默认即落在本周且今日有完整日程与倒计时
-    final fallStart = thisMonday.subtract(const Duration(days: 12 * 7));
+    // 锚定当前周为第 13 周，使用纯日历减法免疫夏令时偏移（IO-03）
+    final fallStart = addCalendarDays(thisMonday, -12 * 7);
     final springStart = DateTime(now.year, 3, 2);
 
     await db.transaction((txn) async {

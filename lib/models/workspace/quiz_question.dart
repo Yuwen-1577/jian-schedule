@@ -240,7 +240,7 @@ class QuizAttempt {
       wrongCount: correct ? wrongCount : wrongCount + 1,
       correctCount: correct ? correctCount + 1 : correctCount,
       lastReviewedAt: now,
-      sync: sync.markDirty(clock: now),
+      sync: sync.markDirty(clock: clock),
     );
   }
 }

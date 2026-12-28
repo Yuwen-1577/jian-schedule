@@ -139,17 +139,20 @@ class OcrImportHelper {
         context: context,
         useRootNavigator: true,
         barrierDismissible: false,
-        builder: (_) => const AlertDialog(
-          content: Row(
-            children: [
-              SizedBox(
-                width: 22,
-                height: 22,
-                child: CircularProgressIndicator(strokeWidth: 2.2),
-              ),
-              SizedBox(width: 16),
-              Expanded(child: Text('正在调用视觉大模型解析课表截图…')),
-            ],
+        builder: (_) => const PopScope(
+          canPop: false,
+          child: AlertDialog(
+            content: Row(
+              children: [
+                SizedBox(
+                  width: 22,
+                  height: 22,
+                  child: CircularProgressIndicator(strokeWidth: 2.2),
+                ),
+                SizedBox(width: 16),
+                Expanded(child: Text('正在调用视觉大模型解析课表截图…')),
+              ],
+            ),
           ),
         ),
       );
@@ -235,7 +238,14 @@ class OcrImportHelper {
         loadingOpen = false;
       }
       if (context.mounted) {
-        AppToast.show(context, '识图导入失败：$e', isError: true);
+        AppToast.show(
+          context,
+          UnifiedAiGateway.sanitizeUserErrorMessage(
+            e,
+            fallback: '识图导入失败，请检查网络或图片格式后重试',
+          ),
+          isError: true,
+        );
       }
     }
   }

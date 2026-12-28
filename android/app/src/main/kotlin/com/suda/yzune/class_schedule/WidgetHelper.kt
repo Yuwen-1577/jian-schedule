@@ -1,5 +1,6 @@
 package com.suda.yzune.class_schedule
 
+import android.app.AlarmManager
 import android.app.PendingIntent
 import android.appwidget.AppWidgetManager
 import android.content.ComponentName
@@ -12,9 +13,12 @@ import android.widget.RemoteViews
 import es.antonborri.home_widget.HomeWidgetPlugin
 import org.json.JSONArray
 import org.json.JSONObject
+import java.time.DayOfWeek
 import java.time.LocalDate
+import java.time.ZoneId
 import java.time.format.DateTimeParseException
 import java.time.temporal.ChronoUnit
+import java.time.temporal.TemporalAdjusters
 import java.util.Calendar
 
 object WidgetHelper {
@@ -23,11 +27,15 @@ object WidgetHelper {
     const val KEY_TODAY_COURSES = "todayCourses"
     const val KEY_WEEK_START_DATE = "semesterStartDate"
     const val PREF_NAME = "HomeWidgetPreferences"
+    const val ACTION_MIDNIGHT_REFRESH =
+        "com.suda.yzune.class_schedule.ACTION_WIDGET_MIDNIGHT_REFRESH"
 
     private const val MAX_LIST_ITEMS = 5
+    private const val MIDNIGHT_ALARM_REQ_CODE = 20260401
 
     private val WIDGET_REFRESH_ACTIONS = setOf(
         AppWidgetManager.ACTION_APPWIDGET_UPDATE,
+        ACTION_MIDNIGHT_REFRESH,
         Intent.ACTION_DATE_CHANGED,
         Intent.ACTION_TIME_CHANGED,
         Intent.ACTION_TIMEZONE_CHANGED,
@@ -35,9 +43,15 @@ object WidgetHelper {
         Intent.ACTION_MY_PACKAGE_REPLACED,
     )
 
-    /// 公共 onReceive 处理，覆盖小组件更新及跨天/时区/开机广播
+    /// 公共 onReceive 处理，覆盖小组件更新、显式午夜定时刷新及跨天/时区/开机广播（AND-04）
     fun handleOnReceive(context: Context, intent: Intent, clazz: Class<*>) {
         if (intent.action in WIDGET_REFRESH_ACTIONS) {
+            if (intent.action == ACTION_MIDNIGHT_REFRESH) {
+                // 午夜显式闹钟统一刷新全部三种小组件并重新排程次日午夜闹钟
+                updateAllWidgets(context)
+                scheduleMidnightRefresh(context)
+                return
+            }
             runCatching {
                 val mgr = AppWidgetManager.getInstance(context)
                 val ids = mgr.getAppWidgetIds(ComponentName(context, clazz))
@@ -57,9 +71,52 @@ object WidgetHelper {
                         }
                     }
                 }
+                scheduleMidnightRefresh(context)
             }.onFailure { e ->
                 android.util.Log.w("WidgetHelper", "Widget refresh failed for ${clazz.simpleName}", e)
             }
+        }
+    }
+
+    /// 安排次日 00:01 显式广播刷新，绕过 Android 8+ 隐式 DATE_CHANGED 广播限制（AND-04）
+    fun scheduleMidnightRefresh(context: Context) {
+        runCatching {
+            val mgr = AppWidgetManager.getInstance(context)
+            val hasAnyWidget = listOf(
+                ScheduleWidgetListProvider::class.java,
+                ScheduleWidgetCompactProvider::class.java,
+                ScheduleWidgetWeekProvider::class.java,
+            ).any { mgr.getAppWidgetIds(ComponentName(context, it)).isNotEmpty() }
+
+            val alarmManager =
+                context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager ?: return
+            val intent = Intent(context, ScheduleWidgetListProvider::class.java).apply {
+                action = ACTION_MIDNIGHT_REFRESH
+            }
+            val flags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            val pending = PendingIntent.getBroadcast(
+                context,
+                MIDNIGHT_ALARM_REQ_CODE,
+                intent,
+                flags,
+            )
+            if (!hasAnyWidget) {
+                alarmManager.cancel(pending)
+                return
+            }
+            val nextMidnightMillis = LocalDate.now()
+                .plusDays(1)
+                .atTime(0, 1)
+                .atZone(ZoneId.systemDefault())
+                .toInstant()
+                .toEpochMilli()
+            alarmManager.setAndAllowWhileIdle(
+                AlarmManager.RTC,
+                nextMidnightMillis,
+                pending,
+            )
+        }.onFailure { e ->
+            android.util.Log.w("WidgetHelper", "scheduleMidnightRefresh failed", e)
         }
     }
 
@@ -116,11 +173,13 @@ object WidgetHelper {
         val weekStartStr = prefs.getString(KEY_WEEK_START_DATE, null)
             ?: return null
         return try {
-            val startDate = LocalDate.parse(weekStartStr)
+            // AND-02：统一回落到当周周一，与 Dart normalizeSemesterStart 保持完全一致
+            val parsed = LocalDate.parse(weekStartStr)
+            val startDate = parsed.with(TemporalAdjusters.previousOrSame(DayOfWeek.MONDAY))
             val diffDays = ChronoUnit.DAYS.between(startDate, LocalDate.now())
             if (diffDays < 0) return null
             val week = diffDays / 7 + 1
-            week.toInt().takeIf { it in 1..25 }
+            week.toInt().takeIf { it in 1..52 }
         } catch (e: DateTimeParseException) {
             android.util.Log.w("WidgetHelper", "Failed to parse semester start date", e)
             null
@@ -144,6 +203,7 @@ object WidgetHelper {
                 context.sendBroadcast(intent)
             }
         }
+        scheduleMidnightRefresh(context)
     }
 
     fun getTodayCourses(context: Context): List<Course> {
@@ -452,7 +512,7 @@ object WidgetHelper {
     private fun formatFallbackTimeRange(startPeriod: Int, duration: Int): String {
         val startMin = periodToMinute(startPeriod)
         val endPeriod = (startPeriod + duration - 1).coerceAtLeast(startPeriod)
-        val endMin = periodToMinute(endPeriod) + 45
+        val endMin = (periodToMinute(endPeriod) + 45).coerceAtMost(23 * 60 + 59)
         return "%02d:%02d - %02d:%02d".format(
             startMin / 60,
             startMin % 60,
@@ -461,12 +521,29 @@ object WidgetHelper {
         )
     }
 
+    // AND-03：精确对齐 Dart defaultTimeSlots 12 节作息表（杜绝旧公式第 2/3 节重叠与第 12 节错算 13:50）
+    private val defaultPeriodStartMinutes = intArrayOf(
+        8 * 60,        // 1: 08:00-08:45
+        8 * 60 + 55,   // 2: 08:55-09:40
+        10 * 60,       // 3: 10:00-10:45
+        10 * 60 + 55,  // 4: 10:55-11:40
+        14 * 60,       // 5: 14:00-14:45
+        14 * 60 + 55,  // 6: 14:55-15:40
+        16 * 60,       // 7: 16:00-16:45
+        16 * 60 + 55,  // 8: 16:55-17:40
+        19 * 60,       // 9: 19:00-19:45
+        19 * 60 + 55,  // 10: 19:55-20:40
+        20 * 60 + 50,  // 11: 20:50-21:35
+        21 * 60 + 45,  // 12: 21:45-22:30
+    )
+
     private fun periodToMinute(period: Int): Int {
-        return when {
-            period <= 0 -> 8 * 60
-            period % 2 == 1 -> (7 + (period + 1) / 2) * 60
-            else -> (7 + period / 2) * 60 + 50
+        if (period <= 1) return defaultPeriodStartMinutes[0]
+        if (period <= defaultPeriodStartMinutes.size) {
+            return defaultPeriodStartMinutes[period - 1]
         }
+        val extra = (period - defaultPeriodStartMinutes.size) * 55
+        return (defaultPeriodStartMinutes.last() + extra).coerceAtMost(23 * 60 + 14)
     }
 
     /// 解析 "HH:mm" 格式字符串为分钟数，失败时返回 fallback

@@ -8,6 +8,7 @@ import 'package:xml/xml.dart';
 
 import '../models/course.dart';
 import '../utils/constants.dart';
+import 'document_extract_service.dart';
 
 class TabularScheduleParseException implements Exception {
   const TabularScheduleParseException(this.message);
@@ -105,6 +106,9 @@ class TabularScheduleImportService {
     int maxPeriods = 12,
     String sourceName = '',
   }) {
+    if (csvContent.length > maxFileBytes) {
+      throw const TabularScheduleParseException('CSV 文件过大（最大支持 10 MB）');
+    }
     final trimmed = csvContent.replaceFirst('\uFEFF', '').trim();
     if (trimmed.isEmpty) {
       throw const TabularScheduleParseException('CSV 文件内容为空');
@@ -113,7 +117,7 @@ class TabularScheduleImportService {
     return _parseSheet(
       _ParsedSheet(rows: rows),
       scheduleSetId: scheduleSetId,
-      maxWeeks: maxWeeks.clamp(1, maxWeekCount),
+      maxWeeks: maxWeeks.clamp(1, maxAllowedSemesterWeeks),
       maxPeriods: maxPeriods.clamp(1, 48),
       sourceName: sourceName,
     );
@@ -136,7 +140,7 @@ class TabularScheduleImportService {
     return _parseSheet(
       sheet,
       scheduleSetId: scheduleSetId,
-      maxWeeks: maxWeeks.clamp(1, maxWeekCount),
+      maxWeeks: maxWeeks.clamp(1, maxAllowedSemesterWeeks),
       maxPeriods: maxPeriods.clamp(1, 48),
       sourceName: sourceName,
     );
@@ -150,6 +154,9 @@ class TabularScheduleImportService {
     int maxWeeks = 20,
     int maxPeriods = 12,
   }) {
+    if (bytes.length > maxFileBytes) {
+      throw const TabularScheduleParseException('课表文件过大（最大支持 10 MB）');
+    }
     final lower = fileName.toLowerCase();
     if (lower.endsWith('.xlsx')) {
       return parseXlsxBytes(
@@ -262,17 +269,41 @@ class TabularScheduleImportService {
   static _ParsedSheet _extractFirstXlsxSheet(Uint8List bytes) {
     final Archive archive;
     try {
-      archive = ZipDecoder().decodeBytes(bytes);
+      // IO-01：先执行 ZIP 中央目录安全校验，再按字节上限流式解压目标 XML，彻底防 ZIP 炸弹 OOM
+      archive = DocumentExtractService.decodeZipSafely(
+        bytes,
+        maxArchiveBytes: maxFileBytes,
+        maxEntries: 500,
+        maxDeclaredTotalUncompressed: 32 * 1024 * 1024,
+      );
+    } on FormatException catch (e) {
+      throw TabularScheduleParseException(e.message);
     } catch (_) {
       throw const TabularScheduleParseException('无法解压 .xlsx 文件，文件可能已损坏');
     }
 
+    ArchiveFile? findEntryCaseInsensitive(String expectedLower) {
+      for (final f in archive.files) {
+        if (f.isFile &&
+            f.name.replaceAll('\\', '/').toLowerCase() == expectedLower) {
+          return f;
+        }
+      }
+      return null;
+    }
+
     final sharedStrings = <String>[];
-    final sstFile = archive.findFile('xl/sharedStrings.xml');
+    final sstFile = findEntryCaseInsensitive('xl/sharedstrings.xml');
     if (sstFile != null) {
-      final sstBytes = sstFile.content as List<int>;
-      if (sstBytes.length > maxXmlBytes) {
-        throw const TabularScheduleParseException('Excel 共享字符串表体积超出安全上限');
+      final Uint8List sstBytes;
+      try {
+        sstBytes = DocumentExtractService.readArchiveEntryBounded(
+          sstFile,
+          maxBytes: maxXmlBytes,
+          limitErrorMessage: 'Excel 共享字符串表体积超出安全上限（疑似 ZIP 炸弹）',
+        );
+      } on FormatException catch (e) {
+        throw TabularScheduleParseException(e.message);
       }
       final doc = XmlDocument.parse(utf8.decode(sstBytes, allowMalformed: true));
       for (final si in doc.findAllElements('si')) {
@@ -284,12 +315,13 @@ class TabularScheduleImportService {
       }
     }
 
-    ArchiveFile? sheetFile = archive.findFile('xl/worksheets/sheet1.xml');
+    ArchiveFile? sheetFile = findEntryCaseInsensitive('xl/worksheets/sheet1.xml');
     if (sheetFile == null) {
       for (final f in archive.files) {
+        final lowerName = f.name.replaceAll('\\', '/').toLowerCase();
         if (f.isFile &&
-            f.name.startsWith('xl/worksheets/sheet') &&
-            f.name.endsWith('.xml')) {
+            lowerName.startsWith('xl/worksheets/sheet') &&
+            lowerName.endsWith('.xml')) {
           sheetFile = f;
           break;
         }
@@ -298,9 +330,15 @@ class TabularScheduleImportService {
     if (sheetFile == null) {
       throw const TabularScheduleParseException('Excel 文件中未找到工作表');
     }
-    final sheetBytes = sheetFile.content as List<int>;
-    if (sheetBytes.length > maxXmlBytes) {
-      throw const TabularScheduleParseException('Excel 工作表体积超出安全上限');
+    final Uint8List sheetBytes;
+    try {
+      sheetBytes = DocumentExtractService.readArchiveEntryBounded(
+        sheetFile,
+        maxBytes: maxXmlBytes,
+        limitErrorMessage: 'Excel 工作表体积超出安全上限（疑似 ZIP 炸弹）',
+      );
+    } on FormatException catch (e) {
+      throw TabularScheduleParseException(e.message);
     }
 
     final doc = XmlDocument.parse(utf8.decode(sheetBytes, allowMalformed: true));
@@ -395,12 +433,15 @@ class TabularScheduleImportService {
     final m = RegExp(r'^([A-Za-z]+)(\d+)$').firstMatch(ref.trim());
     if (m == null) return null;
     final letters = m.group(1)!.toUpperCase();
+    // IO-01：Excel 最大列为 XFD（3 字母）；限制 <= 6 字母彻底防止 64 位整数溢出为负列号绕过 maxCols
+    if (letters.length > 6) return null;
     final row1 = int.tryParse(m.group(2)!);
     if (row1 == null || row1 < 1) return null;
     var col = 0;
     for (var i = 0; i < letters.length; i++) {
       col = col * 26 + (letters.codeUnitAt(i) - 64);
     }
+    if (col < 1) return null;
     return (row1 - 1, col - 1);
   }
 
@@ -943,7 +984,8 @@ class TabularScheduleImportService {
     String endRaw = '',
     String durRaw = '',
   }) {
-    final s = startRaw.trim();
+    // IO-06：先剥离 HH:mm 时间段，防止 "第1-2节(08:00-09:40)" 被误提取为 1-40 节
+    final s = startRaw.replaceAll(RegExp(r'\d{1,2}:\d{2}'), '').trim();
     if (s.isEmpty) return null;
 
     // 如 "3-4", "第3-4节", "01-02", "1,2", "3~5节"
@@ -967,7 +1009,8 @@ class TabularScheduleImportService {
     if (durNum != null && durNum >= 1) {
       return (start, durNum);
     }
-    final endNum = int.tryParse(RegExp(r'\d+').firstMatch(endRaw)?.group(0) ?? '');
+    final cleanedEnd = endRaw.replaceAll(RegExp(r'\d{1,2}:\d{2}'), '').trim();
+    final endNum = int.tryParse(RegExp(r'\d+').firstMatch(cleanedEnd)?.group(0) ?? '');
     if (endNum != null && endNum >= start) {
       return (start, endNum - start + 1);
     }
@@ -992,31 +1035,49 @@ class TabularScheduleImportService {
   }
 
   /// 解析周次表达式（如 `"1-16"`, `"1-16周(单)"`, `"2-16双"`, `"1-8,10-16周"`）。
+  /// IO-06：分片独立识别单/双周避免跨逗号污染；整段超出 `[1, maxWeeks]` 的区间直接丢弃而不再 clamp 伪造边界周。
   static List<int> parseWeeksText(String raw, {int maxWeeks = 25}) {
     final s = raw.trim();
-    if (s.isEmpty) return const [];
-    final globalOdd = s.contains('单') && !s.contains('双');
-    final globalEven = s.contains('双') && !s.contains('单');
+    if (s.isEmpty || maxWeeks < 1) return const [];
 
     final segments = s.split(RegExp(r'[,，、;；/]+'));
+    final nonEmptySegs =
+        segments.map((e) => e.trim()).where((e) => e.isNotEmpty).toList();
+    if (nonEmptySegs.isEmpty) return const [];
+    final hasMultiple = nonEmptySegs.length > 1;
+    final lastSeg = nonEmptySegs.last;
+    final earlierHaveParity = nonEmptySegs
+        .take(nonEmptySegs.length - 1)
+        .any((seg) => seg.contains('单') || seg.contains('双'));
+    final trailingGlobalOdd =
+        hasMultiple &&
+        !earlierHaveParity &&
+        RegExp(r'[\(（]\s*单周?\s*[\)）]\s*$').hasMatch(lastSeg);
+    final trailingGlobalEven =
+        hasMultiple &&
+        !earlierHaveParity &&
+        RegExp(r'[\(（]\s*双周?\s*[\)）]\s*$').hasMatch(lastSeg);
+
     final weeks = <int>{};
 
-    for (final seg in segments) {
-      final t = seg.trim();
-      if (t.isEmpty) continue;
-      final segOdd = t.contains('单') || globalOdd;
-      final segEven = t.contains('双') || globalEven;
+    for (final t in nonEmptySegs) {
+      final segOdd = (t.contains('单') && !t.contains('双')) || trailingGlobalOdd;
+      final segEven = (t.contains('双') && !t.contains('单')) || trailingGlobalEven;
 
       final range = RegExp(r'(\d{1,2})\s*[-~～至]\s*(\d{1,2})').firstMatch(t);
       if (range != null) {
         final a = int.parse(range.group(1)!);
         final b = int.parse(range.group(2)!);
-        final lo = math.min(a, b).clamp(1, maxWeeks);
-        final hi = math.max(a, b).clamp(1, maxWeeks);
-        for (var w = lo; w <= hi; w++) {
-          if (segOdd && w.isEven) continue;
-          if (segEven && w.isOdd) continue;
-          weeks.add(w);
+        final rawLo = math.min(a, b);
+        final rawHi = math.max(a, b);
+        final lo = math.max(1, rawLo);
+        final hi = math.min(maxWeeks, rawHi);
+        if (lo <= hi) {
+          for (var w = lo; w <= hi; w++) {
+            if (segOdd && w.isEven) continue;
+            if (segEven && w.isOdd) continue;
+            weeks.add(w);
+          }
         }
         continue;
       }

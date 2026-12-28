@@ -1,5 +1,4 @@
 import 'dart:convert';
-import 'dart:io';
 import 'dart:math';
 
 import 'package:http/http.dart' as http;
@@ -52,33 +51,31 @@ class OcrImportService {
 ''';
 
   /// 通过统一 AI 网关（支持官方托管额度 + BYOK）解析课表截图。
+  /// IO-05：统一经 `DocumentExtractService.extractFromFile` 完成 BMP→PNG 无损转码、分辨率校验与官方托管 5.5 MB 上限控制。
   static Future<List<Course>> parseImageWithGateway({
     required String imagePath,
     required AiGateway gateway,
+    AiRouteMode? routeMode,
   }) async {
-    final imageFile = File(imagePath);
-    final imageLength = await imageFile.length();
-    if (imageLength == 0) {
-      throw const AiGatewayException('所选图片为空文件');
-    }
-    if (imageLength > maxImageBytes) {
-      throw const AiGatewayException('图片过大，最大支持 10 MB');
-    }
-
-    final bytes = await imageFile.readAsBytes();
-    final inspection = DocumentExtractService.inspectImageBytes(bytes);
-    if (inspection == null) {
-      throw const AiGatewayException('所选文件不是有效的图片格式（文件头校验失败）');
-    }
-    if (inspection.width > DocumentExtractService.maxImageDimension ||
-        inspection.height > DocumentExtractService.maxImageDimension ||
-        inspection.width * inspection.height >
-            DocumentExtractService.maxImagePixels) {
+    final effectiveRouteMode =
+        routeMode ??
+        (gateway is UnifiedAiGateway
+            ? gateway.config.routeMode
+            : AiRouteMode.customApiKey);
+    final extracted = await DocumentExtractService.extractFromFile(
+      imagePath,
+      routeMode: effectiveRouteMode,
+    );
+    if (extracted.errorMessage != null ||
+        extracted.imageBytes == null ||
+        extracted.imageBytes!.isEmpty) {
       throw AiGatewayException(
-        '图片分辨率过大（${inspection.width}×${inspection.height}），请缩放后重试',
+        extracted.errorMessage ?? '所选文件不是有效的图片格式（文件头校验失败）',
       );
     }
-    final mimeType = inspection.mimeType;
+
+    final bytes = extracted.imageBytes!;
+    final mimeType = extracted.mimeType;
 
     final rawContent = await gateway.complete(
       systemPrompt: _systemPrompt,

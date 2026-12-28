@@ -42,14 +42,15 @@ class AiTargetResolver {
     '离散': ['离散数学'],
   };
 
+  // AI-02：同时识别括号后缀（如 (一)/(2)/(A)）与无括号尾部编号/期次（如 高等数学1/2、大学物理实验1/2、实验报告1/2、Lab 1/2、大学物理II）
   static final RegExp _identitySuffixRx = RegExp(
-    r'[\(（]\s*([a-z0-9一二三四五六七八九十ⅠⅡⅢⅣ上中下]+)\s*[\)）]\s*$',
+    r'(?:[\(（]\s*([a-z0-9一二三四五六七八九十ⅠⅡⅢⅣ上中下]+)\s*[\)）]|(?<=[\u4e00-\u9fa5\s\-_])(\d{1,2}|[ⅠⅡⅢⅣ]+|[上下]))\s*$',
     caseSensitive: false,
   );
   static final RegExp _trailingCourseWordRx = RegExp(r'(课程|课)$');
   static final RegExp _nameNoiseCharsRx = RegExp(r'[\s\-_·•]+');
   static final RegExp _compactSuffixRx = RegExp(
-    r'[\(（][a-z0-9一二三四五六七八九十ⅠⅡⅢⅣ上中下]+[\)）]$',
+    r'(?:[\(（][a-z0-9一二三四五六七八九十ⅠⅡⅢⅣ上中下]+[\)）]|(?<=[\u4e00-\u9fa5])(\d{1,2}|[ⅠⅡⅢⅣ]+|[上下]))$',
     caseSensitive: false,
   );
   static final RegExp _teacherTitleNoiseRx = RegExp(
@@ -78,17 +79,21 @@ class AiTargetResolver {
     '十': '10',
   };
 
-  /// 提取课程名尾部的身份区分后缀（如 `(一)`、`(二)`、`(A)`、`（上）`），统一归一化为可比 token。
+  /// 提取课程名或任务名尾部的身份区分后缀（如 `(一)`、`1`、`2`、`(A)`、`（上）`、`II`），统一归一化为可比 token。
   static String? extractIdentitySuffix(String raw) {
     final trimmed = raw.trim().replaceAll(_trailingCourseWordRx, '').trim();
     final match = _identitySuffixRx.firstMatch(trimmed);
     if (match == null) return null;
-    final token = match.group(1)!.trim().toLowerCase();
+    final token = (match.group(1) ?? match.group(2) ?? '').trim().toLowerCase();
+    if (token.isEmpty) return null;
     return _suffixCanonicalMap[token] ?? token;
   }
 
   static String _normalizeBaseName(String raw) {
     var s = raw.trim().toLowerCase();
+    // 先剥离带分隔符的后缀（如 "Lab 1" -> "Lab"），再去噪
+    s = s.replaceAll(_trailingCourseWordRx, '').trim();
+    s = s.replaceAll(_identitySuffixRx, '').trim();
     s = s.replaceAll(_nameNoiseCharsRx, '');
     s = s.replaceAll(_trailingCourseWordRx, '');
     s = s.replaceAll(_compactSuffixRx, '');

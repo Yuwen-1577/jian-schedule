@@ -60,6 +60,7 @@ class DesktopReminderScheduler {
   Timer? _timer;
   bool _enabled = true;
   bool _checking = false;
+  bool _disposed = false;
   int _firedCount = 0;
   DateTime? _lastCheckedAt;
   String? _lastError;
@@ -72,8 +73,10 @@ class DesktopReminderScheduler {
   List<ScheduledReminderItem> get upcomingReminders => upcomingNotifier.value;
 
   void start() {
-    if (_timer != null && _timer!.isActive) return;
-    if (!allowTimerInTests && Platform.environment.containsKey('FLUTTER_TEST')) {
+    if (_disposed || (_timer != null && _timer!.isActive)) return;
+    if (!allowTimerInTests &&
+        !kReleaseMode &&
+        Platform.environment.containsKey('FLUTTER_TEST')) {
       return;
     }
     _timer = Timer.periodic(pollInterval, (_) {
@@ -143,7 +146,7 @@ class DesktopReminderScheduler {
 
   /// 扫描当前全部提醒计划并触发已到点（且在宽限窗口内）的桌面通知。
   Future<int> checkAndFireDueReminders({DateTime? now}) async {
-    if (_checking) return 0;
+    if (_disposed || _checking) return 0;
     _checking = true;
     final current = now ?? _nowProvider();
     _lastCheckedAt = current;
@@ -158,6 +161,7 @@ class DesktopReminderScheduler {
 
       final combined = _combinedSorted();
       for (final item in combined) {
+        if (_disposed) break;
         if (_firedKeys.containsKey(item.key)) continue;
         if (item.fireAt.isAfter(current)) continue;
 
@@ -170,6 +174,7 @@ class DesktopReminderScheduler {
 
         try {
           final delivered = await _dispatcher(item);
+          if (_disposed) break;
           if (delivered) {
             _firedKeys[item.key] = current;
             _firedCount++;
@@ -198,6 +203,7 @@ class DesktopReminderScheduler {
   }
 
   void _rebuildUpcoming(DateTime now) {
+    if (_disposed) return;
     final cutoff = now.subtract(graceWindow);
     final upcoming = _combinedSorted()
         .where(
@@ -215,6 +221,8 @@ class DesktopReminderScheduler {
   }
 
   void dispose() {
+    if (_disposed) return;
+    _disposed = true;
     stop();
     upcomingNotifier.dispose();
   }

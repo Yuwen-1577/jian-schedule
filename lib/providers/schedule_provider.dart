@@ -34,13 +34,14 @@ class ScheduleProvider extends ChangeNotifier {
   int _dataRevision = 0;
   int _syncRevision = 0;
   int _loadGeneration = 0;
-  Future<void> _backgroundSyncQueue = Future<void>.value();
+  Future<void>? _backgroundSyncQueue;
 
   // Getters
   List<Course> get courses => List.unmodifiable(_courses);
   List<TimeSlot> get timeSlots => List.unmodifiable(_timeSlots);
   int get viewedWeek => _viewedWeek;
-  int? get actualTeachingWeek => calculateCurrentTeachingWeek(_semesterStart);
+  int? get actualTeachingWeek =>
+      calculateCurrentTeachingWeek(_semesterStart, maxWeeks: maxWeeks);
   DateTime get selectedDate => _selectedDate;
   int get maxPeriod => _maxPeriod;
   int get maxWeeks => activeSet?.maxWeeks ?? maxWeekCount;
@@ -89,7 +90,7 @@ class ScheduleProvider extends ChangeNotifier {
 
   // 根据真实日期重置浏览周；假期时仍停留在最近的可浏览边界周。
   void recalculateWeek() {
-    _viewedWeek = calculateCurrentWeek(_semesterStart);
+    _viewedWeek = calculateCurrentWeek(_semesterStart, maxWeeks: maxWeeks);
     _selectedDate = _dateOnly(DateTime.now());
     _safeNotify();
   }
@@ -103,19 +104,23 @@ class ScheduleProvider extends ChangeNotifier {
     return getCoursesForDay(week, day);
   }
 
-  /// 计算指定日期对应的可浏览周，结果始终限制在 1..25。
+  /// 计算指定日期对应的可浏览周，结果始终限制在 1..maxWeeks（DATA-12）。
   int calculateWeekForDate(DateTime date) {
-    return calculateTeachingWeek(_semesterStart, date);
+    return calculateTeachingWeek(_semesterStart, date, maxWeeks: maxWeeks);
   }
 
-  /// 计算指定日期对应的真实教学周，日期在学期外时返回 null。
+  /// 计算指定日期对应的真实教学周，日期在学期外时返回 null（DATA-12）。
   int? calculateTeachingWeekForDate(DateTime date) {
-    return calculateTeachingWeekOrNull(_semesterStart, date);
+    return calculateTeachingWeekOrNull(
+      _semesterStart,
+      date,
+      maxWeeks: maxWeeks,
+    );
   }
 
   // 切换周次
   void setWeek(int week) {
-    _viewedWeek = week.clamp(1, maxWeekCount);
+    _viewedWeek = week.clamp(1, maxWeeks);
     _safeNotify();
   }
 
@@ -136,8 +141,9 @@ class ScheduleProvider extends ChangeNotifier {
       await _db.updateScheduleSet(set);
       if (_disposed) return;
     }
-    recalculateWeek();
+    // DATA-14：先递增 _dataRevision（在 _syncAll 内）再通知监听者，避免 WorkspaceProvider 漏刷
     _syncAll();
+    recalculateWeek();
   }
 
   /// 应用回到前台或跨天/跨时区时调用：若日期已跨越自然日，自动校准当前教学周，并重新对齐小部件与提醒排程。
@@ -147,7 +153,7 @@ class ScheduleProvider extends ChangeNotifier {
     final dayChanged = today != _selectedDate;
     if (dayChanged) {
       _selectedDate = today;
-      _viewedWeek = calculateCurrentWeek(_semesterStart);
+      _viewedWeek = calculateCurrentWeek(_semesterStart, maxWeeks: maxWeeks);
       _safeNotify();
     }
     if (dayChanged || rescheduleNotifications) {
@@ -215,7 +221,7 @@ class ScheduleProvider extends ChangeNotifier {
       _maxPeriod = fetchedTimeSlots.isNotEmpty
           ? fetchedTimeSlots.last.period
           : 12;
-      _viewedWeek = calculateCurrentWeek(_semesterStart);
+      _viewedWeek = calculateCurrentWeek(_semesterStart, maxWeeks: maxWeeks);
       _selectedDate = _dateOnly(DateTime.now());
       _initialized = true;
       _loadError = null;
@@ -266,7 +272,7 @@ class ScheduleProvider extends ChangeNotifier {
     _courses = fetchedCourses;
     _timeSlots = fetchedTimeSlots;
     _maxPeriod = fetchedTimeSlots.isNotEmpty ? fetchedTimeSlots.last.period : 12;
-    _viewedWeek = calculateCurrentWeek(_semesterStart);
+    _viewedWeek = calculateCurrentWeek(_semesterStart, maxWeeks: maxWeeks);
     _selectedDate = _dateOnly(DateTime.now());
     _syncAll();
     _safeNotify();
@@ -275,6 +281,7 @@ class ScheduleProvider extends ChangeNotifier {
   // 创建课表集
   Future<ScheduleSet> createSet(
     String name, {
+    DateTime? semesterStart,
     int maxWeeks = maxWeekCount,
   }) async {
     final maxOrder = _scheduleSets.isEmpty
@@ -282,9 +289,11 @@ class ScheduleProvider extends ChangeNotifier {
         : _scheduleSets.map((s) => s.sortOrder).reduce((a, b) => a > b ? a : b);
     final set = ScheduleSet(
       name: name,
-      semesterStart: defaultSemesterStart,
+      semesterStart: normalizeSemesterStart(
+        semesterStart ?? defaultSemesterStart,
+      ),
       sortOrder: maxOrder + 1,
-      maxWeeks: maxWeeks,
+      maxWeeks: maxWeeks.clamp(1, maxAllowedSemesterWeeks).toInt(),
     );
     await _db.insertScheduleSet(set);
     if (_disposed) return set;
@@ -293,9 +302,30 @@ class ScheduleProvider extends ChangeNotifier {
     return set;
   }
 
-  /// 更新当前活跃学期的总教学周数（范围 1..maxWeekCount）并持久化到 SQLite。
+  /// 更新指定学期的元信息（名称/开学日/总周数）并同步持久化。
+  Future<void> updateScheduleSetMeta(ScheduleSet updated) async {
+    final idx = _scheduleSets.indexWhere((s) => s.id == updated.id);
+    if (idx == -1) return;
+    final normalized = updated.copyWith(
+      semesterStart: normalizeSemesterStart(updated.semesterStart),
+      maxWeeks: updated.maxWeeks.clamp(1, maxAllowedSemesterWeeks).toInt(),
+    );
+    await _db.updateScheduleSet(normalized);
+    if (_disposed) return;
+    _scheduleSets[idx] = normalized;
+    if (_activeSetId == normalized.id) {
+      _semesterStart = normalized.semesterStart;
+      if (_viewedWeek > normalized.maxWeeks) {
+        _viewedWeek = normalized.maxWeeks;
+      }
+      _syncAll();
+    }
+    _safeNotify();
+  }
+
+  /// 更新当前活跃学期的总教学周数（范围 1..maxAllowedSemesterWeeks）并持久化到 SQLite。
   Future<void> setMaxWeeks(int weeks) async {
-    final clamped = weeks.clamp(1, maxWeekCount).toInt();
+    final clamped = weeks.clamp(1, maxAllowedSemesterWeeks).toInt();
     final idx = _scheduleSets.indexWhere((s) => s.id == _activeSetId);
     if (idx == -1) return;
     final current = _scheduleSets[idx];
@@ -540,7 +570,7 @@ class ScheduleProvider extends ChangeNotifier {
     await loadData();
     if (_disposed) return restorePointPath;
     _selectedDate = _dateOnly(DateTime.now());
-    _viewedWeek = calculateCurrentWeek(_semesterStart);
+    _viewedWeek = calculateCurrentWeek(_semesterStart, maxWeeks: maxWeeks);
     _syncAll();
     _safeNotify();
     return restorePointPath;
@@ -562,8 +592,9 @@ class ScheduleProvider extends ChangeNotifier {
     if (_disposed) return coursesToInsert.length;
     await _loadCoursesForActiveSet();
     if (_disposed) return coursesToInsert.length;
-    _safeNotify();
+    // DATA-14：先递增 _dataRevision 再 notifyListeners，保证 WorkspaceProvider 感知更新
     _syncAll();
+    _safeNotify();
     return coursesToInsert.length;
   }
 
@@ -588,7 +619,10 @@ class ScheduleProvider extends ChangeNotifier {
       await WidgetService.syncSemesterStart(_semesterStart);
 
       // 获取今日课程
-      final teachingWeek = calculateCurrentTeachingWeek(_semesterStart);
+      final teachingWeek = calculateCurrentTeachingWeek(
+        _semesterStart,
+        maxWeeks: maxWeeks,
+      );
       final todayCourses = teachingWeek == null
           ? const <Course>[]
           : getCoursesForDay(teachingWeek, DateTime.now().weekday);
@@ -609,7 +643,7 @@ class ScheduleProvider extends ChangeNotifier {
   // 调度课程提醒通知
   Future<void> _scheduleNotifications() async {
     if (!NotificationService.isSupportedPlatform ||
-        Platform.environment.containsKey('FLUTTER_TEST')) {
+        (!kReleaseMode && Platform.environment.containsKey('FLUTTER_TEST'))) {
       return;
     }
     try {
@@ -628,14 +662,28 @@ class ScheduleProvider extends ChangeNotifier {
   void _syncAll() {
     _dataRevision++;
     final revision = ++_syncRevision;
-    _backgroundSyncQueue = _backgroundSyncQueue
-        .then((_) async {
-          if (revision != _syncRevision) return;
-          await Future.wait([_syncWidgetData(), _scheduleNotifications()]);
-        })
-        .catchError((Object error, StackTrace stackTrace) {
-          debugPrint('后台同步失败: $error');
-        });
+    final prev = _backgroundSyncQueue;
+    final current = () async {
+      if (prev != null) {
+        try {
+          await prev;
+        } catch (_) {}
+      }
+      try {
+        // DATA-18：Provider 已销毁时跳过后台小部件与通知调度
+        if (_disposed || revision != _syncRevision) return;
+        await Future.wait([_syncWidgetData(), _scheduleNotifications()]);
+      } catch (error) {
+        debugPrint('后台同步失败: $error');
+      } finally {
+        if (_syncRevision == revision) {
+          _backgroundSyncQueue = null;
+        }
+      }
+    }();
+    if (_syncRevision == revision) {
+      _backgroundSyncQueue = current;
+    }
   }
 }
 

@@ -64,6 +64,9 @@ class _QuickAiCommandOverlayState extends State<QuickAiCommandOverlay> {
   AiChatMessage? _lastAssistantMessage;
   String? _lastSubmittedPrompt;
 
+  // UI-13：记录快捷浮层最近绑定的会话 ID，流式途中关闭再重新打开时自动恢复流式进度与最终结果
+  static String? _lastOverlayConversationId;
+
   @override
   void initState() {
     super.initState();
@@ -72,6 +75,24 @@ class _QuickAiCommandOverlayState extends State<QuickAiCommandOverlay> {
         primary is! FocusScopeNode &&
         primary.enclosingScope != null) {
       _previousFocus = primary;
+    }
+    try {
+      final chat = context.read<AiChatProvider>();
+      final activeId = chat.activeConversationId;
+      if (activeId != null &&
+          activeId == _lastOverlayConversationId &&
+          chat.activeMessages.isNotEmpty) {
+        for (final m in chat.activeMessages.reversed) {
+          if (!m.isArchived &&
+              m.isAssistant &&
+              m.entryType == AiMessageEntryType.message) {
+            _lastAssistantMessage = m;
+            break;
+          }
+        }
+      }
+    } on ProviderNotFoundException {
+      // 忽略未挂载情形
     }
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) _inputFocus.requestFocus();
@@ -253,6 +274,7 @@ class _QuickAiCommandOverlayState extends State<QuickAiCommandOverlay> {
       await chat.startNewConversation();
       if (!mounted) return;
     }
+    _lastOverlayConversationId = chat.activeConversationId;
 
     final result = await chat.sendMessage(
       promptOverride: text,
@@ -284,6 +306,21 @@ class _QuickAiCommandOverlayState extends State<QuickAiCommandOverlay> {
         });
       }
     }
+  }
+
+  AiChatMessage? _resolveVisibleAssistantMessage(AiChatProvider chat) {
+    final local = _lastAssistantMessage;
+    final activeId = chat.activeConversationId;
+    if (activeId != null && activeId == _lastOverlayConversationId) {
+      for (final m in chat.activeMessages.reversed) {
+        if (!m.isArchived &&
+            m.isAssistant &&
+            m.entryType == AiMessageEntryType.message) {
+          return m;
+        }
+      }
+    }
+    return local;
   }
 
   Future<void> _retryLast() async {
@@ -869,11 +906,12 @@ class _QuickAiCommandOverlayState extends State<QuickAiCommandOverlay> {
                                 ),
                               ),
                             ),
-                          ] else if (_lastAssistantMessage != null) ...[
+                          ] else if (_resolveVisibleAssistantMessage(chat) !=
+                              null) ...[
                             const SizedBox(height: 10),
                             _buildResultSection(
                               context,
-                              _lastAssistantMessage!,
+                              _resolveVisibleAssistantMessage(chat)!,
                               cs,
                               wsColors,
                               chat,
@@ -881,8 +919,10 @@ class _QuickAiCommandOverlayState extends State<QuickAiCommandOverlay> {
                           ],
 
                           if (chat.errorMessage != null &&
-                              (_lastAssistantMessage == null ||
-                                  !_lastAssistantMessage!.hasError)) ...[
+                              (_resolveVisibleAssistantMessage(chat) == null ||
+                                  !_resolveVisibleAssistantMessage(
+                                    chat,
+                                  )!.hasError)) ...[
                             const SizedBox(height: 10),
                             _buildErrorBox(
                               context,

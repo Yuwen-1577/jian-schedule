@@ -1,9 +1,9 @@
 # 简课表 (Simple Schedule)
 
-简课表 V3 是一个 **Local-First（本地优先）** 的大学生课程与学习工作台。当前已发布 **Windows x64 与 Android `v3.3.0` 双端正式版**（Windows 提供中文安装向导 `Setup.exe` 与免安装便携 `.zip`，Android 提供正式签名 `.apk`，**内置官方云同步账号与免费托管 `deepseek-flash` 多模态 AI 开箱即用**，同时支持完全离线与自备模型密钥）。
+简课表 V3 是一个 **Local-First（本地优先）** 的大学生课程与学习工作台。当前已发布 **Windows x64 与 Android `v3.4.0` 双端正式版**（Windows 提供中文安装向导 `Setup.exe` 与免安装便携 `.zip`，Android 提供正式签名 `.apk`，**内置官方云同步账号与免费托管 `deepseek-flash` 多模态 AI 开箱即用**，同时支持完全离线与自备模型密钥）。
 
 - 官网与下载页：https://schedule.yarrowiching.com/
-- 当前版本：`3.3.0`
+- 当前版本：`3.4.0`
 - Windows & Android 正式版下载：[GitHub Releases](../../releases)
 - 未登录时，核心课表、学习工作台与 BYOK AI 助手完全离线/直连可用；注册账号即可一键开启多端增量云同步与官方免费 AI 额度。
 - 官方云同步和托管 AI 均可随时切换为自建后端或自备模型密钥；客户端不会在未登录时上传课程、笔记或错题。
@@ -38,8 +38,8 @@
 
 | 平台 | 状态 |
 |---|---|
-| Windows | 正式版 GA（`v3.3.0`）；支持便携 `.zip` 与中文 Inno Setup 安装向导（`tools/package_windows.ps1`），开箱内置官方云同步与托管 AI |
-| Android | 正式版 GA（`v3.3.0`）；支持正式签名 `.apk`、亮/暗自适应桌面小组件与 Android 12+ 静态预览、精确闹钟与横竖屏无障碍适配，开箱内置官方云同步与托管 AI |
+| Windows | 正式版 GA（`v3.4.0`）；支持便携 `.zip` 与中文 Inno Setup 安装向导（`tools/package_windows.ps1`），开箱内置官方云同步与托管 AI |
+| Android | 正式版 GA（`v3.4.0`）；支持正式签名 `.apk`、亮/暗自适应桌面小组件与 Android 12+ 静态预览、精确闹钟与横竖屏无障碍适配，开箱内置官方云同步与托管 AI |
 | iOS / macOS | 实验性，原生权限、通知和打包仍需完整验证 |
 | Linux | 实验性 |
 | Web | 暂不建议发布，数据层和文件导入仍依赖 `dart:io` / SQLite |
@@ -207,6 +207,22 @@ GitHub Actions 覆盖：
 自 v3.1.0 起，Windows（安装版 / 便携版）与 Android（正式签名 APK）均已纳入双端正式发布流程，并与 CI 回归门禁保持同步。
 
 ## 更新日志
+
+### v3.4.0 (2026-12-28) [全栈 76 项独立审计闭环 · Schema v8、零风险云同步、双端原生稳定性与安全加固]
+
+- **本地 SQLite Schema v8 与多端/多账号云同步数据安全闭环**：
+  - **SQLite Schema v8 平滑无损升级（云端 8 张业务表 100% 向后兼容 `v3.2/v3.3`）**：为 8 张同步表补齐 `server_updated_at` 精确基线列，为 `ai_chat_conversations` 补齐 `owner_id` 实现同设备多账号本地隔离；新增 `current_owner_id` 连接级内存缓存，消除高频读路径重复查库开销。
+  - **根治新设备登录覆写、跨账号越权与冲突死循环**：新安装空白默认种子标记为 `SyncStatus.synced`，登录后先 Pull 再按需认领并保留原始 `updated_at`；全链路 8 表导出/删除/作息表驱逐严格施加 `owner_id` 边界；`collectDirtyChanges` 按墓碑优先排序杜绝部分唯一索引 `23505` 冲突死锁；`sync_push_batch` 补齐 `FOR UPDATE` 行锁与乐观条件更新，冲突拉取改为 PostgREST `id=in.(...)` 定向按 ID 精准拉取，空表拉取不再回退跨表全局水位；演示工作台重置禁止在已登录态覆写云账号；非空损坏 SQLite 文件头纳入坏库自动隔离；全链路软删除改走单调时间戳防慢时钟复活；一键撤销 AI 变更同步跟踪云端回写后的 `server_updated_at`，彻底修复登录后 4 秒自动同步导致撤销失效的问题。
+- **后端防盗刷、邮箱确认注册与运维安全加固**：
+  - **托管 AI 配额与防滥用闭环**：收紧注册策略为邮箱确认（`MAILER_AUTOCONFIRM=false`）并在 `ai-proxy` 校验 `email_confirmed_at` 与分 IP 突发限流；客户端 `AccountAuthDialog` 原生承接邮箱确认引导；封堵流式输出 `reasoning_content` 或极小 `maxTokens` 触发上游推理后的免费退款绕过；`tools` 定义纳入 32K 字符上限与总字符预算；Caddy 与 `admin.ts` 全路由强制请求体体积上限防 256MB 容器 OOM。
+  - **运维与 Web 安全加固**：数据库备份改为 `chmod 600` 并移出 `--no-acl`，`ss_ai_proxy` 改为只读挂载纯元数据清单 `/backup-meta/backups-manifest.json`（永不接触 `.sql.gz` 明文）；6 个 `SECURITY DEFINER` 运维/配额 RPC 内部强制 `service_role` 断言并用 `psql -1` 单事务部署；提取 `admin.js` / `reset-password.js` 为外部脚本，Caddy 全面收紧至无 `unsafe-inline` 的严格 CSP；修复 `DEEPSEEK_VISION_MODEL` / `ADMIN_SESSION_SECRET` 空串击穿 `??` 回退的问题；升级 CI 密钥扫描与 Deno `--frozen` 检查。
+- **AI Agent、解析器与系统服务全面打磨**：
+  - **AI 引擎与上下文安全**：`ContextWindowBuilder` 实施 90% 上下文硬预算截断、历史附件/图片去重与全局最多 3 张图上限，并把附件/图片纳入自动压缩净节省估算；调课目标匹配严守 `subjectId` 并在预览改期与原子提交期动态重算剩余周次，杜绝无括号编号课程误合并与静默删课；`query_schedule` 假期返回空课表并修正周日查明日周次；`generate_quizzes` 优先使用本地笔记/错题并校验题型；SSE 分片 `function.name` 拼接与错误体脱敏。
+  - **离线解析器与系统服务**：为 `DocumentExtractService` 与 `TabularScheduleImportService` 实现流式有界解压输出流（`_BoundedZipOutputStream`），实时阻断伪造中央目录头的 ZIP 炸弹；统一全链路日历日期运算为纯 UTC 日历日（彻底免疫夏令时偏移），贯通最高 52 周学制；修复 `.ics` DDL `VALARM` `RELATED=END`、常见 `TZID` 与后台 `Isolate.run` 导入；修复 `QuizImportParser` 多行 TSV 与 WakeUp 8 位日期合法性校验；通知调度引入 Zone 安全的串行队列与世代令牌。
+- **Flutter 跨端 UI、无障碍与 Android / Windows 原生稳定性**：
+  - **跨端 UI & 无障碍**：修复移动端/窄屏 `Ctrl+K` 命令面板导航与今日工作台 AI 提问传参；修复云合并回刷防重入锁竞态；`SharedAxisSwitcher` 与弹窗路由改为直接 `Curve.transform` 零泄漏；全站弹窗控制器统一托管至 `OwnedControllersScope` 消除退场动画 UAF；桌面端补齐学期开学日/总周数编辑、作息表恢复默认与脏离开拦截、窄桌面顶栏水平安全滚动与 DPAPI 异常捕获；修复 `CourseCard` `+N` 角标语义被吞、平板/键盘触达课程与任务操作按钮、AI 图表与周几标签 WCAG AA 对比度、笔记编辑保留原始 `createdAt`、快捷 AI 浮层重开恢复流式结果及单例缓存 `PackageInfo`。
+  - **Android 原生小组件 & Windows Win32 Runner**：重写周视图小组件与 API 31+ 预览布局彻底移除非 `@RemoteView` 的 `<TableLayout>`/`<TableRow>`/`<View>`（根治桌面“无法加载微件”）；修正 `WidgetHelper.kt` 节次时间回退表、周一归一化与显式午夜定时刷新绕过 Android 8+ 隐式广播限制；`MainActivity.kt` 剥离多用户 `userId@` 前缀；Gradle 适配 `--split-per-abi` 输出命名；Windows 补齐 `WM_ENDSESSION` 优雅退出、异步 `PostMessage` 窗口拖拽防重入 UAF、托盘退出保留最大化与顶部/左侧任务栏坐标转换、二次实例走 `RestoreFromTray()`、OLE 拖放生命周期原子令牌与 `TYMED_HGLOBAL` 校验、Unicode `Runner.rc` 与 Inno Setup 升级清理旧资源/卸载清理注册表。
+- **质量保障**：`flutter analyze --no-pub` 0 issues，`flutter test --no-pub` 全量 **42 个测试套件** 100% 通过（新增 `v3_4_audit_hardening_test.dart` 覆盖 Schema v8、多账号隔离、AI 撤销、伪造头 ZIP 炸弹、OCR 网关、500+ 行分片推送及 Android RemoteViews / Windows C++ ASCII 静态门禁），云端 Deno 与 PostgreSQL 15 全量自检全绿。
 
 ### v3.3.0 (2026-12-28) [全栈深度打磨 · 多时段排课、离线表格导入、间隔重复刷题与云端安全加固]
 

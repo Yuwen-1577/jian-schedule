@@ -7,6 +7,7 @@
 #include <flutter/method_channel.h>
 #include <ole2.h>
 
+#include <atomic>
 #include <memory>
 
 #include "win32_window.h"
@@ -15,6 +16,8 @@
 // OLE file drag-and-drop, clipboard image paste, and Win32 DPAPI helpers.
 class FlutterWindow : public Win32Window {
  public:
+  static constexpr UINT kWmRestoreFromTray = WM_APP + 102;
+
   explicit FlutterWindow(const flutter::DartProject& project);
   virtual ~FlutterWindow();
 
@@ -43,6 +46,8 @@ class FlutterWindow : public Win32Window {
       window_channel_;
   IDropTarget* drop_target_parent_ = nullptr;
   IDropTarget* drop_target_child_ = nullptr;
+  std::shared_ptr<std::atomic<bool>> drop_alive_ =
+      std::make_shared<std::atomic<bool>>(true);
   HWND drop_parent_hwnd_ = nullptr;
   HWND drop_child_hwnd_ = nullptr;
   int drag_enter_count_ = 0;

@@ -196,11 +196,12 @@ class IcsImportService {
 
     final lines = unfoldLines(icsContent);
     final warnings = <String>[];
-    final effectiveMaxWeeks = maxWeeks.clamp(1, maxWeekCount);
+    final effectiveMaxWeeks = maxWeeks.clamp(1, maxAllowedSemesterWeeks);
     final week1Monday = normalizeSemesterStart(semesterStart);
     final resolvedSlots = _prepareTimeSlots(timeSlots);
 
     var hasCalendar = false;
+    var warnedEventLimit = false;
     String? calendarName;
     final rawEvents = <_RawVEvent>[];
     final componentStack = <String>[];
@@ -217,7 +218,11 @@ class IcsImportService {
           hasCalendar = true;
         } else if (comp == 'VEVENT') {
           if (rawEvents.length >= maxEvents) {
-            warnings.add('日历事件数量超过上限 $maxEvents，超出部分已忽略');
+            // IO-04：超出上限仅记录一次汇总告警，不逐条刷屏
+            if (!warnedEventLimit) {
+              warnings.add('日历事件数量超过上限 $maxEvents，超出部分已忽略');
+              warnedEventLimit = true;
+            }
             componentStack.add('SKIP_VEVENT');
             continue;
           }
@@ -232,15 +237,26 @@ class IcsImportService {
       if (prop.name == 'END') {
         final comp = prop.value.trim().toUpperCase();
         if (componentStack.isNotEmpty) {
+          // IO-04：兼容未闭合 VALARM 直接遇到 END:VEVENT 的异常日历，按目标组件安全回退栈而不静默丢弃整条 VEVENT
+          if (comp == 'VEVENT' &&
+              componentStack.contains('VEVENT') &&
+              componentStack.last != 'VEVENT') {
+            while (componentStack.isNotEmpty && componentStack.last != 'VEVENT') {
+              final stray = componentStack.removeLast();
+              if (stray == 'VALARM' &&
+                  currentEvent != null &&
+                  currentAlarm != null) {
+                currentEvent.alarms.add(currentAlarm);
+                currentAlarm = null;
+              }
+            }
+          }
           final popped = componentStack.removeLast();
           if (popped == 'VALARM' && currentEvent != null && currentAlarm != null) {
             currentEvent.alarms.add(currentAlarm);
             currentAlarm = null;
-          } else if (popped == 'VEVENT' && currentEvent != null) {
-            rawEvents.add(currentEvent);
-            currentEvent = null;
-            currentAlarm = null;
-          } else if (comp == 'VEVENT' && currentEvent != null) {
+          } else if ((popped == 'VEVENT' || comp == 'VEVENT') &&
+              currentEvent != null) {
             rawEvents.add(currentEvent);
             currentEvent = null;
             currentAlarm = null;
@@ -716,7 +732,8 @@ class IcsImportService {
     final mm = int.parse(dtMatch.group(5)!);
     final ss = dtMatch.group(6) != null ? int.parse(dtMatch.group(6)!) : 0;
     final isUtcSuffix = dtMatch.group(7) != null;
-    final tzid = params['TZID']?.trim().toUpperCase();
+    final tzidRaw = params['TZID']?.trim();
+    final tzid = tzidRaw?.toUpperCase();
     final isUtcTzid =
         tzid == 'UTC' || tzid == 'ETC/UTC' || tzid == 'GMT' || tzid == 'ETC/GMT';
 
@@ -729,9 +746,54 @@ class IcsImportService {
       );
     }
 
+    // IO-04：支持常见 IANA / Windows TZID 与固定 UTC±HH:MM 偏移换算至本机时区
+    if (tzid != null && tzid.isNotEmpty) {
+      final fixedOffset = _resolveCommonTzOffset(tzid);
+      if (fixedOffset != null) {
+        final wallUtc = _safeUtcDateTime(y, m, d, hh, mm, ss);
+        if (wallUtc != null) {
+          final realUtc = wallUtc.subtract(fixedOffset);
+          return _ParsedIcsDateTime(
+            realUtc.toLocal(),
+            isAllDay: valueParam == 'DATE',
+          );
+        }
+      }
+    }
+
     final local = _safeLocalDateTime(y, m, d, hh, mm, ss);
     if (local == null) return null;
     return _ParsedIcsDateTime(local, isAllDay: valueParam == 'DATE');
+  }
+
+  static Duration? _resolveCommonTzOffset(String upperTzid) {
+    const fixedOffsetsMinutes = <String, int>{
+      'ASIA/SHANGHAI': 480,
+      'ASIA/CHONGQING': 480,
+      'ASIA/HARBIN': 480,
+      'ASIA/HONG_KONG': 480,
+      'ASIA/TAIPEI': 480,
+      'ASIA/SINGAPORE': 480,
+      'CHINA STANDARD TIME': 480,
+      'ASIA/TOKYO': 540,
+      'TOKYO STANDARD TIME': 540,
+      'ASIA/SEOUL': 540,
+      'KOREA STANDARD TIME': 540,
+    };
+    final mapped = fixedOffsetsMinutes[upperTzid];
+    if (mapped != null) return Duration(minutes: mapped);
+    final offsetMatch = RegExp(
+      r'^(?:UTC|GMT)([+-])(\d{1,2})(?::?(\d{2}))?$',
+    ).firstMatch(upperTzid);
+    if (offsetMatch != null) {
+      final sign = offsetMatch.group(1) == '-' ? -1 : 1;
+      final h = int.tryParse(offsetMatch.group(2)!) ?? 0;
+      final m = int.tryParse(offsetMatch.group(3) ?? '0') ?? 0;
+      if (h <= 14 && m < 60) {
+        return Duration(minutes: sign * (h * 60 + m));
+      }
+    }
+    return null;
   }
 
   static DateTime? _safeLocalDateTime(

@@ -17,6 +17,17 @@ declare
   v_user_series jsonb;
   v_tables jsonb;
 begin
+  if current_setting('role', true) in ('anon', 'authenticated')
+     or (
+       session_user = 'authenticator'
+       and coalesce(current_setting('role', true), '') <> 'service_role'
+     )
+     or (
+       nullif(current_setting('request.jwt.claim.role', true), '') is not null
+       and current_setting('request.jwt.claim.role', true) <> 'service_role'
+     ) then
+    raise exception 'SERVICE_ROLE_REQUIRED' using errcode = '42501';
+  end if;
   select jsonb_build_object(
     'total', count(*),
     'today_new', count(*) filter (where created_at >= v_day_start),
@@ -145,6 +156,17 @@ declare
     else '%' || regexp_replace(v_q, '([%_\\])', '\\\1', 'g') || '%'
   end;
 begin
+  if current_setting('role', true) in ('anon', 'authenticated')
+     or (
+       session_user = 'authenticator'
+       and coalesce(current_setting('role', true), '') <> 'service_role'
+     )
+     or (
+       nullif(current_setting('request.jwt.claim.role', true), '') is not null
+       and current_setting('request.jwt.claim.role', true) <> 'service_role'
+     ) then
+    raise exception 'SERVICE_ROLE_REQUIRED' using errcode = '42501';
+  end if;
   return query
   select
     u.id,
@@ -218,6 +240,17 @@ declare
     else '%' || regexp_replace(v_q, '([%_\\])', '\\\1', 'g') || '%'
   end;
 begin
+  if current_setting('role', true) in ('anon', 'authenticated')
+     or (
+       session_user = 'authenticator'
+       and coalesce(current_setting('role', true), '') <> 'service_role'
+     )
+     or (
+       nullif(current_setting('request.jwt.claim.role', true), '') is not null
+       and current_setting('request.jwt.claim.role', true) <> 'service_role'
+     ) then
+    raise exception 'SERVICE_ROLE_REQUIRED' using errcode = '42501';
+  end if;
   return query
   select
     l.id,
@@ -257,6 +290,17 @@ declare
   v_minutes integer := least(greatest(coalesce(p_older_than_minutes, 15), 1), 1440);
   v_updated integer;
 begin
+  if current_setting('role', true) in ('anon', 'authenticated')
+     or (
+       session_user = 'authenticator'
+       and coalesce(current_setting('role', true), '') <> 'service_role'
+     )
+     or (
+       nullif(current_setting('request.jwt.claim.role', true), '') is not null
+       and current_setting('request.jwt.claim.role', true) <> 'service_role'
+     ) then
+    raise exception 'SERVICE_ROLE_REQUIRED' using errcode = '42501';
+  end if;
   update public.ai_usage_logs
   set status = 'refunded'
   where status = 'reserved'

@@ -150,9 +150,8 @@ class AiPlanBuilder {
       String? beforeSummary;
 
       if (isReschedule && activeWeeks.isNotEmpty) {
-        final origDay = readNullableInt(raw['originalDay']) ?? day;
-        final origStart =
-            readNullableInt(raw['originalStartPeriod']) ?? startPeriod;
+        final origDay = readNullableInt(raw['originalDay']);
+        final origStart = readNullableInt(raw['originalStartPeriod']);
         final match = findSlotForReschedule(
           courses: existingCourses,
           subjectId: res.matchedSubjectId,
@@ -685,6 +684,15 @@ class AiPlanBuilder {
       truncationNotes: combinedTruncations,
     );
 
+    // AI-06：合并前先清空既有动态冲突/重复标注，防止二次 validateAndAnnotatePlan 叠加重复告警文本
+    for (final slot in merged.scheduleSlots) {
+      slot.conflictWarning = null;
+    }
+    for (final task in merged.taskEvents) {
+      task.isPossibleDuplicate = false;
+      task.duplicateReason = null;
+    }
+
     AiTargetResolver.validateAndAnnotatePlan(
       plan: merged,
       existingCourses: existingCourses,
@@ -953,30 +961,46 @@ class AiPlanBuilder {
   }
 
   /// 为调课操作匹配原排课槽位（用于局部周次拆分与变更前对比）。
+  /// AI-02：已知 `subjectId` 时严禁回退模糊匹配误拆他课；未指明原节次且存在多条排课时绝不盲选 `.first`。
   static Course? findSlotForReschedule({
     required List<Course> courses,
     required String? subjectId,
     required String subjectName,
-    required int origDay,
-    required int origStartPeriod,
+    int? origDay,
+    int? origStartPeriod,
   }) {
+    final hasSubjectId = subjectId != null && subjectId.isNotEmpty;
     final matchingSubject = courses.where((c) {
-      if (subjectId != null && c.subjectId == subjectId) return true;
+      if (hasSubjectId) return c.subjectId == subjectId;
       return AiTargetResolver.computeSubjectSimilarity(c.name, subjectName) >=
-          0.75;
+          0.82;
     }).toList();
     if (matchingSubject.isEmpty) return null;
 
-    final exactSlot = matchingSubject.cast<Course?>().firstWhere(
-      (c) => c!.day == origDay && c.startPeriod == origStartPeriod,
-      orElse: () => null,
-    );
-    if (exactSlot != null) return exactSlot;
+    if (origDay != null && origStartPeriod != null) {
+      final exactSlot = matchingSubject.cast<Course?>().firstWhere(
+        (c) => c!.day == origDay && c.startPeriod == origStartPeriod,
+        orElse: () => null,
+      );
+      if (exactSlot != null) return exactSlot;
+    }
 
-    return matchingSubject.cast<Course?>().firstWhere(
-      (c) => c!.day == origDay,
-      orElse: () => matchingSubject.first,
-    );
+    if (origDay != null) {
+      final sameDaySlots =
+          matchingSubject.where((c) => c.day == origDay).toList();
+      if (sameDaySlots.length == 1) return sameDaySlots.first;
+      if (origStartPeriod != null) {
+        final byPeriod = sameDaySlots.cast<Course?>().firstWhere(
+          (c) => c!.startPeriod == origStartPeriod,
+          orElse: () => null,
+        );
+        if (byPeriod != null) return byPeriod;
+      }
+      return null;
+    }
+
+    // 仅当该课程整学期只有唯一一条排课槽位时才允许免指定原星期/节次自动匹配
+    return matchingSubject.length == 1 ? matchingSubject.first : null;
   }
 
   /// 解析精确公历时间或相对教学周；缺失或格式非法时返回 `null`（绝不编造“+2天 23:59”，P1-16）。
@@ -997,11 +1021,14 @@ class AiPlanBuilder {
 
     if (relativeWeek != null &&
         relativeWeek >= 1 &&
-        relativeWeek <= maxWeekCount) {
+        relativeWeek <= maxAllowedSemesterWeeks) {
       final weekday = (relativeWeekday ?? 5).clamp(1, 7);
       final monday = normalizeSemesterStart(semesterStart);
-      final date =
-          monday.add(Duration(days: (relativeWeek - 1) * 7 + (weekday - 1)));
+      // IO-03：纯日历加天，免疫夏令时 23/25 小时日偏移
+      final date = addCalendarDays(
+        monday,
+        (relativeWeek - 1) * 7 + (weekday - 1),
+      );
       final (hour, minute) = parseHourMinute(relativeTime);
       return DateTime(date.year, date.month, date.day, hour, minute);
     }

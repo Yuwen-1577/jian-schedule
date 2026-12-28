@@ -378,12 +378,15 @@ class WindowDropTarget final : public IDropTarget {
     FORMATETC fmt{CF_HDROP, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL};
     STGMEDIUM stg{};
     if (SUCCEEDED(data_obj->GetData(&fmt, &stg))) {
-      HDROP hdrop = static_cast<HDROP>(::GlobalLock(stg.hGlobal));
-      if (hdrop) {
-        auto paths = ExtractHDropPaths(hdrop);
-        ::GlobalUnlock(stg.hGlobal);
-        if (!paths.empty() && on_drop_) {
-          on_drop_(std::move(paths));
+      // WIN-04: Validate TYMED_HGLOBAL and non-null handle before GlobalLock.
+      if (stg.tymed == TYMED_HGLOBAL && stg.hGlobal != nullptr) {
+        HDROP hdrop = static_cast<HDROP>(::GlobalLock(stg.hGlobal));
+        if (hdrop) {
+          auto paths = ExtractHDropPaths(hdrop);
+          ::GlobalUnlock(stg.hGlobal);
+          if (!paths.empty() && on_drop_) {
+            on_drop_(std::move(paths));
+          }
         }
       }
       ::ReleaseStgMedium(&stg);
@@ -458,13 +461,14 @@ void FlutterWindow::SetupWindowChannel() {
         }
         const auto& method = call.method_name();
         if (method == "startDrag") {
-          ReleaseCapture();
-          SendMessage(hwnd, WM_NCLBUTTONDOWN, HTCAPTION, 0);
+          // WIN-01: Reply before posting modal NC drag to avoid re-entrant UAF.
           result->Success();
+          ReleaseCapture();
+          PostMessage(hwnd, WM_NCLBUTTONDOWN, HTCAPTION, 0);
         } else if (method == "startResizeTop") {
-          ReleaseCapture();
-          SendMessage(hwnd, WM_NCLBUTTONDOWN, HTTOP, 0);
           result->Success();
+          ReleaseCapture();
+          PostMessage(hwnd, WM_NCLBUTTONDOWN, HTTOP, 0);
         } else if (method == "minimize") {
           ShowWindow(hwnd, SW_MINIMIZE);
           result->Success();
@@ -552,23 +556,30 @@ void FlutterWindow::SetupWindowChannel() {
 }
 
 void FlutterWindow::RegisterFileDropTargets() {
-  auto make_target = [this]() -> IDropTarget* {
+  // WIN-04: Capture an atomic lifetime token so COM refs outliving OnDestroy
+  // can never invoke callbacks against a destroyed FlutterWindow.
+  drop_alive_ = std::make_shared<std::atomic<bool>>(true);
+  auto alive = drop_alive_;
+  auto make_target = [this, alive]() -> IDropTarget* {
     return new WindowDropTarget(
-        [this]() {
+        [this, alive]() {
+          if (!alive->load(std::memory_order_acquire)) return;
           if (++drag_enter_count_ == 1) {
             if (window_channel_) {
               window_channel_->InvokeMethod("onFileDragEntered", nullptr);
             }
           }
         },
-        [this]() {
+        [this, alive]() {
+          if (!alive->load(std::memory_order_acquire)) return;
           if (drag_enter_count_ > 0 && --drag_enter_count_ == 0) {
             if (window_channel_) {
               window_channel_->InvokeMethod("onFileDragExited", nullptr);
             }
           }
         },
-        [this](std::vector<std::string> paths) {
+        [this, alive](std::vector<std::string> paths) {
+          if (!alive->load(std::memory_order_acquire)) return;
           drag_enter_count_ = 0;
           if (!window_channel_ || paths.empty()) return;
           flutter::EncodableList list;
@@ -607,6 +618,9 @@ void FlutterWindow::RegisterFileDropTargets() {
 }
 
 void FlutterWindow::RevokeFileDropTargets() {
+  if (drop_alive_) {
+    drop_alive_->store(false, std::memory_order_release);
+  }
   if (drop_child_hwnd_) {
     if (::IsWindow(drop_child_hwnd_)) {
       ::RevokeDragDrop(drop_child_hwnd_);
@@ -787,8 +801,17 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
       return TRUE;
     case WM_ENDSESSION:
       if (wparam != 0) {
+        // WIN-01: Shut down cleanly on Windows logoff/installer restart so
+        // SQLite WAL checkpoints and Dart destructors finish cleanly.
+        force_quit_ = true;
         RemoveTrayIcon();
+        ::DestroyWindow(hwnd);
+        ::PostQuitMessage(0);
       }
+      return 0;
+    case kWmRestoreFromTray:
+      // WIN-02: Route secondary-instance activation through RestoreFromTray.
+      RestoreFromTray();
       return 0;
     case WM_CLOSE:
       if (minimize_to_tray_ && !force_quit_) {

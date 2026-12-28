@@ -1033,6 +1033,7 @@ void main() {
                     commitStatus: commitStatus,
                     matchingUndoSnapshot: undoSnap,
                     onPlanChanged: (_) => setState(() {}),
+                    onUndo: () {},
                     onCommit: () async {
                       final res = await AiCommitCoordinator.commit(
                         context: ctx,
@@ -1062,6 +1063,12 @@ void main() {
 
       expect(find.text('确认写入 (1 项)'), findsOneWidget);
       await tester.tap(find.text('确认写入 (1 项)'));
+      for (int i = 0; i < 40 && commitStatus != AiChatCommitStatus.committed; i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 20)),
+        );
+        await tester.pump();
+      }
       await tester.pumpAndSettle();
 
       final savedTasks = await tester.runAsync(

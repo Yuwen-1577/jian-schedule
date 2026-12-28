@@ -40,13 +40,28 @@ bool isDarkColor(int colorValue) {
   return luminance < 0.5;
 }
 
+/// 纯日历天数加减（基于 UTC 日期分量，彻底规避夏令时 23/25 小时日导致的日期偏移，IO-03）。
+DateTime addCalendarDays(DateTime date, int days) {
+  final utc = DateTime.utc(date.year, date.month, date.day).add(
+    Duration(days: days),
+  );
+  return DateTime(utc.year, utc.month, utc.day);
+}
+
+/// 纯日历天数差（`to - from`，基于 UTC 日期分量，彻底免疫夏令时偏移，IO-03）。
+int calendarDayDiff(DateTime from, DateTime to) {
+  final utcFrom = DateTime.utc(from.year, from.month, from.day);
+  final utcTo = DateTime.utc(to.year, to.month, to.day);
+  return utcTo.difference(utcFrom).inDays;
+}
+
 /// 将任意日期归一化为其所在教学周的周一（00:00）。
 ///
 /// 课表的星期字段固定使用周一到周日，因此学期边界也必须使用同一规则，
 /// 否则选择周中日期会让整学期的周次整体错位。
 DateTime normalizeSemesterStart(DateTime date) {
   final dateOnly = DateTime(date.year, date.month, date.day);
-  return dateOnly.subtract(Duration(days: dateOnly.weekday - DateTime.monday));
+  return addCalendarDays(dateOnly, -(dateOnly.weekday - DateTime.monday));
 }
 
 // 学期开始日期 (动态计算：取最近的周一作为默认值)
@@ -55,35 +70,61 @@ DateTime get defaultSemesterStart {
 }
 
 // 计算指定日期对应的教学周。
-// 统一截断为日期，避免学期起始时间的时分秒导致边界偏差。
-int? calculateTeachingWeekOrNull(DateTime semesterStart, DateTime date) {
+// 统一使用 UTC 纯日历日期差，避免夏令时与时分秒导致边界偏差，并尊重自定义学期总周数。
+int? calculateTeachingWeekOrNull(
+  DateTime semesterStart,
+  DateTime date, {
+  int maxWeeks = maxWeekCount,
+}) {
+  final effectiveMax = maxWeeks.clamp(1, maxAllowedSemesterWeeks).toInt();
   final startDate = normalizeSemesterStart(semesterStart);
-  final targetDate = DateTime(date.year, date.month, date.day);
-  final diffDays = targetDate.difference(startDate).inDays;
+  final diffDays = calendarDayDiff(startDate, date);
   if (diffDays < 0) return null;
 
   final week = diffDays ~/ 7 + 1;
-  return week <= maxWeekCount ? week : null;
+  return week <= effectiveMax ? week : null;
 }
 
 // 兼容需要始终落在可浏览范围内的场景。
-int calculateTeachingWeek(DateTime semesterStart, DateTime date) {
-  final teachingWeek = calculateTeachingWeekOrNull(semesterStart, date);
+int calculateTeachingWeek(
+  DateTime semesterStart,
+  DateTime date, {
+  int maxWeeks = maxWeekCount,
+}) {
+  final effectiveMax = maxWeeks.clamp(1, maxAllowedSemesterWeeks).toInt();
+  final teachingWeek = calculateTeachingWeekOrNull(
+    semesterStart,
+    date,
+    maxWeeks: effectiveMax,
+  );
   if (teachingWeek != null) return teachingWeek;
 
   final startDate = normalizeSemesterStart(semesterStart);
-  final targetDate = DateTime(date.year, date.month, date.day);
-  return targetDate.isBefore(startDate) ? 1 : maxWeekCount;
+  return calendarDayDiff(startDate, date) < 0 ? 1 : effectiveMax;
 }
 
 // 计算当前教学周
-int calculateCurrentWeek(DateTime semesterStart) {
-  return calculateTeachingWeek(semesterStart, DateTime.now());
+int calculateCurrentWeek(
+  DateTime semesterStart, {
+  int maxWeeks = maxWeekCount,
+}) {
+  return calculateTeachingWeek(
+    semesterStart,
+    DateTime.now(),
+    maxWeeks: maxWeeks,
+  );
 }
 
-// 当前日期不在学期范围内时返回 null，避免把假期误报为第 1/25 周。
-int? calculateCurrentTeachingWeek(DateTime semesterStart) {
-  return calculateTeachingWeekOrNull(semesterStart, DateTime.now());
+// 当前日期不在学期范围内时返回 null，避免把假期误报为第 1/N 周。
+int? calculateCurrentTeachingWeek(
+  DateTime semesterStart, {
+  int maxWeeks = maxWeekCount,
+}) {
+  return calculateTeachingWeekOrNull(
+    semesterStart,
+    DateTime.now(),
+    maxWeeks: maxWeeks,
+  );
 }
 
 // 默认课表集 ID
@@ -103,5 +144,8 @@ const List<Color> seedColors = [
   Color(0xFF607D8B), // 蓝灰
 ];
 
-// 最大周数
+// 默认学期最大周数
 const int maxWeekCount = 25;
+
+// 允许配置与备份导入的学期总周数上限（与 Postgres CHECK 1..52 与 v3 备份校验一致，DATA-12）
+const int maxAllowedSemesterWeeks = 52;

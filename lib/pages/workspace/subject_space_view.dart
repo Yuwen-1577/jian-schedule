@@ -1,7 +1,9 @@
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:animations/animations.dart';
 import 'package:file_picker/file_picker.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
 import 'package:provider/provider.dart';
@@ -176,91 +178,125 @@ class _SubjectSpaceViewState extends State<SubjectSpaceView> {
     final controller = TextEditingController();
     final ws = context.read<WorkspaceProvider>();
 
-    final confirmed = await showDialog<bool>(
+    // UI-03 + UI-05：OwnedControllersScope 随退场动画结束释放；Android 平板统一使用 FileType.any + bytes 回退
+    final raw = await showDialog<String>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('导入课程题库 (JSON / TSV)'),
-        content: SizedBox(
-          width: 480,
-          child: SingleChildScrollView(
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                Text(
-                  '自动识别两种格式：\n'
-                  '• JSON：题目数组或 {"questions": [...]}（兼容历史/Java 刷题格式）\n'
-                  '• TSV（Tab 分隔）：支持带表头，或「题干\\t答案\\t解析\\t章节」（闪卡）与「题干\\t答案\\tA\\tB\\tC\\tD\\t解析\\t章节」（客观题）',
-                  style: TextStyle(
-                    fontSize: 12.5,
-                    height: 1.5,
-                    color: Theme.of(ctx).colorScheme.onSurfaceVariant,
+      builder: (ctx) => OwnedControllersScope(
+        controllers: [controller],
+        builder: (ctx) => AlertDialog(
+          title: const Text('导入课程题库 (JSON / TSV)'),
+          content: SizedBox(
+            width: 480,
+            child: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Text(
+                    '自动识别两种格式：\n'
+                    '• JSON：题目数组或 {"questions": [...]}（兼容历史/Java 刷题格式）\n'
+                    '• TSV（Tab 分隔）：支持带表头，或「题干\\t答案\\t解析\\t章节」（闪卡）与「题干\\t答案\\tA\\tB\\tC\\tD\\t解析\\t章节」（客观题）',
+                    style: TextStyle(
+                      fontSize: 12.5,
+                      height: 1.5,
+                      color: Theme.of(ctx).colorScheme.onSurfaceVariant,
+                    ),
                   ),
-                ),
-                const SizedBox(height: Gap.md),
-                OutlinedButton.icon(
-                  onPressed: () async {
-                    final picked = await FilePicker.platform.pickFiles(
-                      type: FileType.custom,
-                      allowedExtensions: ['json', 'tsv', 'txt'],
-                    );
-                    final path = picked?.files.first.path;
-                    if (path != null) {
+                  const SizedBox(height: Gap.md),
+                  OutlinedButton.icon(
+                    onPressed: () async {
+                      final isAndroid = !kIsWeb && Platform.isAndroid;
+                      final picked = await FilePicker.platform.pickFiles(
+                        type: isAndroid ? FileType.any : FileType.custom,
+                        allowedExtensions: isAndroid
+                            ? null
+                            : const ['json', 'tsv', 'txt'],
+                        withData: isAndroid,
+                      );
+                      if (!ctx.mounted || picked == null || picked.files.isEmpty) {
+                        return;
+                      }
+                      final pickedFile = picked.files.first;
                       try {
-                        final file = File(path);
-                        final length = await file.length();
-                        if (length > QuizImportParser.maxImportBytes) {
+                        String text;
+                        final path = pickedFile.path;
+                        if (path != null && path.isNotEmpty) {
+                          final file = File(path);
+                          final length = await file.length();
+                          if (length > QuizImportParser.maxImportBytes) {
+                            if (ctx.mounted) {
+                              AppToast.show(
+                                ctx,
+                                '文件超过 2 MB 上限，请拆分后导入',
+                                isError: true,
+                              );
+                            }
+                            return;
+                          }
+                          text = await file.readAsString();
+                        } else if (pickedFile.bytes != null) {
+                          if (pickedFile.bytes!.length >
+                              QuizImportParser.maxImportBytes) {
+                            if (ctx.mounted) {
+                              AppToast.show(
+                                ctx,
+                                '文件超过 2 MB 上限，请拆分后导入',
+                                isError: true,
+                              );
+                            }
+                            return;
+                          }
+                          text = utf8.decode(
+                            pickedFile.bytes!,
+                            allowMalformed: true,
+                          );
+                        } else {
                           if (ctx.mounted) {
-                            AppToast.show(
-                              ctx,
-                              '文件超过 2 MB 上限，请拆分后导入',
-                              isError: true,
-                            );
+                            AppToast.show(ctx, '无法读取所选文件', isError: true);
                           }
                           return;
                         }
-                        controller.text = await file.readAsString();
+                        if (!ctx.mounted) return;
+                        controller.text = text;
                       } catch (e) {
                         if (ctx.mounted) {
                           AppToast.show(ctx, '读取文件失败：$e', isError: true);
                         }
                       }
-                    }
-                  },
-                  icon: const Icon(Icons.folder_open_outlined, size: 18),
-                  label: const Text('从本地选择 .json / .tsv / .txt 文件'),
-                ),
-                const SizedBox(height: Gap.md),
-                TextField(
-                  controller: controller,
-                  maxLines: 6,
-                  decoration: const InputDecoration(
-                    labelText: '或直接粘贴 JSON / TSV 内容',
-                    hintText:
-                        'JSON: [{"chapter":"第一章","kind":"single","stem":"题干","options":{"A":"..."},"answer":"A"}]\n'
-                        'TSV: 什么是进程与线程的区别？\t进程是资源分配单位，线程是调度单位\t核心考点\t第一章',
+                    },
+                    icon: const Icon(Icons.folder_open_outlined, size: 18),
+                    label: const Text('从本地选择 .json / .tsv / .txt 文件'),
                   ),
-                ),
-              ],
+                  const SizedBox(height: Gap.md),
+                  TextField(
+                    controller: controller,
+                    maxLines: 6,
+                    decoration: const InputDecoration(
+                      labelText: '或直接粘贴 JSON / TSV 内容',
+                      hintText:
+                          'JSON: [{"chapter":"第一章","kind":"single","stem":"题干","options":{"A":"..."},"answer":"A"}]\n'
+                          'TSV: 什么是进程与线程的区别？\t进程是资源分配单位，线程是调度单位\t核心考点\t第一章',
+                    ),
+                  ),
+                ],
+              ),
             ),
           ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, null),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(ctx, controller.text.trim()),
+              child: const Text('导入题库'),
+            ),
+          ],
         ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(ctx, true),
-            child: const Text('导入题库'),
-          ),
-        ],
       ),
     );
 
-    final raw = controller.text.trim();
-    WidgetsBinding.instance.addPostFrameCallback((_) => controller.dispose());
-    if (confirmed != true || raw.isEmpty || !mounted) return;
+    if (raw == null || raw.isEmpty || !mounted) return;
 
     try {
       final count = await ws.importQuizText(
@@ -866,7 +902,15 @@ class _SubjectSpaceViewState extends State<SubjectSpaceView> {
                     style: TextStyle(
                       fontSize: 13,
                       fontWeight: FontWeight.w700,
-                      color: accent,
+                      // UI-12：确保周几标签在浅色/暗黑胶囊背景上满足 WCAG AA 4.5:1 对比度
+                      color: ensureAccessibleAccent(
+                        accent,
+                        Color.alphaBlend(
+                          accent.withValues(alpha: 0.14),
+                          Theme.of(context).colorScheme.surfaceContainerLow,
+                        ),
+                        isDark: Theme.of(context).brightness == Brightness.dark,
+                      ),
                     ),
                   ),
                 ),
@@ -1700,12 +1744,18 @@ class _QuizQuestionEditorDialogState extends State<_QuizQuestionEditorDialog> {
     });
   }
 
+  final List<TextEditingController> _retiredCtrls = [];
+
   void _removeOption(String key) {
     if (_optionKeys.length <= 2) return;
     setState(() {
       _optionKeys.remove(key);
       _selectedKeys.remove(key);
-      _optCtrls.remove(key)?.dispose();
+      // UI-03：延迟至 State.dispose() 释放被删除选项的控制器，避免当前帧焦点 TextField UAF
+      final removed = _optCtrls.remove(key);
+      if (removed != null) {
+        _retiredCtrls.add(removed);
+      }
       if (_kind == QuizQuestionKind.single && _selectedKeys.isEmpty) {
         _selectedKeys.add(_optionKeys.first);
       }
@@ -1720,6 +1770,9 @@ class _QuizQuestionEditorDialogState extends State<_QuizQuestionEditorDialog> {
     _answerCtrl.dispose();
     _explanationCtrl.dispose();
     for (final c in _optCtrls.values) {
+      c.dispose();
+    }
+    for (final c in _retiredCtrls) {
       c.dispose();
     }
     super.dispose();
@@ -2088,6 +2141,7 @@ class TaskEventRowCard extends StatefulWidget {
 
 class _TaskEventRowCardState extends State<TaskEventRowCard> {
   bool _hovered = false;
+  bool _focused = false;
 
   @override
   Widget build(BuildContext context) {
@@ -2098,13 +2152,7 @@ class _TaskEventRowCardState extends State<TaskEventRowCard> {
     final compact = widget.compact;
     final now = DateTime.now();
     final diff = event.dueAt.difference(now);
-    final todayDate = DateTime(now.year, now.month, now.day);
-    final dueDate = DateTime(
-      event.dueAt.year,
-      event.dueAt.month,
-      event.dueAt.day,
-    );
-    final calendarDays = dueDate.difference(todayDate).inDays;
+    final calendarDays = calendarDayDiff(now, event.dueAt);
     final isOverdue = !event.isDone && diff.isNegative;
     final isUrgent =
         !event.isDone && !isOverdue && (calendarDays <= 1 || diff.inHours <= 48);
@@ -2129,7 +2177,12 @@ class _TaskEventRowCardState extends State<TaskEventRowCard> {
 
     return SpringTapScale(
       pressedScale: 0.988,
-      child: MouseRegion(
+      child: Focus(
+        canRequestFocus: false,
+        onFocusChange: (f) {
+          if (mounted && _focused != f) setState(() => _focused = f);
+        },
+        child: MouseRegion(
         onEnter: (_) => setState(() => _hovered = true),
         onExit: (_) => setState(() => _hovered = false),
         child: Card(
@@ -2295,38 +2348,45 @@ class _TaskEventRowCardState extends State<TaskEventRowCard> {
                   ),
                   const SizedBox(width: 4),
                   if (desktop)
+                    // UI-11：触屏安卓平板与键盘焦点用户均可直接触达删除按钮，不用 IgnorePointer 阻断
                     AnimatedOpacity(
-                      opacity: _hovered ? 1.0 : 0.0,
+                      opacity:
+                          (!DesktopWindowService.isWindowsDesktop ||
+                              _hovered ||
+                              _focused)
+                          ? 1.0
+                          : 0.0,
                       duration: AppMotion.duration(
                         context,
                         AppMotion.fastEffectsDuration,
                       ),
                       curve: AppMotion.fastEffectsCurve,
-                      child: IgnorePointer(
-                        ignoring: !_hovered,
-                        child: IconButton(
-                          tooltip: '删除',
-                          constraints: const BoxConstraints.tightFor(
-                            width: 28,
-                            height: 28,
-                          ),
-                          padding: EdgeInsets.zero,
-                          icon: Icon(
-                            Icons.close,
-                            size: 16,
-                            color: cs.onSurfaceVariant.withValues(alpha: 0.75),
-                          ),
-                          onPressed: widget.onDelete,
+                      child: IconButton(
+                        tooltip: '删除',
+                        constraints: BoxConstraints.tightFor(
+                          width: DesktopWindowService.isWindowsDesktop ? 28 : 48,
+                          height: DesktopWindowService.isWindowsDesktop ? 28 : 48,
                         ),
+                        padding: EdgeInsets.zero,
+                        icon: Icon(
+                          Icons.close,
+                          size: 16,
+                          color: cs.onSurfaceVariant,
+                        ),
+                        onPressed: widget.onDelete,
                       ),
                     )
                   else
                     IconButton(
                       tooltip: '删除',
+                      constraints: const BoxConstraints(
+                        minWidth: 48,
+                        minHeight: 48,
+                      ),
                       icon: Icon(
                         Icons.close,
                         size: 16,
-                        color: cs.onSurfaceVariant.withValues(alpha: 0.7),
+                        color: cs.onSurfaceVariant,
                       ),
                       onPressed: widget.onDelete,
                     ),
@@ -2335,6 +2395,7 @@ class _TaskEventRowCardState extends State<TaskEventRowCard> {
             ),
           ),
         ),
+      ),
       ),
       ),
     );

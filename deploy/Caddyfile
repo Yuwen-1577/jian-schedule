@@ -30,18 +30,31 @@
 		file_server
 	}
 
-	# GoTrue 账号认证（/auth/v1/*）
+	# GoTrue 账号认证（/auth/v1/*，限制请求体防滥用并注入真实客户端 IP）
 	handle_path /auth/v1/* {
-		reverse_proxy auth:9999
+		request_body {
+			max_size 64KB
+		}
+		reverse_proxy auth:9999 {
+			header_up X-Real-IP {remote_host}
+		}
 	}
 
 	# PostgREST 同步与 RPC（/rest/v1/*）
 	handle_path /rest/v1/* {
-		reverse_proxy rest:3000
+		request_body {
+			max_size 10MB
+		}
+		reverse_proxy rest:3000 {
+			header_up X-Real-IP {remote_host}
+		}
 	}
 
 	# 官方托管 AI 代理（/functions/v1/ai-proxy，关闭代理缓冲以保障 SSE 实时流式推送）
 	handle /functions/v1/ai-proxy* {
+		request_body {
+			max_size 14MB
+		}
 		reverse_proxy ai-proxy:8000 {
 			flush_interval -1
 			header_up X-Real-IP {remote_host}
@@ -59,11 +72,23 @@
 		file_server
 	}
 
-	# 私有运维后台 API（默认 Fail-Closed；需强口令登录后签发 HttpOnly Cookie）
+	# 私有运维后台 API（BE-02 限制 64KB 请求体防 256MB 容器 OOM）
 	handle /admin/api/* {
+		request_body {
+			max_size 64KB
+		}
 		reverse_proxy ai-proxy:8000 {
 			header_up X-Real-IP {remote_host}
 		}
+	}
+
+	# 认证与管理后台静态脚本（WEB-02：配合严格 script-src 'self'，去除 'unsafe-inline'）
+	@console_js path /admin.js /reset-password.js
+	handle @console_js {
+		root * /srv/public
+		header Content-Type "application/javascript; charset=utf-8"
+		header Cache-Control "no-cache"
+		file_server
 	}
 
 	# 私有运维后台页面（静态壳不含任何数据，全部数据经 /admin/api/* 鉴权获取）
@@ -71,19 +96,19 @@
 	handle @admin {
 		root * /srv/public
 		rewrite * /admin.html
-		header Content-Security-Policy "default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; base-uri 'self'; form-action 'self'; object-src 'none'; frame-ancestors 'none'"
+		header Content-Security-Policy "default-src 'self'; style-src 'unsafe-inline'; script-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'self'; form-action 'self'; object-src 'none'; frame-ancestors 'none'"
 		header Referrer-Policy "no-referrer"
 		header X-Robots-Tag "noindex, nofollow"
 		header Cache-Control "no-store"
 		file_server
 	}
 
-	# 密码重置静态落地页（承接 GoTrue /auth/v1/recover 邮件回调）
+	# 密码重置与注册邮箱验证静态落地页（承接 GoTrue /auth/v1/recover 与 /auth/v1/verify 回调）
 	@reset path /reset-password /reset-password/
 	handle @reset {
 		root * /srv/public
 		rewrite * /reset-password.html
-		header Content-Security-Policy "default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; base-uri 'self'; form-action 'self'; object-src 'none'; frame-ancestors 'none'"
+		header Content-Security-Policy "default-src 'self'; style-src 'unsafe-inline'; script-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'self'; form-action 'self'; object-src 'none'; frame-ancestors 'none'"
 		header Referrer-Policy "no-referrer"
 		header X-Robots-Tag "noindex, nofollow"
 		header Cache-Control "no-store"

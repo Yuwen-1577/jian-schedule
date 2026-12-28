@@ -1,8 +1,8 @@
 import 'dart:convert';
 import 'dart:io';
-import 'dart:typed_data';
 
 import 'package:file_picker/file_picker.dart';
+import 'package:flutter/foundation.dart';
 
 typedef UserFileWriter = Future<void> Function(String path, Uint8List bytes);
 
@@ -18,7 +18,8 @@ class UserFileSaveService {
   factory UserFileSaveService.platform() {
     return UserFileSaveService(
       filePicker: FilePicker.platform,
-      pickerWritesBytes: Platform.isAndroid || Platform.isIOS,
+      // SYS-02：加 !kIsWeb 防护避免 Web 端访问 Platform 抛异常
+      pickerWritesBytes: !kIsWeb && (Platform.isAndroid || Platform.isIOS),
     );
   }
 
@@ -70,15 +71,38 @@ class UserFileSaveService {
         null;
   }
 
+  static final RegExp _unsafeFileNameChars = RegExp(
+    r'[<>:"/\\|?*\u0000-\u001F]',
+  );
+
+  /// 消毒保存文件名，剔除路径分隔符、控制字符与非法 Windows/POSIX 文件名字符（SYS-02）。
+  static String sanitizeFileName(String raw, {String fallbackExtension = ''}) {
+    var cleaned = raw.replaceAll(_unsafeFileNameChars, '_').trim();
+    cleaned = cleaned.replaceAll(RegExp(r'^\.+'), '');
+    if (cleaned.isEmpty) {
+      cleaned = fallbackExtension.isEmpty
+          ? 'export'
+          : 'export.$fallbackExtension';
+    }
+    if (cleaned.length > 180) {
+      cleaned = cleaned.substring(0, 180);
+    }
+    return cleaned;
+  }
+
   Future<String?> saveBytesWithPath({
     required Uint8List bytes,
     required String fileName,
     required String dialogTitle,
     required String extension,
   }) async {
+    final safeFileName = sanitizeFileName(
+      fileName,
+      fallbackExtension: extension,
+    );
     final outputPath = await _filePicker.saveFile(
       dialogTitle: dialogTitle,
-      fileName: fileName,
+      fileName: safeFileName,
       type: FileType.custom,
       allowedExtensions: [extension],
       bytes: _pickerWritesBytes ? bytes : null,
@@ -131,7 +155,18 @@ class UserFileSaveService {
     return fileName;
   }
 
-  static Future<void> _writeFile(String path, Uint8List bytes) {
-    return File(path).writeAsBytes(bytes, flush: true);
+  static Future<void> _writeFile(String path, Uint8List bytes) async {
+    // SYS-02：采用同目录临时文件 + 原子 rename 写入，避免写盘中途断电/取消损坏原有目标文件
+    final tmpPath = '$path.tmp.${DateTime.now().microsecondsSinceEpoch}';
+    final tmpFile = File(tmpPath);
+    try {
+      await tmpFile.writeAsBytes(bytes, flush: true);
+      await tmpFile.rename(path);
+    } catch (_) {
+      try {
+        if (await tmpFile.exists()) await tmpFile.delete();
+      } catch (_) {}
+      await File(path).writeAsBytes(bytes, flush: true);
+    }
   }
 }

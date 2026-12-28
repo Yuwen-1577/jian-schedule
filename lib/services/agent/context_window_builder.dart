@@ -27,8 +27,19 @@ class AiTurnGroup {
 
   int get messageCount => 1 + tailMessages.length;
 
-  int estimateTokens() {
+  int estimateTokens({
+    Map<String, String> attachmentTextByMessageId = const {},
+    Map<String, List<AiImagePayload>> imagesByMessageId = const {},
+  }) {
     var total = TokenEstimator.estimateMessage(userMessage);
+    final extraText = attachmentTextByMessageId[userMessage.id]?.trim() ?? '';
+    if (extraText.isNotEmpty) {
+      total += TokenEstimator.estimateText(extraText);
+    }
+    final imgs = imagesByMessageId[userMessage.id];
+    if (imgs != null && imgs.isNotEmpty) {
+      total += imgs.length * 512;
+    }
     for (final msg in tailMessages) {
       total += TokenEstimator.estimateMessage(msg);
     }
@@ -127,6 +138,8 @@ class CompactionPolicy {
     required List<AiTurnGroup> activeTurns,
     required ContextUsageSnapshot usage,
     required int baseSystemAndToolsTokens,
+    Map<String, String> attachmentTextByMessageId = const {},
+    Map<String, List<AiImagePayload>> imagesByMessageId = const {},
   }) {
     final highWatermark = (usage.contextWindowLimit * autoCompactRatio).round();
     if (usage.currentTokens < highWatermark) {
@@ -158,10 +171,13 @@ class CompactionPolicy {
     var keepCount = keepRecentTurns < maxKeep ? keepRecentTurns : maxKeep;
     final floorKeep = minKeepRecentTurns < 1 ? 1 : minKeepRecentTurns;
 
-    // 单遍 O(N) 预计算每轮 Token，避免 while 循环中重复切片与 O(N²) 重算
+    // 单遍 O(N) 预计算每轮 Token（计入附件文本与图片开销，AI-01），避免 while 循环中重复切片与 O(N²) 重算
     final turnTokens = List<int>.generate(
       turnCount,
-      (i) => activeTurns[i].estimateTokens(),
+      (i) => activeTurns[i].estimateTokens(
+        attachmentTextByMessageId: attachmentTextByMessageId,
+        imagesByMessageId: imagesByMessageId,
+      ),
       growable: false,
     );
     var totalTurnTokens = 0;
@@ -274,6 +290,8 @@ class ContextWindowBuilder {
   static const int maxToolResultSummaryChars = 800;
   static const int maxMessageSummaryChars = 1600;
   static const int maxCompactionPromptInputChars = 24000;
+  static const int maxHistoricalAttachmentExcerptChars = 600;
+  static const int maxImagesPerContextWindow = 3;
   static final RegExp _whitespaceRx = RegExp(r'\s+');
 
   /// 将唯一静态 `systemPrompt` 与最新压缩摘要合并为 `messages[0]`（`index >= 1` 绝不生成 `system`）。
@@ -503,6 +521,8 @@ class ContextWindowBuilder {
   }
 
   /// 从 Append-Only 账本与最新压缩节点组装 KV-Cache 友好的请求消息序列。
+  /// AI-01：强制执行上下文窗口硬预算截断、历史附件防重复全量回放以及全局图片数上限（<= 3 张），
+  /// 彻底杜绝多图/大附件长会话在托管模式触发 400 永久锁死或超上下文窗口崩溃。
   static DerivedContextWindow build({
     required String systemPrompt,
     required List<AiChatMessage> messages,
@@ -511,6 +531,8 @@ class ContextWindowBuilder {
     List<AiToolDefinition> tools = const [],
     Map<String, List<AiImagePayload>> imagesByMessageId = const {},
     Map<String, String> attachmentTextByMessageId = const {},
+    int? contextWindowLimitOverride,
+    int maxWindowImages = maxImagesPerContextWindow,
   }) {
     final effectiveSystem0 = buildEffectiveSystemPrompt(
       systemPrompt,
@@ -528,13 +550,74 @@ class ContextWindowBuilder {
       groupIntoTurns(activeAfterCompact),
     );
 
+    final configuredLimit =
+        contextWindowLimitOverride ?? conversation?.contextWindowLimit ?? 64000;
+    final windowLimit = configuredLimit > 0 ? configuredLimit : 64000;
+    final hardPromptBudget = (windowLimit * 0.90).round();
+    final baseTokens = TokenEstimator.basePromptTokens(effectiveSystem0, tools);
+
+    // 1. 历史轮次不再重复全量回放 17.5KB 附件全文，仅当前最新轮携带完整附件内容；
+    //    全局视觉图片按“最新轮优先”倒序分配，总张数严格 <= maxWindowImages（兼容 ai-proxy MAX_IMAGES=3）。
+    final effectiveAttachmentTextById = <String, String>{};
+    final effectiveImagesById = <String, List<AiImagePayload>>{};
+    var remainingImageSlots = maxWindowImages < 0 ? 0 : maxWindowImages;
+
+    for (var i = sanitizedTurns.length - 1; i >= 0; i--) {
+      final isLatestTurn = i == sanitizedTurns.length - 1;
+      final u = sanitizedTurns[i].userMessage;
+      final rawExtra = attachmentTextByMessageId[u.id]?.trim() ?? '';
+      if (rawExtra.isNotEmpty) {
+        if (isLatestTurn || rawExtra.length <= maxHistoricalAttachmentExcerptChars) {
+          effectiveAttachmentTextById[u.id] = rawExtra;
+        } else {
+          effectiveAttachmentTextById[u.id] =
+              '${rawExtra.substring(0, maxHistoricalAttachmentExcerptChars)}\n'
+              '…（早期轮次附件已省略重复全文以节省上下文）';
+        }
+      }
+      final imgs = imagesByMessageId[u.id];
+      if (imgs != null && imgs.isNotEmpty && remainingImageSlots > 0) {
+        final takeCount = imgs.length > remainingImageSlots
+            ? remainingImageSlots
+            : imgs.length;
+        effectiveImagesById[u.id] = imgs.sublist(0, takeCount);
+        remainingImageSlots -= takeCount;
+      }
+    }
+
+    // 2. 强制硬上下文窗口预算裁剪：若总估算 Token 超过 90% 窗口上限，从最早轮次开始丢弃（始终至少保留最新 1 轮）。
+    var boundedTurns = sanitizedTurns;
+    if (sanitizedTurns.length > 1) {
+      final turnCosts = List<int>.generate(
+        sanitizedTurns.length,
+        (i) => sanitizedTurns[i].estimateTokens(
+          attachmentTextByMessageId: effectiveAttachmentTextById,
+          imagesByMessageId: effectiveImagesById,
+        ),
+        growable: false,
+      );
+      var totalTokens = baseTokens;
+      for (final c in turnCosts) {
+        totalTokens += c;
+      }
+      var startIdx = 0;
+      while (startIdx < sanitizedTurns.length - 1 &&
+          totalTokens > hardPromptBudget) {
+        totalTokens -= turnCosts[startIdx];
+        startIdx++;
+      }
+      if (startIdx > 0) {
+        boundedTurns = sanitizedTurns.sublist(startIdx);
+      }
+    }
+
     final apiMessages = <AiChatTurn>[
       AiChatTurn(role: 'system', content: effectiveSystem0),
     ];
 
-    for (final turn in sanitizedTurns) {
+    for (final turn in boundedTurns) {
       final u = turn.userMessage;
-      final extraAttachmentText = attachmentTextByMessageId[u.id]?.trim() ?? '';
+      final extraAttachmentText = effectiveAttachmentTextById[u.id] ?? '';
       final buffer = StringBuffer();
       if (u.content.isNotEmpty) {
         buffer.write(u.content);
@@ -551,7 +634,7 @@ class ContextWindowBuilder {
         AiChatTurn(
           role: 'user',
           content: buffer.toString(),
-          images: imagesByMessageId[u.id] ?? const [],
+          images: effectiveImagesById[u.id] ?? const [],
         ),
       );
 
@@ -595,6 +678,7 @@ class ContextWindowBuilder {
       latestCompactionSeq: cutoffSeq,
       conversation: conversation,
       tools: tools,
+      contextWindowLimitOverride: contextWindowLimitOverride,
     );
 
     return DerivedContextWindow(

@@ -849,7 +849,7 @@ import {
 } from "./admin.ts";
 
 Deno.test("extractOpenAiResponse and pipeUpstreamSseStream handle reasoning exhaustion and keep-alive/error refunds fairly", async () => {
-  // 1) Non-streaming reasoning-only length hit gives clear actionable message
+  // 1) Non-streaming reasoning-only length hit gives clear actionable message AND consumes quota (BE-01)
   const err = assertThrows(
     () =>
       extractOpenAiResponse({
@@ -865,10 +865,11 @@ Deno.test("extractOpenAiResponse and pipeUpstreamSseStream handle reasoning exha
     ProxyError,
   );
   assertStringIncludes(err.message, "模型思考过程超出单次输出上限");
+  assertEquals(err.consumeQuota, true);
 
   const enc = new TextEncoder();
 
-  // 2) Keep-alive comment only stream -> refunded
+  // 2) Keep-alive comment only stream -> refunded (zero tokens generated)
   const keepAliveStatuses: string[] = [];
   const keepAliveStream = new ReadableStream<Uint8Array>({
     start(c) {
@@ -887,7 +888,7 @@ Deno.test("extractOpenAiResponse and pipeUpstreamSseStream handle reasoning exha
   ).text();
   assertEquals(keepAliveStatuses, ["refunded"]);
 
-  // 3) Upstream SSE error payload without answer -> refunded
+  // 3) Upstream SSE error payload without answer or reasoning -> refunded
   const errStatuses: string[] = [];
   const errStream = new ReadableStream<Uint8Array>({
     start(c) {
@@ -906,7 +907,7 @@ Deno.test("extractOpenAiResponse and pipeUpstreamSseStream handle reasoning exha
   ).text();
   assertEquals(errStatuses, ["refunded"]);
 
-  // 4) Reasoning-only token exhaustion in stream -> refunded
+  // 4) Reasoning-only token exhaustion or early disconnect after reasoning -> MUST charge quota (BE-01)
   const reasoningOnlyStatuses: string[] = [];
   const reasoningStream = new ReadableStream<Uint8Array>({
     start(c) {
@@ -933,7 +934,7 @@ Deno.test("extractOpenAiResponse and pipeUpstreamSseStream handle reasoning exha
       },
     }),
   ).text();
-  assertEquals(reasoningOnlyStatuses, ["refunded"]);
+  assertEquals(reasoningOnlyStatuses, ["succeeded"]);
 
   // 5) Reasoning followed by real content -> succeeded
   const okStatuses: string[] = [];
@@ -1054,6 +1055,106 @@ Deno.test("admin security hardening: X-Real-IP precedence, bounded rate-limit ma
   assertEquals(capturedLogArgs?.p_offset, 100);
   assertEquals(capturedLogArgs?.p_query, "student");
   assertEquals(capturedLogArgs?.p_limit, 50);
+
+  // 5) BE-02: Oversized login body (>16KB) rejected with 413
+  const bigRes = await handleAdminRequest(
+    new Request("https://schedule.yarrowiching.com/admin/api/login", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Requested-With": "fetch",
+        "X-Real-IP": "198.51.100.2",
+      },
+      body: JSON.stringify({ username: "admin", password: "x".repeat(20_000) }),
+    }),
+    { getEnv: (k) => customOriginEnv[k], rateLimitMap: new Map() },
+  );
+  assertEquals(bigRes.status, 413);
+
+  // 6) BE-06: Empty string ADMIN_SESSION_SECRET falls back to SERVICE_ROLE_KEY:ADMIN_PASSWORD
+  const emptySecretEnv = {
+    ...customOriginEnv,
+    ADMIN_SESSION_SECRET: "",
+  };
+  const fallbackSessionRes = await handleAdminRequest(
+    new Request("https://schedule.yarrowiching.com/admin/api/session"),
+    { getEnv: (k) => emptySecretEnv[k] },
+  );
+  assertEquals(fallbackSessionRes.status, 200);
+});
+
+Deno.test("BE-01 / BE-04 / VER-STACK-02 / INFRA-02 hardening: min maxTokens, tools budget, empty vision model fallback, and unconfirmed email 403", async () => {
+  // BE-01: Reject tiny maxTokens < 64
+  assertThrows(
+    () =>
+      validateProxyRequestBody({
+        userPrompt: "hello",
+        maxTokens: 1,
+      }),
+    ProxyError,
+  );
+
+  // BE-04: Reject oversized tools JSON (> 32,000 chars)
+  assertThrows(
+    () =>
+      validateProxyRequestBody({
+        messages: [{ role: "user", content: "hi" }],
+        tools: [{
+          type: "function",
+          function: {
+            name: "huge_tool",
+            description: "x".repeat(33_000),
+            parameters: { type: "object", properties: {} },
+          },
+        }],
+      }),
+    ProxyError,
+  );
+
+  // VER-STACK-02: Empty string DEEPSEEK_VISION_MODEL falls back to DEEPSEEK_MODEL
+  const cfg = resolveUpstreamConfig(true, {
+    DEEPSEEK_API_URL: "https://api.deepseek.com/chat/completions",
+    DEEPSEEK_API_KEY: "sk-text",
+    DEEPSEEK_MODEL: "deepseek-flash",
+    DEEPSEEK_VISION_API_URL: "https://api.deepseek.com/v1/chat/completions",
+    DEEPSEEK_VISION_API_KEY: "",
+    DEEPSEEK_VISION_MODEL: "",
+  });
+  assertEquals(cfg.model, "deepseek-flash");
+
+  // INFRA-02: Unconfirmed email blocked with 403 when MAILER_AUTOCONFIRM=false
+  const envMap: Record<string, string> = {
+    SUPABASE_URL: "https://demo.supabase.co",
+    SUPABASE_ANON_KEY: "anon-key",
+    SUPABASE_SERVICE_ROLE_KEY: "svc-key",
+    DEEPSEEK_API_URL: "https://api.deepseek.com/chat/completions",
+    DEEPSEEK_API_KEY: "sk-key",
+    MAILER_AUTOCONFIRM: "false",
+  };
+  const unconfirmedRes = await handleRequestWithDeps(
+    new Request("https://schedule.yarrowiching.com/functions/v1/ai-proxy", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: "Bearer valid-jwt",
+        "X-Real-IP": "198.51.100.77",
+      },
+      body: JSON.stringify({ userPrompt: "hello" }),
+    }),
+    {
+      getEnv: (k) => envMap[k],
+      envObject: () => ({ ...envMap }),
+      getAuthUser: () =>
+        Promise.resolve({
+          id: "00000000-0000-4000-8000-0000000000a1",
+          emailConfirmed: false,
+        }),
+      aiBurstMap: new Map(),
+    },
+  );
+  assertEquals(unconfirmedRes.status, 403);
+  const body = await unconfirmedRes.json();
+  assertEquals(body.code, "EMAIL_NOT_CONFIRMED");
 });
 
 Deno.test("admin API fails closed with 404 when ADMIN_PASSWORD is unset or too short", async () => {

@@ -59,13 +59,20 @@ class TabularScheduleImportHelper {
         }
         bytes = await f.readAsBytes();
       } else if (file.bytes != null) {
+        if (file.bytes!.isEmpty) {
+          throw const TabularScheduleParseException('所选表格文件为空');
+        }
+        if (file.bytes!.length > TabularScheduleImportService.maxFileBytes) {
+          throw const TabularScheduleParseException('文件过大（最大支持 10 MB）');
+        }
         bytes = file.bytes!;
       } else {
         return;
       }
 
       final setId = scheduleProvider.activeSetId;
-      final maxWeeks = scheduleProvider.maxWeeks.clamp(1, maxWeekCount);
+      final maxWeeks =
+          scheduleProvider.maxWeeks.clamp(1, maxAllowedSemesterWeeks);
       final maxPeriods = scheduleProvider.timeSlots.isNotEmpty
           ? scheduleProvider.timeSlots.length
           : 12;

@@ -327,11 +327,15 @@ class _AiTaskListCard extends StatelessWidget {
     // 模式 C：按 scope / days 自动查询本地实时待办（零幻觉）
     if (resolved.isEmpty && ws != null) {
       final scope = (payload['scope'] ?? 'upcoming').toString().toLowerCase();
-      final days = _asNum(payload['days'])?.toInt();
+      // UI-06：对 LLM 输出的 days 限幅 1..3650，防止超大整数导致 Duration(days:) 抛 ArgumentError 崩掉会话
+      final rawDays = _asNum(payload['days'])?.toInt();
+      final days = (rawDays != null && rawDays > 0)
+          ? rawDays.clamp(1, 3650)
+          : null;
       final includeOverdue = payload['includeOverdue'] != false;
       final includeDone = payload['includeDone'] == true;
       final now = DateTime.now();
-      final horizon = days != null && days > 0
+      final horizon = days != null
           ? now.add(Duration(days: days))
           : null;
 
@@ -842,7 +846,10 @@ class _AiInteractiveChartCardState extends State<_AiInteractiveChartCard> {
     Color(0xFF7B766B), // 暖灰
   ];
 
-  List<_ChartDatum> _parseData() {
+  List<_ChartDatum> _parseData({
+    required Color background,
+    required bool isDark,
+  }) {
     final rawList = widget.payload['data'] ?? widget.payload['items'];
     if (rawList is! List) return const [];
     final out = <_ChartDatum>[];
@@ -852,9 +859,15 @@ class _AiInteractiveChartCardState extends State<_AiInteractiveChartCard> {
       final label = (item['label'] ?? item['name'] ?? '').toString().trim();
       final val = _asNum(item['value'] ?? item['count'] ?? item['y'])?.toDouble();
       if (label.isEmpty || val == null || val.isNaN || val.isInfinite) continue;
-      final color =
+      final rawColor =
           _parseHexColor(item['color']?.toString()) ??
           _chartPalette[out.length % _chartPalette.length];
+      // UI-12：确保图表强调色与文字在当前亮/暗色卡片背景上满足 WCAG AA 4.5:1 对比度
+      final color = ensureAccessibleAccent(
+        rawColor,
+        background,
+        isDark: isDark,
+      );
       out.add(
         _ChartDatum(
           label: label,
@@ -878,7 +891,8 @@ class _AiInteractiveChartCardState extends State<_AiInteractiveChartCard> {
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
     final ws = WorkspaceColors.of(context);
-    final data = _parseData();
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final data = _parseData(background: ws.cardBg, isDark: isDark);
     if (data.isEmpty) {
       return const SizedBox.shrink();
     }

@@ -9,11 +9,12 @@ class Semester {
     String? id,
     required this.name,
     required DateTime semesterStart,
-    this.maxWeeks = maxWeekCount,
+    int maxWeeks = maxWeekCount,
     this.sortOrder = 0,
     SyncMetadata? sync,
   }) : id = (id == null || id.isEmpty) ? const Uuid().v4() : id,
        semesterStart = normalizeSemesterStart(semesterStart),
+       maxWeeks = maxWeeks.clamp(1, maxAllowedSemesterWeeks).toInt(),
        sync = sync ?? SyncMetadata.now();
 
   final String id;
@@ -42,7 +43,8 @@ class Semester {
     return Semester(
       id: map['id'] as String?,
       name: map['name'] as String? ?? '我的学期',
-      semesterStart: DateTime.tryParse(rawStart) ?? defaultSemesterStart,
+      semesterStart:
+          DateTime.tryParse(rawStart)?.toLocal() ?? defaultSemesterStart,
       maxWeeks: (map['max_weeks'] as int?) ?? maxWeekCount,
       sortOrder: (map['sort_order'] as int?) ?? (map['sortOrder'] as int?) ?? 0,
       sync: SyncMetadata.fromMap(map),

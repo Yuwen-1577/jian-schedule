@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
 import 'package:provider/provider.dart';
@@ -11,6 +13,7 @@ import '../../providers/schedule_provider.dart';
 import '../../services/ai_target_resolver.dart';
 import '../../theme/app_theme.dart';
 import '../../utils/constants.dart';
+import '../motion_widgets.dart';
 import 'ai_markdown_body.dart';
 
 /// 嵌入在 AI 对话消息中的可交互跨模块操作计划预览卡（P1-16 预览确认后写入）。
@@ -139,47 +142,49 @@ class _AiPlanPreviewCardState extends State<AiPlanPreviewCard> {
   Future<void> _editSubjectDialog(StagedSubjectOp subject) async {
     final nameCtrl = TextEditingController(text: subject.name);
     String? errorText;
-    final confirmed = await showDialog<bool>(
+    // UI-03：OwnedControllersScope 在弹窗退场动画完成后释放控制器
+    final nextName = await showDialog<String>(
       context: context,
-      builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setDialogState) => AlertDialog(
-          title: const Text('修正课程名称'),
-          content: TextField(
-            controller: nameCtrl,
-            autofocus: true,
-            decoration: InputDecoration(
-              labelText: '课程名称（1–80 字）',
-              errorText: errorText,
-              isDense: true,
+      builder: (ctx) => OwnedControllersScope(
+        controllers: [nameCtrl],
+        builder: (ctx) => StatefulBuilder(
+          builder: (ctx, setDialogState) => AlertDialog(
+            title: const Text('修正课程名称'),
+            content: TextField(
+              controller: nameCtrl,
+              autofocus: true,
+              decoration: InputDecoration(
+                labelText: '课程名称（1–80 字）',
+                errorText: errorText,
+                isDense: true,
+              ),
             ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.of(ctx).pop(null),
+                child: const Text('取消'),
+              ),
+              FilledButton(
+                onPressed: () {
+                  final v = nameCtrl.text.trim();
+                  if (v.isEmpty) {
+                    setDialogState(() => errorText = '课程名称不能为空');
+                    return;
+                  }
+                  if (v.length > 80) {
+                    setDialogState(() => errorText = '课程名称不能超过 80 字');
+                    return;
+                  }
+                  Navigator.of(ctx).pop(v);
+                },
+                child: const Text('确认修正'),
+              ),
+            ],
           ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.of(ctx).pop(false),
-              child: const Text('取消'),
-            ),
-            FilledButton(
-              onPressed: () {
-                final v = nameCtrl.text.trim();
-                if (v.isEmpty) {
-                  setDialogState(() => errorText = '课程名称不能为空');
-                  return;
-                }
-                if (v.length > 80) {
-                  setDialogState(() => errorText = '课程名称不能超过 80 字');
-                  return;
-                }
-                Navigator.of(ctx).pop(true);
-              },
-              child: const Text('确认修正'),
-            ),
-          ],
         ),
       ),
     );
-    final nextName = nameCtrl.text.trim();
-    WidgetsBinding.instance.addPostFrameCallback((_) => nameCtrl.dispose());
-    if (confirmed != true || !mounted) return;
+    if (nextName == null || !mounted) return;
     subject.name = nextName;
     subject.validationWarning = null;
     subject.selected = true;
@@ -187,12 +192,30 @@ class _AiPlanPreviewCardState extends State<AiPlanPreviewCard> {
   }
 
   Future<void> _editScheduleSlotDialog(StagedScheduleSlotOp slot) async {
+    ScheduleProvider? sched;
+    try {
+      sched = context.read<ScheduleProvider>();
+    } on ProviderNotFoundException {
+      sched = null;
+    }
+    // UI-10：读取实时作息最大节次（兼容 13+ 节或 5 节实验课，不再截断至 12 / 4）
+    final liveMaxPeriods = math.min(
+      48,
+      math.max(
+        (sched != null && sched.timeSlots.isNotEmpty)
+            ? sched.timeSlots.length
+            : defaultTimeSlots.length,
+        slot.startPeriod + slot.duration - 1,
+      ),
+    );
     var selectedDay = slot.day.clamp(1, 7);
     final startCtrl = TextEditingController(
-      text: slot.startPeriod.clamp(1, defaultTimeSlots.length).toString(),
+      text: slot.startPeriod.clamp(1, liveMaxPeriods).toString(),
     );
     final durationCtrl = TextEditingController(
-      text: slot.duration.clamp(1, 4).toString(),
+      text: slot.duration
+          .clamp(1, (liveMaxPeriods - slot.startPeriod + 1).clamp(1, 48))
+          .toString(),
     );
     final roomCtrl = TextEditingController(text: slot.room);
     final weeksCtrl = TextEditingController(
@@ -200,156 +223,187 @@ class _AiPlanPreviewCardState extends State<AiPlanPreviewCard> {
     );
     String? errorText;
 
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setDialogState) => AlertDialog(
-          title: Text('修正排课 · ${slot.subjectName}'),
-          content: SizedBox(
-            width: 360,
-            child: SingleChildScrollView(
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  DropdownButtonFormField<int>(
-                    initialValue: selectedDay,
-                    decoration: const InputDecoration(
-                      labelText: '星期',
-                      isDense: true,
-                    ),
-                    items: [
-                      for (var d = 1; d <= 7; d++)
-                        DropdownMenuItem(
-                          value: d,
-                          child: Text(weekdayNames[d - 1]),
+    final result =
+        await showDialog<
+          ({int day, int start, int duration, List<int> weeks, String room})
+        >(
+          context: context,
+          builder: (ctx) => OwnedControllersScope(
+            controllers: [startCtrl, durationCtrl, roomCtrl, weeksCtrl],
+            builder: (ctx) => StatefulBuilder(
+              builder: (ctx, setDialogState) => AlertDialog(
+                title: Text('修正排课 · ${slot.subjectName}'),
+                content: SizedBox(
+                  width: 360,
+                  child: SingleChildScrollView(
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        DropdownButtonFormField<int>(
+                          initialValue: selectedDay,
+                          decoration: const InputDecoration(
+                            labelText: '星期',
+                            isDense: true,
+                          ),
+                          items: [
+                            for (var d = 1; d <= 7; d++)
+                              DropdownMenuItem(
+                                value: d,
+                                child: Text(weekdayNames[d - 1]),
+                              ),
+                          ],
+                          onChanged: (v) {
+                            if (v != null) {
+                              setDialogState(() => selectedDay = v);
+                            }
+                          },
                         ),
-                    ],
-                    onChanged: (v) {
-                      if (v != null) setDialogState(() => selectedDay = v);
+                        const SizedBox(height: 10),
+                        Row(
+                          children: [
+                            Expanded(
+                              child: TextField(
+                                controller: startCtrl,
+                                keyboardType: TextInputType.number,
+                                decoration: const InputDecoration(
+                                  labelText: '开始节次',
+                                  isDense: true,
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 10),
+                            Expanded(
+                              child: TextField(
+                                controller: durationCtrl,
+                                keyboardType: TextInputType.number,
+                                decoration: const InputDecoration(
+                                  labelText: '持续节数',
+                                  isDense: true,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 10),
+                        TextField(
+                          controller: weeksCtrl,
+                          decoration: const InputDecoration(
+                            labelText: '上课周次（如 1-16 或 1,3,5）',
+                            isDense: true,
+                          ),
+                        ),
+                        const SizedBox(height: 10),
+                        TextField(
+                          controller: roomCtrl,
+                          decoration: const InputDecoration(
+                            labelText: '教室（选填）',
+                            isDense: true,
+                          ),
+                        ),
+                        if (errorText != null) ...[
+                          const SizedBox(height: 8),
+                          Text(
+                            errorText!,
+                            style: AppTypography.uiStyle(
+                              fontSize: 12,
+                              color: Theme.of(ctx).colorScheme.error,
+                            ),
+                          ),
+                        ],
+                      ],
+                    ),
+                  ),
+                ),
+                actions: [
+                  TextButton(
+                    onPressed: () => Navigator.of(ctx).pop(null),
+                    child: const Text('取消'),
+                  ),
+                  FilledButton(
+                    onPressed: () {
+                      final maxPeriods =
+                          (sched != null && sched.timeSlots.isNotEmpty)
+                          ? sched.timeSlots.length
+                          : liveMaxPeriods;
+                      final start = int.tryParse(startCtrl.text.trim());
+                      final duration = int.tryParse(durationCtrl.text.trim());
+                      final weeks = _parseWeeksExpression(weeksCtrl.text);
+                      if (start == null || start < 1 || start > maxPeriods) {
+                        setDialogState(
+                          () => errorText = '请填写有效的开始节次（1–$maxPeriods）',
+                        );
+                        return;
+                      }
+                      if (duration == null ||
+                          duration < 1 ||
+                          start + duration - 1 > maxPeriods) {
+                        setDialogState(
+                          () => errorText = '请填写有效的持续节数（不超过第 $maxPeriods 节）',
+                        );
+                        return;
+                      }
+                      if (weeks.isEmpty) {
+                        setDialogState(
+                          () => errorText =
+                              '请填写至少一个有效周次（1–$maxAllowedSemesterWeeks，如 1-16 或 8）',
+                        );
+                        return;
+                      }
+                      Navigator.of(ctx).pop((
+                        day: selectedDay,
+                        start: start,
+                        duration: duration,
+                        weeks: weeks,
+                        room: roomCtrl.text.trim(),
+                      ));
                     },
+                    child: const Text('确认修正'),
                   ),
-                  const SizedBox(height: 10),
-                  Row(
-                    children: [
-                      Expanded(
-                        child: TextField(
-                          controller: startCtrl,
-                          keyboardType: TextInputType.number,
-                          decoration: const InputDecoration(
-                            labelText: '开始节次',
-                            isDense: true,
-                          ),
-                        ),
-                      ),
-                      const SizedBox(width: 10),
-                      Expanded(
-                        child: TextField(
-                          controller: durationCtrl,
-                          keyboardType: TextInputType.number,
-                          decoration: const InputDecoration(
-                            labelText: '持续节数',
-                            isDense: true,
-                          ),
-                        ),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 10),
-                  TextField(
-                    controller: weeksCtrl,
-                    decoration: const InputDecoration(
-                      labelText: '上课周次（如 1-16 或 1,3,5）',
-                      isDense: true,
-                    ),
-                  ),
-                  const SizedBox(height: 10),
-                  TextField(
-                    controller: roomCtrl,
-                    decoration: const InputDecoration(
-                      labelText: '教室（选填）',
-                      isDense: true,
-                    ),
-                  ),
-                  if (errorText != null) ...[
-                    const SizedBox(height: 8),
-                    Text(
-                      errorText!,
-                      style: AppTypography.uiStyle(
-                        fontSize: 12,
-                        color: Theme.of(ctx).colorScheme.error,
-                      ),
-                    ),
-                  ],
                 ],
               ),
             ),
           ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.of(ctx).pop(false),
-              child: const Text('取消'),
-            ),
-            FilledButton(
-              onPressed: () {
-                ScheduleProvider? sched;
-                try {
-                  sched = context.read<ScheduleProvider>();
-                } on ProviderNotFoundException {
-                  sched = null;
-                }
-                final maxPeriods =
-                    (sched != null && sched.timeSlots.isNotEmpty)
-                    ? sched.timeSlots.length
-                    : 16;
-                final start = int.tryParse(startCtrl.text.trim());
-                final duration = int.tryParse(durationCtrl.text.trim());
-                final weeks = _parseWeeksExpression(weeksCtrl.text);
-                if (start == null || start < 1 || start > maxPeriods) {
-                  setDialogState(() => errorText = '请填写有效的开始节次（1–$maxPeriods）');
-                  return;
-                }
-                if (duration == null ||
-                    duration < 1 ||
-                    start + duration - 1 > maxPeriods) {
-                  setDialogState(() => errorText = '请填写有效的持续节数（不超过第 $maxPeriods 节）');
-                  return;
-                }
-                if (weeks.isEmpty) {
-                  setDialogState(
-                    () => errorText = '请填写至少一个有效周次（1–$maxWeekCount，如 1-16 或 8）',
-                  );
-                  return;
-                }
-                Navigator.of(ctx).pop(true);
-              },
-              child: const Text('确认修正'),
-            ),
-          ],
-        ),
-      ),
-    );
+        );
 
-    final parsedStart = int.tryParse(startCtrl.text.trim()) ?? slot.startPeriod;
-    final parsedDuration =
-        int.tryParse(durationCtrl.text.trim()) ?? slot.duration;
-    final parsedWeeks = _parseWeeksExpression(weeksCtrl.text);
-    final parsedRoom = roomCtrl.text.trim();
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      startCtrl.dispose();
-      durationCtrl.dispose();
-      roomCtrl.dispose();
-      weeksCtrl.dispose();
-    });
-
-    if (confirmed != true || !mounted || parsedWeeks.isEmpty) return;
-    slot.day = selectedDay;
-    slot.startPeriod = parsedStart;
-    slot.duration = parsedDuration;
-    slot.room = parsedRoom;
-    slot.activeWeeks = parsedWeeks;
+    if (result == null || !mounted || result.weeks.isEmpty) return;
+    slot.day = result.day;
+    slot.startPeriod = result.start;
+    slot.duration = result.duration;
+    slot.room = result.room;
+    slot.activeWeeks = result.weeks;
     slot.validationWarning = null;
-    slot.conflictWarning = null;
+    // VER-AI-02 + UI-10：重算调课剩余周次与实时时间冲突告警，绝不静默清空冲突警告
+    if (sched != null) {
+      if (slot.splitOriginalSlotId != null &&
+          slot.splitOriginalSlotId!.isNotEmpty) {
+        final origIdx = sched.courses.indexWhere(
+          (c) => c.id == slot.splitOriginalSlotId,
+        );
+        if (origIdx >= 0) {
+          final movedSet = result.weeks.toSet();
+          slot.splitRemainingWeeks = sched.courses[origIdx].activeWeeks
+              .where((w) => !movedSet.contains(w))
+              .toList()
+            ..sort();
+        }
+      }
+      final movedSet = result.weeks.toSet();
+      final conflictCourses = sched.courses.where((c) {
+        if (c.id == slot.splitOriginalSlotId) return false;
+        if (c.day != slot.day) return false;
+        final periodOverlap =
+            c.startPeriod < slot.startPeriod + slot.duration &&
+            c.startPeriod + c.duration > slot.startPeriod;
+        if (!periodOverlap) return false;
+        return c.activeWeeks.any(movedSet.contains);
+      }).toList();
+      slot.conflictWarning = conflictCourses.isEmpty
+          ? null
+          : '与「${conflictCourses.first.name}」时间冲突';
+    } else {
+      slot.conflictWarning = null;
+    }
     slot.selected = true;
     _notifyChanged();
   }
@@ -370,14 +424,17 @@ class _AiPlanPreviewCardState extends State<AiPlanPreviewCard> {
     var selectedDue = _clampPickerDate(task.dueAt);
     String? errorText;
 
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setDialogState) => AlertDialog(
-          title: const Text('编辑待办 / 考试'),
-          content: SizedBox(
-            width: 360,
-            child: SingleChildScrollView(
+    final taskResult =
+        await showDialog<({TaskEventKind kind, String title, DateTime due, String location})>(
+          context: context,
+          builder: (ctx) => OwnedControllersScope(
+            controllers: [titleCtrl, locationCtrl],
+            builder: (ctx) => StatefulBuilder(
+              builder: (ctx, setDialogState) => AlertDialog(
+                title: const Text('编辑待办 / 考试'),
+                content: SizedBox(
+                  width: 360,
+                  child: SingleChildScrollView(
               child: Column(
                 mainAxisSize: MainAxisSize.min,
                 crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -478,39 +535,39 @@ class _AiPlanPreviewCardState extends State<AiPlanPreviewCard> {
           ),
           actions: [
             TextButton(
-              onPressed: () => Navigator.of(ctx).pop(false),
+              onPressed: () => Navigator.of(ctx).pop(null),
               child: const Text('取消'),
             ),
             FilledButton(
               onPressed: () {
-                if (titleCtrl.text.trim().isEmpty) {
+                final t = titleCtrl.text.trim();
+                if (t.isEmpty) {
                   setDialogState(() => errorText = '请填写任务或考试标题');
                   return;
                 }
-                Navigator.of(ctx).pop(true);
+                Navigator.of(ctx).pop((
+                  kind: selectedKind,
+                  title: t,
+                  due: selectedDue,
+                  location: selectedKind == TaskEventKind.exam
+                      ? locationCtrl.text.trim()
+                      : '',
+                ));
               },
               child: const Text('保存修正'),
             ),
           ],
         ),
       ),
+    ),
     );
 
-    final nextTitle = titleCtrl.text.trim();
-    final nextLocation = selectedKind == TaskEventKind.exam
-        ? locationCtrl.text.trim()
-        : '';
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      titleCtrl.dispose();
-      locationCtrl.dispose();
-    });
-
-    if (confirmed != true || !mounted || nextTitle.isEmpty) return;
+    if (taskResult == null || !mounted || taskResult.title.isEmpty) return;
     op.event = task.copyWith(
-      kind: selectedKind,
-      title: nextTitle,
-      dueAt: selectedDue,
-      location: nextLocation,
+      kind: taskResult.kind,
+      title: taskResult.title,
+      dueAt: taskResult.due,
+      location: taskResult.location,
     );
     op.validationWarning = null;
     op.selected = true;
@@ -523,84 +580,85 @@ class _AiPlanPreviewCardState extends State<AiPlanPreviewCard> {
     final mdCtrl = TextEditingController(text: note.markdown);
     String? errorText;
 
-    final confirmed = await showDialog<bool>(
+    final noteResult = await showDialog<({String title, String md})>(
       context: context,
-      builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setDialogState) => AlertDialog(
-          title: const Text('编辑课程速记'),
-          content: SizedBox(
-            width: 420,
-            child: SingleChildScrollView(
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  TextField(
-                    controller: titleCtrl,
-                    decoration: const InputDecoration(
-                      labelText: '速记标题',
-                      isDense: true,
-                    ),
-                  ),
-                  const SizedBox(height: 10),
-                  TextField(
-                    controller: mdCtrl,
-                    minLines: 4,
-                    maxLines: 10,
-                    decoration: const InputDecoration(
-                      labelText: 'Markdown 正文',
-                      alignLabelWithHint: true,
-                    ),
-                  ),
-                  if (errorText != null) ...[
-                    const SizedBox(height: 8),
-                    Text(
-                      errorText!,
-                      style: TextStyle(
-                        fontSize: 12,
-                        color: Theme.of(ctx).colorScheme.error,
+      builder: (ctx) => OwnedControllersScope(
+        controllers: [titleCtrl, mdCtrl],
+        builder: (ctx) => StatefulBuilder(
+          builder: (ctx, setDialogState) => AlertDialog(
+            title: const Text('编辑课程速记'),
+            content: SizedBox(
+              width: 420,
+              child: SingleChildScrollView(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    TextField(
+                      controller: titleCtrl,
+                      decoration: const InputDecoration(
+                        labelText: '速记标题',
+                        isDense: true,
                       ),
                     ),
+                    const SizedBox(height: 10),
+                    TextField(
+                      controller: mdCtrl,
+                      minLines: 4,
+                      maxLines: 10,
+                      decoration: const InputDecoration(
+                        labelText: 'Markdown 正文',
+                        alignLabelWithHint: true,
+                      ),
+                    ),
+                    if (errorText != null) ...[
+                      const SizedBox(height: 8),
+                      Text(
+                        errorText!,
+                        style: TextStyle(
+                          fontSize: 12,
+                          color: Theme.of(ctx).colorScheme.error,
+                        ),
+                      ),
+                    ],
                   ],
-                ],
+                ),
               ),
             ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.of(ctx).pop(null),
+                child: const Text('取消'),
+              ),
+              FilledButton(
+                onPressed: () {
+                  final t = titleCtrl.text.trim();
+                  final m = mdCtrl.text.trim();
+                  if (t.isEmpty) {
+                    setDialogState(() => errorText = '速记标题不能为空');
+                    return;
+                  }
+                  if (m.isEmpty) {
+                    setDialogState(() => errorText = '速记正文不能为空');
+                    return;
+                  }
+                  Navigator.of(ctx).pop((title: t, md: m));
+                },
+                child: const Text('保存修正'),
+              ),
+            ],
           ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.of(ctx).pop(false),
-              child: const Text('取消'),
-            ),
-            FilledButton(
-              onPressed: () {
-                if (titleCtrl.text.trim().isEmpty) {
-                  setDialogState(() => errorText = '速记标题不能为空');
-                  return;
-                }
-                if (mdCtrl.text.trim().isEmpty) {
-                  setDialogState(() => errorText = '速记正文不能为空');
-                  return;
-                }
-                Navigator.of(ctx).pop(true);
-              },
-              child: const Text('保存修正'),
-            ),
-          ],
         ),
       ),
     );
 
-    final nextTitle = titleCtrl.text.trim();
-    final nextMd = mdCtrl.text.trim();
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      titleCtrl.dispose();
-      mdCtrl.dispose();
-    });
-
-    if (confirmed != true || !mounted || nextTitle.isEmpty || nextMd.isEmpty) {
+    if (noteResult == null ||
+        !mounted ||
+        noteResult.title.isEmpty ||
+        noteResult.md.isEmpty) {
       return;
     }
-    op.note = note.copyWith(title: nextTitle, markdown: nextMd);
+    op.note = note.copyWith(title: noteResult.title, markdown: noteResult.md);
     op.validationWarning = null;
     op.selected = true;
     _notifyChanged();
@@ -625,8 +683,16 @@ class _AiPlanPreviewCardState extends State<AiPlanPreviewCard> {
 
     final confirmed = await showDialog<bool>(
       context: context,
-      builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setDialogState) => AlertDialog(
+      builder: (ctx) => OwnedControllersScope(
+        controllers: [
+          stemCtrl,
+          chapterCtrl,
+          answerCtrl,
+          explanationCtrl,
+          ...optionCtrls.values,
+        ],
+        builder: (ctx) => StatefulBuilder(
+          builder: (ctx, setDialogState) => AlertDialog(
           title: const Text('编辑待入库题目'),
           content: SizedBox(
             width: 420,
@@ -743,17 +809,8 @@ class _AiPlanPreviewCardState extends State<AiPlanPreviewCard> {
           ],
         ),
       ),
+    ),
     );
-
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      stemCtrl.dispose();
-      chapterCtrl.dispose();
-      answerCtrl.dispose();
-      explanationCtrl.dispose();
-      for (final c in optionCtrls.values) {
-        c.dispose();
-      }
-    });
 
     if (confirmed != true || !mounted) return;
     op.validationWarning = null;

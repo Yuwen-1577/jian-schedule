@@ -1028,6 +1028,8 @@ class AiChatProvider extends ChangeNotifier {
         conversationId: convId,
         userMessage: executionUserMsg,
         attachments: retryTextOnly ? const [] : resolvedAttachments,
+        omitAttachmentCacheForMessageId:
+            retryTextOnly ? executionUserMsg.id : null,
         gateway: resolvedGateway,
         contextSnapshot: contextSnapshot,
         includeWorkspaceContext: effectiveIncludeContext,
@@ -1105,6 +1107,7 @@ class AiChatProvider extends ChangeNotifier {
     required String conversationId,
     required AiChatMessage userMessage,
     required List<AiAttachment> attachments,
+    String? omitAttachmentCacheForMessageId,
     required AiGateway gateway,
     required AiContextSnapshot? contextSnapshot,
     required bool includeWorkspaceContext,
@@ -1142,7 +1145,8 @@ class AiChatProvider extends ChangeNotifier {
           _activeCompactions.isNotEmpty ? _activeCompactions.last : null;
       final cachedMap = <String, List<AiAttachment>>{
         for (final entry in _attachmentCacheByMessageId.entries)
-          entry.key: entry.value,
+          if (entry.key != omitAttachmentCacheForMessageId)
+            entry.key: entry.value,
       };
 
       final runResult = await AiAgentRunner.runTurn(
@@ -1299,10 +1303,21 @@ class AiChatProvider extends ChangeNotifier {
       tools,
     );
 
+    final attachmentTextById = <String, String>{};
+    final imagesById = <String, List<AiImagePayload>>{};
+    for (final entry in _attachmentCacheByMessageId.entries) {
+      final txt = AiAgentRunner.formatAttachmentsPromptText(entry.value);
+      if (txt.isNotEmpty) attachmentTextById[entry.key] = txt;
+      final imgs = AiAgentRunner.collectAttachmentImages(entry.value);
+      if (imgs.isNotEmpty) imagesById[entry.key] = imgs;
+    }
+
     final plan = _compactionPolicy.planAutoCompaction(
       activeTurns: turns,
       usage: usage,
       baseSystemAndToolsTokens: baseTokens,
+      attachmentTextByMessageId: attachmentTextById,
+      imagesByMessageId: imagesById,
     );
     if (plan.shouldCompact) {
       _launchBackgroundCompaction(
@@ -1438,10 +1453,9 @@ class AiChatProvider extends ChangeNotifier {
     required SettingsProvider? settings,
     bool consentGranted = false,
   }) {
-    // 严格遵守 P1-20：传入 settings 时，未经隐私外发授权绝不向外部 AI 发送压缩摘要请求（降级为本地确定性摘要）
-    if (settings != null &&
-        !consentGranted &&
-        !settings.hasAiDataConsentFor(settings.aiRouteMode)) {
+    // 严格遵守 P1-20 与 AI-03 fail-closed：未经明确隐私外发授权（含 settings == null 且未授权），
+    // 绝不向外部 AI 发送压缩摘要请求，安全降级为本地确定性摘要。
+    if (!_hasAiConsent(consentGranted: consentGranted, settings: settings)) {
       return null;
     }
     if (gateway != null) return gateway;
