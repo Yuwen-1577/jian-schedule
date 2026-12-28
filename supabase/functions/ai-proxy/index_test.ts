@@ -1072,7 +1072,7 @@ Deno.test("admin security hardening: X-Real-IP precedence, bounded rate-limit ma
   assertEquals(bigRes.status, 413);
 
   // 6) BE-06: Empty string ADMIN_SESSION_SECRET falls back to SERVICE_ROLE_KEY:ADMIN_PASSWORD
-  const emptySecretEnv = {
+  const emptySecretEnv: Record<string, string> = {
     ...customOriginEnv,
     ADMIN_SESSION_SECRET: "",
   };
